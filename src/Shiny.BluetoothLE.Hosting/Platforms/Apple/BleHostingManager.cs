@@ -2,6 +2,7 @@
 using System.Collections.Generic;
 using System.Linq;
 using System.Reactive.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using Foundation;
 using CoreBluetooth;
@@ -37,8 +38,12 @@ public partial class BleHostingManager : IBleHostingManager
     readonly Dictionary<string, GattService> services = new();
 
 
+    // didPublishL2CAPChannel doesn't say which publish it answers, so two at once could both take the first PSM
+    readonly SemaphoreSlim publishLane = new(1);
+
     async Task<ushort> PublishL2Cap(bool secure)
     {
+        await this.publishLane.WaitAsync().ConfigureAwait(false);
         var tcs = new TaskCompletionSource<ushort>();
 
         var handler = new EventHandler<CBPeripheralManagerL2CapChannelOperationEventArgs>((sender, args) =>
@@ -62,8 +67,9 @@ public partial class BleHostingManager : IBleHostingManager
         finally
         {
             this.Manager.DidPublishL2CapChannel -= handler;
+            this.publishLane.Release();
         }
-    } 
+    }
 
 
     public bool IsAdvertising => this.Manager.Advertising;
@@ -106,16 +112,17 @@ public partial class BleHostingManager : IBleHostingManager
     {
         (await this.RequestAccess(false, true)).Assert();
 
+        // didOpenL2CAPChannel is raised for every published PSM: without the PSM check, a second server (files and media,
+        // say) took every channel too, opened its streams again and read the other server's bytes. No channel arrives
+        // before the publish completes - a central can't know the PSM until then - so psm is set by the first one.
+        ushort psm = 0;
         var handler = new EventHandler<CBPeripheralManagerOpenL2CapChannelEventArgs>((sender, args) =>
         {
-            if (args.Error != null || args.Channel == null)
-                return;
-
-            onOpen(args.Channel.ToL2CapChannel());
+            if (args.Error == null && args.Channel != null && args.Channel.Psm == psm)
+                onOpen(args.Channel.ToL2CapChannel());
         });
         this.Manager.DidOpenL2CapChannel += handler;
 
-        ushort psm;
         try
         {
             psm = await this.PublishL2Cap(secure).ConfigureAwait(false);

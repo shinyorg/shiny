@@ -2,6 +2,9 @@ using System;
 using System.Reactive;
 using System.Reactive.Linq;
 using System.Reactive.Subjects;
+using System.Threading;
+using System.Threading.Channels;
+using System.Threading.Tasks;
 using Shiny.BluetoothLE;
 
 namespace Shiny.BluetoothLE.Common.Tests.Infrastructure;
@@ -16,15 +19,30 @@ public sealed class LoopbackL2Cap : IDisposable
     readonly ReplaySubject<byte[]> toInitiator = new();
     readonly ReplaySubject<byte[]> toResponder = new();
     readonly int? fragmentSize;
+    readonly int? bytesPerSecond;
+    readonly CancellationTokenSource pumps = new();
+    // one queue per direction - L2CAP is full duplex, so the receiver's frames never wait behind the sender's body
+    readonly Channel<byte[]> queuedToInitiator = Channel.CreateUnbounded<byte[]>();
+    readonly Channel<byte[]> queuedToResponder = Channel.CreateUnbounded<byte[]>();
 
 
     /// <param name="fragmentSize">
     /// When set, every write is delivered to the peer in chunks of this size - the real link
     /// fragments at the MTU, so the reader has to reassemble across chunk boundaries.
     /// </param>
-    public LoopbackL2Cap(int? fragmentSize = null)
+    /// <param name="bytesPerSecond">
+    /// When set, a write completes at once but its bytes reach the peer at this rate - the way CoreBluetooth's
+    /// NSOutputStream accepts a write into its buffer long before the radio has sent it.
+    /// </param>
+    public LoopbackL2Cap(int? fragmentSize = null, int? bytesPerSecond = null)
     {
         this.fragmentSize = fragmentSize;
+        this.bytesPerSecond = bytesPerSecond;
+        if (bytesPerSecond != null)
+        {
+            _ = this.Pump(this.queuedToInitiator, this.toInitiator, this.pumps.Token);
+            _ = this.Pump(this.queuedToResponder, this.toResponder, this.pumps.Token);
+        }
 
         this.Initiator = new L2CapChannel(
             0x0080,
@@ -63,6 +81,12 @@ public sealed class LoopbackL2Cap : IDisposable
     {
         this.BytesOnTheWire += data.Length;
 
+        if (this.bytesPerSecond != null)
+        {
+            (target == this.toInitiator ? this.queuedToInitiator : this.queuedToResponder).Writer.TryWrite(data);
+            return Observable.Return(Unit.Default);   // "written" - it is only queued
+        }
+
         if (this.fragmentSize == null || data.Length <= this.fragmentSize.Value)
         {
             target.OnNext(data);
@@ -79,8 +103,31 @@ public sealed class LoopbackL2Cap : IDisposable
     });
 
 
+    // delivers one direction's queued writes in order, one slice at a time, at bytesPerSecond
+    async Task Pump(Channel<byte[]> queue, ISubject<byte[]> target, CancellationToken ct)
+    {
+        const int slice = 256;
+        var delay = TimeSpan.FromSeconds((double)slice / this.bytesPerSecond!.Value);
+        try
+        {
+            await foreach (var data in queue.Reader.ReadAllAsync(ct))
+            {
+                for (var i = 0; i < data.Length; i += slice)
+                {
+                    await Task.Delay(delay, ct);
+                    target.OnNext(data.AsSpan(i, Math.Min(slice, data.Length - i)).ToArray());
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+    }
+
+
     public void Dispose()
     {
+        this.pumps.Cancel();
         this.toInitiator.Dispose();
         this.toResponder.Dispose();
     }

@@ -20,6 +20,7 @@ public sealed class L2CapFileRequest
     readonly L2CapChannel channel;
     readonly L2CapChannelReader reader;
     readonly L2CapTransferOptions options;
+    readonly bool peerReportsReceived;
     int answered;
 
 
@@ -29,9 +30,11 @@ public sealed class L2CapFileRequest
         L2CapTransferType type,
         string fileName,
         long size,
-        L2CapTransferOptions options
+        L2CapTransferOptions options,
+        bool peerReportsReceived = false
     )
     {
+        this.peerReportsReceived = peerReportsReceived;
         this.channel = channel;
         this.reader = reader;
         this.options = options;
@@ -122,11 +125,12 @@ public sealed class L2CapFileRequest
         this.Answer(L2CapTransferType.Upload);
 
         await this.channel
-            .WriteFrame(L2CapProtocol.Accept(this.FileName, this.Size), cancellationToken)
+            .WriteFrame(L2CapProtocol.Accept(this.FileName, this.Size, this.Flags), cancellationToken)
             .ConfigureAwait(false);
 
+        var report = this.peerReportsReceived ? L2CapFileTransferExtensions.ReportTo(this.channel, cancellationToken) : null;
         var reporter = await this.reader
-            .ReceiveBody(destination, this.Size, this.options, onProgress, cancellationToken)
+            .ReceiveBody(destination, this.Size, this.options, onProgress, cancellationToken, report)
             .ConfigureAwait(false);
 
         await this.channel
@@ -183,23 +187,19 @@ public sealed class L2CapFileRequest
         this.Answer(L2CapTransferType.Download);
 
         await this.channel
-            .WriteFrame(L2CapProtocol.Accept(this.FileName, length), cancellationToken)
+            .WriteFrame(L2CapProtocol.Accept(this.FileName, length, this.Flags), cancellationToken)
             .ConfigureAwait(false);
 
         var reporter = await this.channel
-            .SendBody(this.reader, source, length, this.options, onProgress, cancellationToken)
+            .SendBodyAndAwaitAck(this.reader, source, length, this.options, onProgress, this.peerReportsReceived, cancellationToken)
             .ConfigureAwait(false);
-
-        var ack = await this.reader.Expect(L2CapOpCode.Ack, this.options, cancellationToken).ConfigureAwait(false);
-        var received = ack.ReadAck();
-        if (received != length)
-        {
-            this.reader.Fault();
-            throw new L2CapTransferException(L2CapTransferError.ProtocolError, $"Peer acknowledged {received} bytes but {length} were sent");
-        }
 
         return new L2CapTransferResult(L2CapTransferType.Download, this.FileName, reporter.BytesTransferred, reporter.Elapsed);
     }
+
+
+    // echoed back only when the initiator asked for it - an older initiator never sees a Received frame
+    byte Flags => this.peerReportsReceived ? L2CapProtocol.FlagReportsReceived : (byte)0;
 
 
     /// <summary>

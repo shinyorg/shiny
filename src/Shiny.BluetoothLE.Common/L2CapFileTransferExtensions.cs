@@ -93,22 +93,15 @@ public static class L2CapFileTransferExtensions
         var reader = L2CapChannelReader.Get(channel);
         reader.AssertUsable();
 
-        await channel.WriteFrame(L2CapProtocol.Put(remoteFileName, length), cancellationToken).ConfigureAwait(false);
+        await channel.WriteFrame(L2CapProtocol.Put(remoteFileName, length, L2CapProtocol.FlagReportsReceived), cancellationToken).ConfigureAwait(false);
 
         var accept = await reader.Expect(L2CapOpCode.Accept, options, cancellationToken).ConfigureAwait(false);
         var (agreedName, _) = accept.ReadNameAndSize();
+        var peerReports = (accept.ReadFlags() & L2CapProtocol.FlagReportsReceived) != 0;
 
         var reporter = await channel
-            .SendBody(reader, source, length, options, onProgress, cancellationToken)
+            .SendBodyAndAwaitAck(reader, source, length, options, onProgress, peerReports, cancellationToken)
             .ConfigureAwait(false);
-
-        var ack = await reader.Expect(L2CapOpCode.Ack, options, cancellationToken).ConfigureAwait(false);
-        var received = ack.ReadAck();
-        if (received != length)
-        {
-            reader.Fault();
-            throw new L2CapTransferException(L2CapTransferError.ProtocolError, $"Peer acknowledged {received} bytes but {length} were sent");
-        }
 
         return new L2CapTransferResult(L2CapTransferType.Upload, agreedName, reporter.BytesTransferred, reporter.Elapsed);
     }
@@ -185,13 +178,14 @@ public static class L2CapFileTransferExtensions
         var reader = L2CapChannelReader.Get(channel);
         reader.AssertUsable();
 
-        await channel.WriteFrame(L2CapProtocol.Get(remoteFileName), cancellationToken).ConfigureAwait(false);
+        await channel.WriteFrame(L2CapProtocol.Get(remoteFileName, L2CapProtocol.FlagReportsReceived), cancellationToken).ConfigureAwait(false);
 
         var accept = await reader.Expect(L2CapOpCode.Accept, options, cancellationToken).ConfigureAwait(false);
         var (agreedName, size) = accept.ReadNameAndSize();
+        var peerAccepts = (accept.ReadFlags() & L2CapProtocol.FlagReportsReceived) != 0;
 
         var reporter = await reader
-            .ReceiveBody(destination, size, options, onProgress, cancellationToken)
+            .ReceiveBody(destination, size, options, onProgress, cancellationToken, peerAccepts ? ReportTo(channel, cancellationToken) : null)
             .ConfigureAwait(false);
 
         await channel.WriteFrame(L2CapProtocol.Ack(reporter.BytesTransferred), cancellationToken).ConfigureAwait(false);
@@ -235,10 +229,10 @@ public static class L2CapFileTransferExtensions
         {
             case L2CapOpCode.Put:
                 var (putName, size) = frame.Value.ReadNameAndSize();
-                return new L2CapFileRequest(channel, reader, L2CapTransferType.Upload, putName, size, options);
+                return new L2CapFileRequest(channel, reader, L2CapTransferType.Upload, putName, size, options, ReportsReceived(frame.Value));
 
             case L2CapOpCode.Get:
-                return new L2CapFileRequest(channel, reader, L2CapTransferType.Download, frame.Value.ReadName(), 0, options);
+                return new L2CapFileRequest(channel, reader, L2CapTransferType.Download, frame.Value.ReadName(), 0, options, ReportsReceived(frame.Value));
 
             case L2CapOpCode.Error:
                 throw frame.Value.ToException();
@@ -328,6 +322,87 @@ public static class L2CapFileTransferExtensions
     }
 
 
+    /// <summary>
+    /// Sends the body and waits for the receiver's Ack. With a receiver that reports what has arrived
+    /// (<paramref name="peerReports"/>), progress follows its Received frames - a write only queues bytes - and each one
+    /// restarts the idle timeout, so a link that is still delivering a long queue doesn't time out.
+    /// </summary>
+    internal static async Task<L2CapProgressReporter> SendBodyAndAwaitAck(
+        this L2CapChannel channel,
+        L2CapChannelReader reader,
+        Stream source,
+        long length,
+        L2CapTransferOptions options,
+        Action<TransferProgress>? onProgress,
+        bool peerReports,
+        CancellationToken cancellationToken
+    )
+    {
+        var arrived = peerReports ? new L2CapProgressReporter(length, options.ProgressInterval, onProgress) : null;
+        var sent = await channel
+            .SendBody(reader, source, length, options, peerReports ? null : onProgress, cancellationToken)
+            .ConfigureAwait(false);
+
+        long? acked = null;
+        while (acked == null)
+        {
+            var frame = await reader.ReadFrame(options.IdleTimeout, cancellationToken).ConfigureAwait(false);
+            if (frame == null)
+            {
+                reader.Fault();
+                throw new L2CapTransferException(L2CapTransferError.ProtocolError, "Channel closed while waiting for Ack");
+            }
+
+            switch (frame.Value.OpCode)
+            {
+                case L2CapOpCode.Ack:
+                    acked = frame.Value.ReadAck();
+                    break;
+
+                case L2CapOpCode.Received when arrived != null:
+                    arrived.Add(frame.Value.ReadAck() - arrived.BytesTransferred);
+                    break;
+
+                case L2CapOpCode.Error:
+                    throw frame.Value.ToException();
+
+                default:
+                    reader.Fault();
+                    throw new L2CapTransferException(L2CapTransferError.ProtocolError, $"Expected Ack but received {frame.Value.OpCode}");
+            }
+        }
+
+        if (acked != length)
+        {
+            reader.Fault();
+            throw new L2CapTransferException(L2CapTransferError.ProtocolError, $"Peer acknowledged {acked} bytes but {length} were sent");
+        }
+
+        if (arrived == null)
+            return sent;
+
+        arrived.Add(length - arrived.BytesTransferred);
+        arrived.Complete();
+        return arrived;
+    }
+
+
+    internal static bool ReportsReceived(L2CapFrame request) => (request.ReadFlags() & L2CapProtocol.FlagReportsReceived) != 0;
+
+
+    internal static Func<long, Task> ReportTo(L2CapChannel channel, CancellationToken cancellationToken)
+        => bytes => channel.WriteFrame(L2CapProtocol.Received(bytes), cancellationToken);
+
+
+    // often enough that the sender hears from us several times per idle timeout, but no more than twice a second
+    static TimeSpan ReportInterval(L2CapTransferOptions options)
+    {
+        var quarter = options.IdleTimeout / 4;
+        var cap = TimeSpan.FromMilliseconds(500);
+        return quarter > TimeSpan.Zero && quarter < cap ? quarter : cap;
+    }
+
+
     internal static async Task<L2CapProgressReporter> SendBody(
         this L2CapChannel channel,
         L2CapChannelReader reader,
@@ -383,12 +458,16 @@ public static class L2CapFileTransferExtensions
         long length,
         L2CapTransferOptions options,
         Action<TransferProgress>? onProgress,
-        CancellationToken cancellationToken
+        CancellationToken cancellationToken,
+        Func<long, Task>? reportReceived = null
     )
     {
         var reporter = new L2CapProgressReporter(length, options.ProgressInterval, onProgress);
         var buffer = new byte[options.BufferSize];
         var remaining = length;
+        var reportEvery = ReportInterval(options);
+        var sinceReport = System.Diagnostics.Stopwatch.StartNew();
+        Task? report = null;
 
         try
         {
@@ -405,6 +484,29 @@ public static class L2CapFileTransferExtensions
 
                 remaining -= read;
                 reporter.Add(read);
+
+                // tell the sender what has arrived - it keeps the sender's wait for the Ack alive while a slow link
+                // drains, and drives its progress. The Ack covers the last stretch. Never awaited here: a receiver that
+                // stops reading until its own report is written stalls the link (L2CAP flow control then holds the
+                // sender back too). One report in flight at a time, so writes never interleave.
+                if (reportReceived != null && remaining > 0 && sinceReport.Elapsed >= reportEvery && (report == null || report.IsCompleted))
+                {
+                    report = reportReceived(reporter.BytesTransferred);
+                    sinceReport.Restart();
+                }
+            }
+
+            // the Ack goes out after the last report - two frames written at once would interleave on the channel
+            if (report != null)
+            {
+                try
+                {
+                    await report.ConfigureAwait(false);
+                }
+                catch
+                {
+                    // a lost report only costs the sender a progress update - the Ack still decides the transfer
+                }
             }
             await destination.FlushAsync(cancellationToken).ConfigureAwait(false);
         }

@@ -37,6 +37,56 @@ public class L2CapFileTransferTests
 
     // -------- upload --------
 
+    // the link accepts every write at once and delivers it slowly: the sender hits 100% long before the receiver has the
+    // bytes, then waits for the Ack. The bytes keep arriving the whole time, so no idle timeout may fire on either side.
+    [Fact]
+    public async Task Upload_SucceedsWhenTheLinkDrainsSlowerThanTheIdleTimeout()
+    {
+        using var temp = new TempDirectory();
+        using var link = new LoopbackL2Cap(bytesPerSecond: 16_000);   // 48 KB takes about 3 s to cross
+        var options = Fast with { IdleTimeout = TimeSpan.FromSeconds(1) };
+
+        var content = TempDirectory.RandomBytes(48_000);
+        var source = temp.WriteFile("slow.bin", content);
+        var landing = temp.File("landing.bin");
+
+        var serving = Task.Run(async () =>
+        {
+            var request = await link.Responder.ReadFileRequest(options);
+            return await request!.AcceptUpload(landing, null, default);
+        });
+        var result = await link.Initiator.UploadFile(source, options: options);
+        await serving;
+
+        Assert.Equal(content.Length, result.BytesTransferred);
+        Assert.Equal(content, File.ReadAllBytes(landing));
+    }
+
+
+    [Fact]
+    public async Task Download_SucceedsWhenTheLinkDrainsSlowerThanTheIdleTimeout()
+    {
+        using var temp = new TempDirectory();
+        using var link = new LoopbackL2Cap(bytesPerSecond: 16_000);
+        var options = Fast with { IdleTimeout = TimeSpan.FromSeconds(1) };
+
+        var content = TempDirectory.RandomBytes(48_000);
+        var source = temp.WriteFile("slow.bin", content);
+        var landing = temp.File("landing.bin");
+
+        var serving = Task.Run(async () =>
+        {
+            var request = await link.Responder.ReadFileRequest(options);
+            return await request!.AcceptDownload(source, null, default);
+        });
+        var result = await link.Initiator.DownloadFile("slow.bin", landing, options: options);
+        await serving;
+
+        Assert.Equal(content.Length, result.BytesTransferred);
+        Assert.Equal(content, File.ReadAllBytes(landing));
+    }
+
+
     [Fact]
     public async Task Upload_RoundTrips()
     {

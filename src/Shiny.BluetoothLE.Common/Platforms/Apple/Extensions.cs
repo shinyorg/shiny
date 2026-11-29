@@ -69,6 +69,13 @@ public static class Extensions
                 channel.OutputStream.Close();
                 channel.InputStream.Unschedule(runLoop, NSRunLoopMode.Common);
                 channel.OutputStream.Unschedule(runLoop, NSRunLoopMode.Common);
+
+                // CoreBluetooth closes the channel when the CBL2CAPChannel is released, not when its streams close - and
+                // the managed wrapper holds it until the GC gets round to it. Until then the PSM stays connected: the
+                // next open of it fails ("L2CAP PSM already connected") and another PSM's can fail too ("Unknown error").
+                channel.InputStream.Dispose();
+                channel.OutputStream.Dispose();
+                channel.Dispose();
             }
         );
     }

@@ -36,7 +36,7 @@ sealed class L2CapProgressReporter
     public TimeSpan Elapsed => this.elapsed.Elapsed;
 
 
-    public void Add(int bytes)
+    public void Add(long bytes)
     {
         this.BytesTransferred += bytes;
         this.windowBytes += bytes;
