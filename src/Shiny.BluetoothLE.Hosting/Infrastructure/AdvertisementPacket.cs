@@ -77,6 +77,11 @@ static class AdvertisementPacket
         if (layout.TxPower && options.IncludeTxPower)
             sections.Add(("tx power", HeaderLength + 1));
 
+        // macOS puts the local name in the advertisement itself rather than the scan response - a name that doesn't fit
+        // there pushes the service UUIDs out, and nothing scanning for them sees the peripheral
+        if (layout.NameInPacket && !String.IsNullOrEmpty(options.LocalName))
+            sections.Add(("local name", HeaderLength + System.Text.Encoding.UTF8.GetByteCount(options.LocalName)));
+
         return sections;
     }
 
@@ -112,4 +117,4 @@ static class AdvertisementPacket
 /// </summary>
 /// <param name="Flags">The platform adds a 3-byte flags structure.</param>
 /// <param name="TxPower">The platform honours <see cref="AdvertisementOptions.IncludeTxPower"/>.</param>
-readonly record struct PacketLayout(bool Flags, bool TxPower);
+readonly record struct PacketLayout(bool Flags, bool TxPower, bool NameInPacket = false);

@@ -170,16 +170,17 @@ public partial class BleHostingManager(AndroidPlatform platform) : IBleHostingMa
         if (options.ManufacturerData != null)
             data = data!.AddManufacturerData(options.ManufacturerData.CompanyId, options.ManufacturerData.Data);
 
-        await this.DoAdvertise(settings, data);
+        // Android can't advertise a name of the app's choosing - only the device's own Bluetooth name. It goes in the scan
+        // response (outside the 31 bytes above), so a scanner sees who is advertising. The adapter used to be renamed to
+        // LocalName instead, which renamed the user's phone in Bluetooth settings and still left the advertisement nameless.
+        // Only when it fits: a scan response holds 31 bytes too, and Google's Nearby Connections renames the adapter to its
+        // encoded endpoint info (80+ characters) while it advertises - that name failed the whole advertisement (DataTooLarge).
+        var deviceName = this.context.Platform.GetBluetoothAdapter()?.Name;
+        var scanResponse = options.LocalName == null || deviceName == null || System.Text.Encoding.UTF8.GetByteCount(deviceName) + 2 > 31
+            ? null
+            : new AdvertiseData.Builder()!.SetIncludeDeviceName(true)!;
 
-        if (options.LocalName != null)
-        {
-            // TODO: verify name length with exception
-            this.context
-                .Platform
-                .GetBluetoothAdapter()!
-                .SetName(options.LocalName);
-        }
+        await this.DoAdvertise(settings, data, scanResponse);
     }
 
 
@@ -285,22 +286,22 @@ public partial class BleHostingManager(AndroidPlatform platform) : IBleHostingMa
     }
 
 
-    async Task DoAdvertise(AdvertiseSettings.Builder settings, AdvertiseData.Builder data)
+    async Task DoAdvertise(AdvertiseSettings.Builder settings, AdvertiseData.Builder data, AdvertiseData.Builder? scanResponse = null)
     {
         var tcs = new TaskCompletionSource<bool>();
         this.adCallbacks = new AdvertisementCallbacks(
             () => tcs.SetResult(true),
             ex => tcs.SetException(ex)
         );
-        this.context
+        var advertiser = this.context
             .Platform
             .GetBluetoothAdapter()!
-            .BluetoothLeAdvertiser!
-            .StartAdvertising(
-                settings.Build(),
-                data.Build(),
-                this.adCallbacks
-            );
+            .BluetoothLeAdvertiser!;
+
+        if (scanResponse == null)
+            advertiser.StartAdvertising(settings.Build(), data.Build(), this.adCallbacks);
+        else
+            advertiser.StartAdvertising(settings.Build(), data.Build(), scanResponse.Build(), this.adCallbacks);
 
         await tcs.Task.ConfigureAwait(false);
     }

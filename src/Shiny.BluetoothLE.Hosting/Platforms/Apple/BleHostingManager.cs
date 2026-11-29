@@ -41,7 +41,7 @@ public partial class BleHostingManager : IBleHostingManager
     // didPublishL2CAPChannel doesn't say which publish it answers, so two at once could both take the first PSM
     readonly SemaphoreSlim publishLane = new(1);
 
-    async Task<ushort> PublishL2Cap(bool secure)
+    async Task<ushort> PublishL2Cap(CBPeripheralManager manager, bool secure)
     {
         await this.publishLane.WaitAsync().ConfigureAwait(false);
         var tcs = new TaskCompletionSource<ushort>();
@@ -57,17 +57,73 @@ public partial class BleHostingManager : IBleHostingManager
                 tcs.TrySetException(new InvalidOperationException(args.Error.Description));
             }
         });
-        this.Manager.DidPublishL2CapChannel += handler;
+        manager.DidPublishL2CapChannel += handler;
 
         try
         {
-            this.Manager.PublishL2CapChannel(secure);
+            manager.PublishL2CapChannel(secure);
             return await tcs.Task.ConfigureAwait(false);
         }
         finally
         {
-            this.Manager.DidPublishL2CapChannel -= handler;
+            manager.DidPublishL2CapChannel -= handler;
             this.publishLane.Release();
+        }
+    }
+
+
+    // CoreBluetooth accepts connections only on the first PSM a peripheral manager publishes: a second publish on the same
+    // manager succeeds and hands back a PSM, but a central connecting to it is refused ("No resources available" on
+    // Android, "Unknown error" on Apple). So each L2CAP server after the first gets a peripheral manager of its own.
+    readonly object l2capGate = new();
+    bool mainManagerHasL2Cap;
+
+    async Task<CBPeripheralManager> L2CapManager()
+    {
+        lock (this.l2capGate)
+        {
+            if (!this.mainManagerHasL2Cap)
+            {
+                this.mainManagerHasL2Cap = true;
+                return this.Manager;
+            }
+        }
+
+        var own = new CBPeripheralManager();
+        if (ToStatus(own.State) == AccessState.Unknown)
+        {
+            var powered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var handler = new EventHandler((_, _) =>
+            {
+                if (ToStatus(own.State) != AccessState.Unknown)
+                    powered.TrySetResult(true);
+            });
+            own.StateUpdated += handler;
+            try
+            {
+                if (ToStatus(own.State) == AccessState.Unknown)
+                    await powered.Task.ConfigureAwait(false);
+            }
+            finally
+            {
+                own.StateUpdated -= handler;
+            }
+        }
+        ToStatus(own.State).Assert();
+        return own;
+    }
+
+
+    void ReleaseL2CapManager(CBPeripheralManager manager)
+    {
+        if (ReferenceEquals(manager, this.manager))
+        {
+            lock (this.l2capGate)
+                this.mainManagerHasL2Cap = false;
+        }
+        else
+        {
+            manager.Dispose();
         }
     }
 
@@ -88,7 +144,12 @@ public partial class BleHostingManager : IBleHostingManager
 
         // CoreBluetooth would move the UUIDs that do not fit into its overflow area, which only an iOS device scanning
         // for them by UUID can see - fail instead. The local name goes in the scan response (or is truncated).
+#if MACOS
+        // the Mac advertises the name in the packet, not the scan response
+        AdvertisementPacket.EnsureFits(options, new PacketLayout(Flags: true, TxPower: false, NameInPacket: true));
+#else
         AdvertisementPacket.EnsureFits(options, new PacketLayout(Flags: true, TxPower: false));
+#endif
 
         var opts = new StartAdvertisingOptions();
         if (options.LocalName != null)
@@ -121,15 +182,17 @@ public partial class BleHostingManager : IBleHostingManager
             if (args.Error == null && args.Channel != null && args.Channel.Psm == psm)
                 onOpen(args.Channel.ToL2CapChannel());
         });
-        this.Manager.DidOpenL2CapChannel += handler;
 
+        var manager = await this.L2CapManager().ConfigureAwait(false);
+        manager.DidOpenL2CapChannel += handler;
         try
         {
-            psm = await this.PublishL2Cap(secure).ConfigureAwait(false);
+            psm = await this.PublishL2Cap(manager, secure).ConfigureAwait(false);
         }
         catch
         {
-            this.Manager.DidOpenL2CapChannel -= handler;
+            manager.DidOpenL2CapChannel -= handler;
+            this.ReleaseL2CapManager(manager);
             throw;
         }
 
@@ -137,8 +200,9 @@ public partial class BleHostingManager : IBleHostingManager
             psm,
             () =>
             {
-                this.Manager.UnpublishL2CapChannel(psm);
-                this.Manager.DidOpenL2CapChannel -= handler;
+                manager.UnpublishL2CapChannel(psm);
+                manager.DidOpenL2CapChannel -= handler;
+                this.ReleaseL2CapManager(manager);
             }
         );
     }

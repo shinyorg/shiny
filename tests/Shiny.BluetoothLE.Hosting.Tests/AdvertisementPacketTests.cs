@@ -14,6 +14,26 @@ public class AdvertisementPacketTests
     static readonly PacketLayout Windows = new(Flags: true, TxPower: false);
     static readonly PacketLayout AndroidConnectable = new(Flags: true, TxPower: true);
     static readonly PacketLayout AndroidBroadcast = new(Flags: false, TxPower: true);
+    static readonly PacketLayout MacOS = new(Flags: true, TxPower: false, NameInPacket: true);
+
+
+    // found by the Universal Hubs device tests: a Mac with a long name advertised a 128-bit service nobody could scan for -
+    // macOS puts the name in the packet, so it has to fit beside the UUIDs there
+    [Fact]
+    public void OnMacOSTheNameCountsAndALongOneThrows()
+    {
+        // flags 3 + 128-bit UUID 18 + name 2 + 8 = 31
+        AdvertisementPacket.EnsureFits(new AdvertisementOptions("ACRMBP5!", Uuid128A), MacOS);
+
+        var ex = Assert.Throws<ArgumentException>(() => AdvertisementPacket.EnsureFits(new AdvertisementOptions("Allan's MacBook Pro", Uuid128A), MacOS));
+        Assert.Contains("needs 42 bytes", ex.Message);
+        Assert.Contains("local name 21", ex.Message);
+    }
+
+
+    [Fact]
+    public void OnApplePhonesTheNameGoesInTheScanResponse()
+        => AdvertisementPacket.EnsureFits(new AdvertisementOptions("Allan's iPhone 15 Pro", Uuid128A), Apple);
 
 
     [Fact]
