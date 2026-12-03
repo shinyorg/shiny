@@ -112,6 +112,8 @@
       <_ShinyLAPlistLine Include="&lt;key&gt;CFBundleSupportedPlatforms&lt;/key&gt;&lt;array&gt;&lt;string&gt;$(_ShinyLAPlatformName)&lt;/string&gt;&lt;/array&gt;" />
       <_ShinyLAPlistLine Include="&lt;key&gt;MinimumOSVersion&lt;/key&gt;&lt;string&gt;$(ShinyLiveActivityMinimumOSVersion)&lt;/string&gt;" />
       <_ShinyLAPlistLine Include="&lt;key&gt;UIDeviceFamily&lt;/key&gt;&lt;array&gt;&lt;integer&gt;1&lt;/integer&gt;&lt;integer&gt;2&lt;/integer&gt;&lt;/array&gt;" />
+      <!-- App Store validation (ITMS-90502) rejects a 64-bit device binary whose Info.plist doesn't require arm64 -->
+      <_ShinyLAPlistLine Include="&lt;key&gt;UIRequiredDeviceCapabilities&lt;/key&gt;&lt;array&gt;&lt;string&gt;arm64&lt;/string&gt;&lt;/array&gt;" Condition="'$(_ShinyLAIsSimulator)' != 'true'" />
       <_ShinyLAPlistLine Include="&lt;key&gt;NSExtension&lt;/key&gt;&lt;dict&gt;&lt;key&gt;NSExtensionPointIdentifier&lt;/key&gt;&lt;string&gt;com.apple.widgetkit-extension&lt;/string&gt;&lt;/dict&gt;" />
       <_ShinyLAPlistLine Include="&lt;/dict&gt;&lt;/plist&gt;" />
       <!-- the SDK already stamped these build-environment keys into the app's manifest; the extension gets the same values.
