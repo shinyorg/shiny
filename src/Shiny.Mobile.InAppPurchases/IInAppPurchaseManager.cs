@@ -57,6 +57,8 @@ public interface IInAppPurchaseManager
 
     /// <summary>
     /// Opens the platform subscription management UI (optionally focused on a single subscription product on Android).
+    /// Throws <see cref="PlatformNotSupportedException"/> on tvOS, where StoreKit has no management sheet - users manage
+    /// subscriptions in the Settings app.
     /// </summary>
     Task ShowManageSubscriptionsAsync(string? productId = null, CancellationToken cancelToken = default);
 

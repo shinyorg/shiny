@@ -198,6 +198,11 @@ public func shiny_storekit_sync(_ context: UnsafeMutableRawPointer?, _ callback:
 @_cdecl("shiny_storekit_show_manage_subscriptions")
 public func shiny_storekit_show_manage_subscriptions(_ context: UnsafeMutableRawPointer?, _ callback: ShinyStoreKitCallback) {
     let ctx = CallbackContext(raw: context, callback: callback)
+#if os(tvOS)
+    // AppStore.showManageSubscriptions(in:) does not exist on tvOS - subscriptions are managed in the Settings app.
+    // The managed side throws PlatformNotSupportedException before calling this; the export stays so the symbol exists.
+    ctx.failure(BridgeError(code: "StoreUnavailable", message: "Subscription management UI is not available on tvOS"))
+#else
     Task { @MainActor in
         do {
             guard let scene = activeWindowScene() else {
@@ -209,6 +214,7 @@ public func shiny_storekit_show_manage_subscriptions(_ context: UnsafeMutableRaw
             ctx.failure(error)
         }
     }
+#endif
 }
 
 

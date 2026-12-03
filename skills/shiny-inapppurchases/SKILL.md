@@ -1,6 +1,6 @@
 ---
 name: shiny-inapppurchases
-description: Generate code using Shiny.Mobile.InAppPurchases (in-app purchases over StoreKit 2 on iOS and Google Play Billing 9 on Android) and Shiny.Mobile.InAppPurchases.Server (ASP.NET Core purchase verification, App Store Server Notifications V2 and Google Play Real-time Developer Notifications)
+description: Generate code using Shiny.Mobile.InAppPurchases (in-app purchases over StoreKit 2 on iOS and tvOS and Google Play Billing 9 on Android) and Shiny.Mobile.InAppPurchases.Server (ASP.NET Core purchase verification, App Store Server Notifications V2 and Google Play Real-time Developer Notifications)
 auto_invoke: true
 triggers:
   - in-app purchase
@@ -8,6 +8,7 @@ triggers:
   - iap
   - storekit
   - storekit 2
+  - tvos in-app purchase
   - google play billing
   - play billing
   - billing client
@@ -56,13 +57,13 @@ triggers:
 
 # Shiny.Mobile.InAppPurchases
 
-In-app purchases (consumables, non-consumables, auto-renewable subscriptions) for iOS and Android, plus an ASP.NET Core
+In-app purchases (consumables, non-consumables, auto-renewable subscriptions) for iOS, tvOS and Android, plus an ASP.NET Core
 backend. This is **not** Apple Pay / Google Pay card processing: those go through a payment processor, and Apple/Google
 send no notifications for them.
 
 | Package | Targets | Use in |
 |---|---|---|
-| `Shiny.Mobile.InAppPurchases` | `net11.0-ios` (15+), `net11.0-android` (API 26+), `net11.0` (contracts only) | The app (any Shiny host, MAUI not required) |
+| `Shiny.Mobile.InAppPurchases` | `net11.0-ios` (15+), `net11.0-tvos` (17+), `net11.0-android` (API 26+), `net11.0` (contracts only) | The app (any Shiny host, MAUI not required) |
 | `Shiny.Mobile.InAppPurchases.Server` | `net11.0` + ASP.NET Core | Your backend |
 
 Namespaces: `Shiny.InAppPurchases` (client) and `Shiny.InAppPurchases.Server` (server); the registration extensions (`AddInAppPurchases`, `AddInAppPurchaseServer`, `MapInAppPurchaseWebhooks`, `MapInAppPurchaseVerification`) live in `Shiny`.
@@ -116,7 +117,7 @@ public interface IInAppPurchaseManager
     Task<IReadOnlyList<Purchase>> GetUnfinishedPurchasesAsync(CancellationToken ct = default);   // paid but never finished
     Task FinishPurchaseAsync(Purchase purchase, bool consume, CancellationToken ct = default);
     Task<IReadOnlyList<Purchase>> RestorePurchasesAsync(CancellationToken ct = default);        // iOS: AppStore.sync (may prompt) - user-initiated only
-    Task ShowManageSubscriptionsAsync(string? productId = null, CancellationToken ct = default);
+    Task ShowManageSubscriptionsAsync(string? productId = null, CancellationToken ct = default); // tvOS: throws PlatformNotSupportedException (manage in Settings)
     event EventHandler<Purchase>? PurchaseUpdated;
 }
 ```

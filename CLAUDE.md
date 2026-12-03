@@ -98,7 +98,9 @@ App Store / Google Play **in-app purchases** (consumables, non-consumables, auto
 Pay / Google Pay card payments, which go through a payment processor and get no store notifications. Namespaces are
 `Shiny.InAppPurchases` / `Shiny.InAppPurchases.Server` (package names keep `Mobile`, like Live Activities).
 
-- **Client** targets `net11.0` (contracts only), `-ios`, `-android`. `InAppPurchaseManager` in `Platforms/iOS` and
+- **Client** targets `net11.0` (contracts only), `-ios`, `-tvos`, `-android`. tvOS compiles `Platforms/iOS` and uses the
+  same xcframework (it carries tvOS slices); `AppStore.showManageSubscriptions(in:)` doesn't exist on tvOS, so
+  `ShowManageSubscriptionsAsync` throws `PlatformNotSupportedException` there (`#if TVOS` / `#if os(tvOS)`). `InAppPurchaseManager` in `Platforms/iOS` and
   `Platforms/Android` is an `IShinyStartupTask`, so out-of-band updates (Ask to Buy, pending payments, renewals,
   refunds) reach `IPurchaseDelegate` from launch. Android uses `AndroidPlatform` for the current activity and main
   thread. No MAUI or Essentials APIs here - only `samples/Sample.InAppPurchases.Maui` references MAUI.

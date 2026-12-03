@@ -8,9 +8,10 @@
         <TargetFrameworks>$(BaseTargetFramework)</TargetFrameworks>
         <TargetFrameworks>$(TargetFrameworks);$(AndroidTarget)</TargetFrameworks>
         <TargetFrameworks>$(TargetFrameworks);$(IosTarget)</TargetFrameworks>
+        <TargetFrameworks>$(TargetFrameworks);$(TvOsTarget)</TargetFrameworks>
 
-        <Description>Cross-platform in-app purchases - consumables, non-consumables and auto-renewable subscriptions over StoreKit 2 on iOS and Google Play Billing 9 on Android</Description>
-        <PackageTags>shiny in-app-purchase iap storekit storekit2 google-play-billing subscriptions maui ios android</PackageTags>
+        <Description>Cross-platform in-app purchases - consumables, non-consumables and auto-renewable subscriptions over StoreKit 2 on iOS and tvOS and Google Play Billing 9 on Android</Description>
+        <PackageTags>shiny in-app-purchase iap storekit storekit2 google-play-billing subscriptions maui ios tvos android</PackageTags>
     </PropertyGroup>
 
     <ItemGroup>
@@ -23,15 +24,16 @@
 
     <!--
         StoreKit 2 is Swift-only, so native/ShinyStoreKit is a small @_cdecl C-ABI shim built into a dynamic
-        xcframework by build.sh (swiftc, no Xcode project) and consumed through NativeReference.
+        xcframework by build.sh (swiftc, no Xcode project) and consumed through NativeReference. The same xcframework
+        carries iOS and tvOS slices, and tvOS compiles Platforms\iOS (Directory.Build.targets).
     -->
-    <PropertyGroup Condition="$(TargetFramework.Contains('-ios'))">
+    <PropertyGroup Condition="($(TargetFramework.Contains('-ios')) Or $(TargetFramework.Contains('-tvos')))">
         <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
         <ShinyStoreKitNativeDir>$(MSBuildThisFileDirectory)..\..\native\ShinyStoreKit\</ShinyStoreKitNativeDir>
         <ShinyStoreKitXcframework>$(ShinyStoreKitNativeDir)build\ShinyStoreKit.xcframework</ShinyStoreKitXcframework>
     </PropertyGroup>
 
-    <ItemGroup Condition="$(TargetFramework.Contains('-ios'))">
+    <ItemGroup Condition="($(TargetFramework.Contains('-ios')) Or $(TargetFramework.Contains('-tvos')))">
         <ShinyStoreKitSwiftSource Include="$(ShinyStoreKitNativeDir)Sources\**\*.swift;$(ShinyStoreKitNativeDir)build.sh" />
 
         <!-- StoreKit 2 Swift bridge (dynamic framework). Embedded in consuming apps and packed into the nupkg. -->
@@ -43,7 +45,7 @@
 
     <Target Name="BuildShinyStoreKit"
             BeforeTargets="PrepareForBuild"
-            Condition="$(TargetFramework.Contains('-ios')) And $([MSBuild]::IsOSPlatform('OSX'))"
+            Condition="($(TargetFramework.Contains('-ios')) Or $(TargetFramework.Contains('-tvos'))) And $([MSBuild]::IsOSPlatform('OSX'))"
             Inputs="@(ShinyStoreKitSwiftSource)"
             Outputs="$(ShinyStoreKitXcframework)\Info.plist">
         <Exec Command="/bin/bash &quot;$(ShinyStoreKitNativeDir)build.sh&quot;" />
@@ -54,14 +56,14 @@
         items to consuming apps and into the nupkg - for binding projects. This is a plain library (no bgen), so run the
         same SDK target explicitly.
     -->
-    <PropertyGroup Condition="$(TargetFramework.Contains('-ios'))">
+    <PropertyGroup Condition="($(TargetFramework.Contains('-ios')) Or $(TargetFramework.Contains('-tvos')))">
         <NoBindingEmbedding>true</NoBindingEmbedding>
     </PropertyGroup>
 
     <!-- the SDK's _CreateBindingResourcePackage depends on app-only native reference expansion, so call its task directly -->
     <Target Name="ShinyStoreKitCreateNativeResourcePackage"
             AfterTargets="CoreCompile"
-            Condition="$(TargetFramework.Contains('-ios'))"
+            Condition="($(TargetFramework.Contains('-ios')) Or $(TargetFramework.Contains('-tvos')))"
             Inputs="@(NativeReference->'%(FullPath)\Info.plist')"
             Outputs="$(OutputPath)$(AssemblyName).resources.stamp">
         <CreateBindingResourcePackage

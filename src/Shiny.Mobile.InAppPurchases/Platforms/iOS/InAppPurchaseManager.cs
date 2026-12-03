@@ -122,7 +122,12 @@ public class InAppPurchaseManager(
 
 
     public Task ShowManageSubscriptionsAsync(string? productId = null, CancellationToken cancelToken = default)
+#if TVOS
+        // StoreKit has no subscription management sheet on tvOS - users manage subscriptions in Settings > Users and Accounts
+        => throw new PlatformNotSupportedException("Subscription management UI is not available on tvOS - users manage subscriptions in the Settings app");
+#else
         => StoreKitBridge.ShowManageSubscriptionsAsync(cancelToken);
+#endif
 
 
     void OnNativeUpdate(string json)
