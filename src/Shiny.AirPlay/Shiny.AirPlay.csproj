@@ -1,0 +1,49 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+    <PropertyGroup>
+        <TargetFrameworks>$(BaseTargetFramework)</TargetFrameworks>
+        <TargetFrameworks>$(TargetFrameworks);$(WindowsTarget)</TargetFrameworks>
+        <TargetFrameworks>$(TargetFrameworks);$(AndroidTarget)</TargetFrameworks>
+        <TargetFrameworks>$(TargetFrameworks);$(IosTarget)</TargetFrameworks>
+        <TargetFrameworks>$(TargetFrameworks);$(MacCatalystTarget)</TargetFrameworks>
+        <TargetFrameworks>$(TargetFrameworks);$(MacOsTarget)</TargetFrameworks>
+
+        <RootNamespace>Shiny.AirPlay</RootNamespace>
+        <ImplicitUsings>enable</ImplicitUsings>
+        <Description>Shiny AirPlay - discover AirPlay devices, stream audio (your own PCM or the whole device's audio) to AirPlay speakers and Apple TVs, and receive AirPlay audio on Android, macOS, Mac Catalyst, Windows and Linux, plus the system AirPlay route picker on iOS, Mac Catalyst and macOS</Description>
+        <PackageTags>airplay raop audio streaming speaker apple tv homepod ios android macos windows linux</PackageTags>
+
+        <!-- imported explicitly below so Platforms\AppleShared can be added to all three Apple targets -->
+        <ImportDirectoryBuildTargets>false</ImportDirectoryBuildTargets>
+    </PropertyGroup>
+
+    <!--
+        Windows: WASAPI (render + loopback capture) through [GeneratedComInterface], and Linux:
+        libpulse-simple through [LibraryImport] - both need unsafe for the source-generated marshalling.
+        macOS: CoreAudio's AudioObjectGetPropertyData for the default output device's transport type.
+    -->
+    <PropertyGroup>
+        <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    </PropertyGroup>
+
+    <ItemGroup>
+        <InternalsVisibleTo Include="Shiny.AirPlay.Tests" />
+    </ItemGroup>
+
+    <ItemGroup>
+        <ProjectReference Include="..\Shiny.Core\Shiny.Core.csproj" />
+        <ProjectReference Include="..\Shiny.Net.Discovery\Shiny.Net.Discovery.csproj" />
+    </ItemGroup>
+
+    <Import Project="$(MSBuildThisFileDirectory)..\..\Directory.Build.targets" />
+
+    <!--
+        The AVAudioEngine output and the AVRoutePickerView host are identical on iOS, Mac Catalyst
+        and macOS. Directory.Build.targets only shares Platforms\Shared, which Android and Windows also
+        compile and which therefore cannot reference AVFoundation. Hence an Apple-only shared folder.
+    -->
+    <ItemGroup Condition="$(TargetFramework.Contains('-ios')) OR $(TargetFramework.Contains('maccatalyst')) OR $(TargetFramework.Contains('-macos'))">
+        <Compile Include="Platforms\AppleShared\**\*.cs" />
+    </ItemGroup>
+
+</Project>

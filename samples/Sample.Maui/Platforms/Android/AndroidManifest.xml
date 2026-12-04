@@ -26,6 +26,10 @@
          activity come from the package and merge in automatically. -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!-- Shiny.AirPlay: streaming and receiving run in a mediaPlayback foreground service holding a Wi-Fi
+         and wake lock (system audio streaming adds mediaProjection + RECORD_AUDIO, declared above) -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.INTERNET" />

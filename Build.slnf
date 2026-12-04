@@ -49,6 +49,7 @@
             "src\\Shiny.Data.Sync\\Shiny.Data.Sync.csproj",
             "src\\Shiny.ScreenRecorder\\Shiny.ScreenRecorder.csproj",
             "src\\Shiny.ScreenRecorder.Linux\\Shiny.ScreenRecorder.Linux.csproj",
+      "src\\Shiny.AirPlay\\Shiny.AirPlay.csproj",
             "src\\Shiny.Gamepad\\Shiny.Gamepad.csproj",
             "src\\Shiny.Nfc\\Shiny.Nfc.csproj",
             "src\\Shiny.AppStore\\Shiny.AppStore.csproj",

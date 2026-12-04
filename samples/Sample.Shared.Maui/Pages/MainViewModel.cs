@@ -107,6 +107,7 @@ public partial class MainViewModel(INavigator navigator) : ObservableObject
         Add(FeatureGroup.Networking, "🔎 mDNS / Bonjour", "Browse DNS-SD services on the local network", "mdns");
         Add(FeatureGroup.Networking, "🛰️ SSDP / UPnP", "Find routers, media servers & smart TVs", "ssdp");
         Add(FeatureGroup.Networking, "🎥 WS-Discovery", "Find ONVIF cameras, WSD printers & PCs", "wsdiscovery");
+        Add(FeatureGroup.Networking, "🔊 AirPlay", "Stream audio to AirPlay speakers, or be one", "airplay");
 
         // --- Devices & peripherals ---
         Add(FeatureGroup.Peripherals, "🧾 Thermal Printer", "Print receipts to BLE & WiFi ESC/POS printers", "thermalprinter");

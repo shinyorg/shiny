@@ -11,6 +11,9 @@
     <true/>
     <key>com.apple.security.network.client</key>
     <true/>
+    <!-- Shiny.AirPlay: the receiver, the DACP remote-control endpoint and the RTP timing/control ports are servers -->
+    <key>com.apple.security.network.server</key>
+    <true/>
     <!-- Shiny.Printing: the macOS head prints through CUPS (lp), which a sandboxed app can only reach with this -->
     <key>com.apple.security.print</key>
     <true/>

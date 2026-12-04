@@ -139,6 +139,26 @@ Achievements / leaderboards / friends over GameKit (iOS, Mac Catalyst, macOS) an
   and is only kept for single-leaderboard views on iOS/Catalyst < 18. `GKLocalPlayer.LoadFriendsListAsync()` is the
   iOS 14.5 `loadFriends`; the binding's `LoadFriendsAsync` / `LoadFriendPlayersAsync` are the deprecated ones.
 
+## AirPlay (`Shiny.AirPlay`)
+
+AirPlay **audio** only - mirroring/video need FairPlay and are out of scope on every platform. All protocol code is
+managed and shared (`Protocol/`); platforms only supply `IAirPlayPlatform` (speaker output, system audio capture,
+route picker, background work).
+
+- **Two sender transports, chosen per device** (`AirPlayDeviceParser.PreferredProtocol`): RAOP (AirPlay 1, ALAC
+  "uncompressed" frames, AES-CBC + the AirPort RSA key when `et` lacks 0) and AirPlay 2 realtime audio (type 96,
+  NTP timing, HomeKit transient pair-setup or pair-verify, ChaCha20-Poly1305 RTSP + RTP). The receiver is RAOP only.
+- **Crypto is managed** (`Protocol/Crypto`: TweetNaCl-style Ed25519/X25519, SRP-6a, managed ChaCha20-Poly1305
+  fallback) because the BCL lacks them on some targets. The ALAC decoder is a port of Apple's Apache-2.0 reference.
+  `AirPortKey` embeds the widely published AirPort Express key (from shairport-sync) - receiving needs it.
+- **Testing against real receivers:** macOS's own AirPlay Receiver (ControlCenter) owns ports 5000/7000 on the
+  Mac and answers 403 to transient pairing unless set to "Anyone on the same network", so Docker port mapping of
+  shairport-sync is useless here. Put the probe *and* shairport-sync on one Docker bridge network instead
+  (`mikebrady/shairport-sync:classic` with `-o stdout` for RAOP). shairport-sync's AirPlay 2 build rejects NTP
+  streams ("ntp stream handling is not implemented") - it only proves pair-setup; the AirPlay 2 audio leg needs an
+  Apple TV / HomePod. pyatv (`atvremote --manual ... --protocol raop stream_file=`) is a handy third-party sender
+  for the receiver.
+
 ## Uno Platform hosting (`Shiny.Hosting.Uno` + `.WebAssembly`)
 
 Shiny runs inside the Uno.Extensions.Hosting container; `samples/Sample.Uno` (Uno.Sdk 7, Skia renderer) is the reference app.

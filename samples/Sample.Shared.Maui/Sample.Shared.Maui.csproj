@@ -85,6 +85,7 @@
         <ProjectReference Include="..\..\src\Shiny.Net.Discovery\Shiny.Net.Discovery.csproj" />
         <ProjectReference Include="..\..\src\Shiny.Net.Wifi\Shiny.Net.Wifi.csproj" />
         <ProjectReference Include="..\..\src\Shiny.ScreenRecorder\Shiny.ScreenRecorder.csproj" />
+        <ProjectReference Include="..\..\src\Shiny.AirPlay\Shiny.AirPlay.csproj" />
         <ProjectReference Include="..\..\src\Shiny.Printers.BluetoothLE\Shiny.Printers.BluetoothLE.csproj" />
         <ProjectReference Include="..\..\src\Shiny.Printers.Network\Shiny.Printers.Network.csproj" />
         <ProjectReference Include="..\..\src\Shiny.Printing\Shiny.Printing.csproj" />

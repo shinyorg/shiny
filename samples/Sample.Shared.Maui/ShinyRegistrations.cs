@@ -99,6 +99,11 @@ public static class ShinyRegistrations
         s.AddScreenRecorder();
 #endif
 
+        // AirPlay audio: every platform including Linux (net11.0). iOS can send but not receive -
+        // the sample page reads the sender / receiver Capabilities and only offers what works.
+        s.AddAirPlaySender();
+        s.AddAirPlayReceiver();
+
 #if IOS || ANDROID || MACCATALYST
         // GPS / Geofencing: Shiny.Locations only has a concrete platform
         // implementation for iOS and Android today.

@@ -26,6 +26,7 @@
         <Project Path="tests/Shiny.Net.Vpn.Tests/Shiny.Net.Vpn.Tests.csproj" />
         <Project Path="tests/Shiny.Wearables.Tests/Shiny.Wearables.Tests.csproj" />
         <Project Path="tests/Shiny.ScreenRecorder.Tests/Shiny.ScreenRecorder.Tests.csproj" />
+        <Project Path="tests/Shiny.AirPlay.Tests/Shiny.AirPlay.Tests.csproj" />
         <Project Path="tests/Shiny.Gamepad.Tests/Shiny.Gamepad.Tests.csproj" />
         <Project Path="tests/Shiny.Nfc.Tests/Shiny.Nfc.Tests.csproj" />
         <Project Path="tests/Shiny.AppStore.Tests/Shiny.AppStore.Tests.csproj" />
@@ -126,6 +127,7 @@
     <Project Path="src\Shiny.Push\Shiny.Push.csproj" />
     <Project Path="src\Shiny.ScreenRecorder\Shiny.ScreenRecorder.csproj" />
     <Project Path="src\Shiny.ScreenRecorder.Linux\Shiny.ScreenRecorder.Linux.csproj" />
+    <Project Path="src\Shiny.AirPlay\Shiny.AirPlay.csproj" />
     <Project Path="src\Shiny.Gamepad\Shiny.Gamepad.csproj" />
     <Project Path="src\Shiny.Nfc\Shiny.Nfc.csproj" />
     <Project Path="src\Shiny.AppStore\Shiny.AppStore.csproj" />

@@ -51,6 +51,9 @@
         <string>_http._tcp</string>
         <string>_ipp._tcp</string>
         <string>_airplay._tcp</string>
+        <!-- Shiny.AirPlay: AirPlay 1 speakers, and the DACP remote-control service speakers call back on -->
+        <string>_raop._tcp</string>
+        <string>_dacp._tcp</string>
         <!-- Shiny.Printers.Network: raw (port 9100) and LPR receipt printers -->
         <string>_pdl-datastream._tcp</string>
         <string>_printer._tcp</string>

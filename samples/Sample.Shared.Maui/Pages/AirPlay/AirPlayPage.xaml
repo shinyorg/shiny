@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<ContentPage xmlns="http://schemas.microsoft.com/dotnet/2021/maui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2009/xaml"
+             xmlns:vm="clr-namespace:Sample.Shared.Maui.Pages.AirPlay"
+             x:Class="Sample.Shared.Maui.Pages.AirPlay.AirPlayPage"
+             x:DataType="vm:AirPlayViewModel"
+             Title="AirPlay">
+    <ScrollView>
+        <VerticalStackLayout Padding="16" Spacing="8">
+
+            <Label Text="Sender Capabilities" FontAttributes="Bold" />
+            <Label Text="{Binding SenderCapabilities}" FontSize="11" TextColor="Gray" />
+            <Label Text="{Binding Status}" FontAttributes="Italic" />
+            <ActivityIndicator IsRunning="{Binding IsBusy}" IsVisible="{Binding IsBusy}" />
+
+            <!-- discovery runs while the page is open -->
+            <HorizontalStackLayout Spacing="8">
+                <Label Text="Devices" FontAttributes="Bold" VerticalOptions="Center" />
+                <ActivityIndicator IsRunning="{Binding IsDiscovering}" HeightRequest="16" WidthRequest="16" />
+            </HorizontalStackLayout>
+            <Picker ItemsSource="{Binding Devices}"
+                    ItemDisplayBinding="{Binding Display}"
+                    SelectedItem="{Binding SelectedDevice, Mode=TwoWay}"
+                    Title="Pick an AirPlay device" />
+
+            <Button Text="Connect" Command="{Binding ConnectCommand}" IsEnabled="{Binding IsNotConnected}" />
+
+            <VerticalStackLayout Spacing="8" IsVisible="{Binding IsConnected}">
+                <Label Text="{Binding Volume, StringFormat='Volume {0:P0}'}" />
+                <Slider Minimum="0" Maximum="1" Value="{Binding Volume, Mode=TwoWay}" />
+
+                <Button Text="Play test tone" Command="{Binding PlayToneCommand}" />
+                <!-- Android 10+, macOS 13+, Windows, Linux -->
+                <Button Text="Stream this device's audio" Command="{Binding StartSystemAudioCommand}" IsVisible="{Binding CanSystemAudio}" />
+                <Button Text="Stop streaming" Command="{Binding StopStreamingCommand}" IsEnabled="{Binding IsStreaming}" />
+                <Button Text="Disconnect" Command="{Binding DisconnectCommand}" />
+            </VerticalStackLayout>
+
+            <!-- iOS, Mac Catalyst, macOS -->
+            <Button Text="System AirPlay picker" Command="{Binding ShowRoutePickerCommand}" IsVisible="{Binding CanRoutePicker}" />
+
+            <BoxView HeightRequest="1" Color="LightGray" Margin="0,8" />
+
+            <Label Text="Receiver" FontAttributes="Bold" />
+            <Label Text="{Binding ReceiverCapabilities}" FontSize="11" TextColor="Gray" />
+            <VerticalStackLayout Spacing="8" IsVisible="{Binding CanReceive}">
+                <Entry Text="{Binding ReceiverName, Mode=TwoWay}" Placeholder="Receiver name" IsEnabled="{Binding IsNotReceiving}" />
+                <Button Text="Start / Stop receiver" Command="{Binding ToggleReceiverCommand}" />
+                <Label Text="{Binding ReceiverStatus}" FontAttributes="Italic" />
+                <Label Text="{Binding NowPlaying}" FontSize="16" />
+            </VerticalStackLayout>
+
+        </VerticalStackLayout>
+    </ScrollView>
+</ContentPage>
