@@ -170,10 +170,12 @@ export async function cancel() {
 }
 
 // returns the recording to .NET as a stream reference rather than base64 - a few minutes of screen
-// capture is tens of megabytes, and base64 would inflate it by a third and copy it twice
+// capture is tens of megabytes, and base64 would inflate it by a third and copy it twice. Blazor turns
+// a returned Blob into an IJSStreamReference itself; wrapping it in createJSStreamReference here would
+// hand .NET a reference to a reference, and OpenReadStreamAsync would fail
 export function read() {
     if (!blob) throw new Error('There is no recording to read');
-    return DotNet.createJSStreamReference(blob);
+    return blob;
 }
 
 export function download(fileName) {

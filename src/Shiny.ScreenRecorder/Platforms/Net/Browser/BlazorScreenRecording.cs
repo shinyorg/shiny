@@ -1,3 +1,5 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
 using Microsoft.Extensions.Logging;
 using Microsoft.JSInterop;
 
@@ -38,10 +40,15 @@ class BlazorScreenRecording : AbstractScreenRecording
             this.Request.IncludeSystemAudio
         );
 
+        // IJSRuntime serializes arguments as object, so the trimmer never learns that System.Text.Json
+        // reads StartOptions' constructor parameters - a trimmed publish drops their names and the call
+        // throws ConstructorContainsNullParameterNames. A source-generated JsonElement goes across as-is
+        var json = JsonSerializer.SerializeToElement(options, BlazorScreenRecordingJsonContext.Default.StartOptions);
+
         StartResult result;
         try
         {
-            result = await this.module.InvokeAsync<StartResult>("start", ct, this.selfRef, options).ConfigureAwait(false);
+            result = await this.module.InvokeAsync<StartResult>("start", ct, this.selfRef, json).ConfigureAwait(false);
         }
         catch (JSException ex)
         {
@@ -110,7 +117,12 @@ class BlazorScreenRecording : AbstractScreenRecording
     protected override void DeleteOutput() { }
 
 
-    record StartOptions(int? FrameRate, int? VideoBitrate, int? MaxWidth, bool IncludeMicrophone, bool IncludeSystemAudio);
+    internal record StartOptions(int? FrameRate, int? VideoBitrate, int? MaxWidth, bool IncludeMicrophone, bool IncludeSystemAudio);
     record StartResult(int Width, int Height, string MimeType);
     record StopResult(long ByteSize, int Width, int Height, string MimeType);
 }
+
+
+[JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase)]
+[JsonSerializable(typeof(BlazorScreenRecording.StartOptions))]
+partial class BlazorScreenRecordingJsonContext : JsonSerializerContext;
