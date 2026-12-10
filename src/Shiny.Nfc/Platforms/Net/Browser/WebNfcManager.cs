@@ -1,3 +1,4 @@
+using System.Runtime.Versioning;
 using Microsoft.Extensions.Logging;
 using Microsoft.JSInterop;
 using Shiny.Nfc.Infrastructure;
@@ -34,17 +35,34 @@ class WebNfcManager(IJSRuntime js, ILogger<WebNfcManager> logger) : AbstractNfcM
     }
 
 
-    // feature detection needs a JS round trip; RequestAccess and Scan both fill this in
-    public override NfcCapabilities Capabilities => this.supported == false
-        ? NfcCapabilities.None
-        : NfcCapabilities.ReadNdef | NfcCapabilities.WriteNdef | NfcCapabilities.MakeReadOnly | NfcCapabilities.TagIdentifier;
+    // Web NFC exists only where NDEFReader does (Chrome on Android, in a secure context). Desktop
+    // Chromium knows the permission name but has no NDEFReader, so the check has to be on the API
+    // itself - and it can be made synchronously in WebAssembly, so Capabilities is right before the
+    // first RequestAccess or Scan
+    public override NfcCapabilities Capabilities => (this.supported ??= DetectWebNfc())
+        ? NfcCapabilities.ReadNdef | NfcCapabilities.WriteNdef | NfcCapabilities.MakeReadOnly | NfcCapabilities.TagIdentifier
+        : NfcCapabilities.None;
+
+
+    static bool DetectWebNfc()
+    {
+        if (!OperatingSystem.IsBrowser())
+            return false;
+
+        return HasNdefReader();
+    }
+
+
+    [SupportedOSPlatform("browser")]
+    static bool HasNdefReader()
+        => System.Runtime.InteropServices.JavaScript.JSHost.GlobalThis.HasProperty("NDEFReader") && System.Runtime.InteropServices.JavaScript.JSHost.GlobalThis.GetPropertyAsBoolean("isSecureContext");
 
 
     public override async Task<AccessState> RequestAccess(CancellationToken ct = default)
     {
         var m = await this.GetModule().ConfigureAwait(false);
         var state = await m.InvokeAsync<string>("permission", ct).ConfigureAwait(false);
-        this.supported = state != "unsupported";
+        this.supported = state is not ("unsupported" or "insecure");
 
         return state switch
         {
