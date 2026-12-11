@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
@@ -57,7 +58,8 @@ public class BrowserHttpTransferManager(
     public async Task<IList<HttpTransfer>> GetTransfers()
     {
         var mod = await this.EnsureInit().ConfigureAwait(false);
-        var entries = await mod.InvokeAsync<JsTransferEntry[]>("getAll").ConfigureAwait(false);
+        var json = await mod.InvokeAsync<JsonElement>("getAll").ConfigureAwait(false);
+        var entries = json.Deserialize(BrowserHttpTransferJsonContext.Default.JsTransferEntryArray) ?? [];
         return entries.Select(ToTransfer).ToList();
     }
 
@@ -104,7 +106,7 @@ public class BrowserHttpTransferManager(
             // afterwards let the service worker send the upload before its body existed
             await mod.InvokeVoidAsync(
                 "queue",
-                entry,
+                ToJson(entry),
                 Convert.ToBase64String(fileBytes),
                 "application/octet-stream"
             ).ConfigureAwait(false);
@@ -114,14 +116,14 @@ public class BrowserHttpTransferManager(
             var fileBytes = await ReadLocalFileAsync(request.LocalFilePath).ConfigureAwait(false);
             await mod.InvokeVoidAsync(
                 "queue",
-                entry,
+                ToJson(entry),
                 Convert.ToBase64String(fileBytes),
                 request.HttpContent?.ContentType ?? "application/octet-stream"
             ).ConfigureAwait(false);
         }
         else
         {
-            await mod.InvokeVoidAsync("queue", entry).ConfigureAwait(false);
+            await mod.InvokeVoidAsync("queue", ToJson(entry)).ConfigureAwait(false);
         }
 
         var transfer = new HttpTransfer(
@@ -283,8 +285,19 @@ public class BrowserHttpTransferManager(
     async Task<JsTransferEntry?> GetEntry(string identifier)
     {
         var mod = await this.EnsureInit().ConfigureAwait(false);
-        return await mod.InvokeAsync<JsTransferEntry?>("get", identifier).ConfigureAwait(false);
+        var json = await mod.InvokeAsync<JsonElement>("get", identifier).ConfigureAwait(false);
+        return json.ValueKind == JsonValueKind.Object
+            ? json.Deserialize(BrowserHttpTransferJsonContext.Default.JsTransferEntry)
+            : null;
     }
+
+
+    // Entries cross the interop boundary as JSON from BrowserHttpTransferJsonContext, never as objects for
+    // JSInterop to reflect over. Passed as an object, the trimmer saw nothing read FormData.Fields or
+    // JsFormFile.Filename and removed them, so multipart uploads reached the service worker without their
+    // form fields in a trimmed publish; read back as JsTransferEntry[], the element types lost their constructors.
+    static JsonElement ToJson(JsTransferEntry entry)
+        => JsonSerializer.SerializeToElement(entry, BrowserHttpTransferJsonContext.Default.JsTransferEntry);
 
 
     static async Task<byte[]> ReadLocalFileAsync(string path)
@@ -356,7 +369,7 @@ public class BrowserHttpTransferManager(
     }
 
 
-    class JsTransferEntry
+    internal class JsTransferEntry
     {
         [JsonPropertyName("identifier")] public string Identifier { get; set; } = "";
         [JsonPropertyName("uri")] public string Uri { get; set; } = "";
@@ -371,18 +384,23 @@ public class BrowserHttpTransferManager(
         [JsonPropertyName("updatedAt")] public long UpdatedAt { get; set; }
     }
 
-    class JsFormData
+    internal class JsFormData
     {
         [JsonPropertyName("fields")] public IDictionary<string, string>? Fields { get; set; }
         [JsonPropertyName("file")] public JsFormFile? File { get; set; }
     }
 
-    class JsFormFile
+    internal class JsFormFile
     {
         [JsonPropertyName("name")] public string Name { get; set; } = "file";
         [JsonPropertyName("filename")] public string Filename { get; set; } = "file";
     }
 }
+
+
+[JsonSerializable(typeof(BrowserHttpTransferManager.JsTransferEntry))]
+[JsonSerializable(typeof(BrowserHttpTransferManager.JsTransferEntry[]))]
+partial class BrowserHttpTransferJsonContext : JsonSerializerContext;
 
 
 public class HttpTransferException(string message, int statusCode) : Exception(message)

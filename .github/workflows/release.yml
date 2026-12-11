@@ -51,6 +51,12 @@ jobs:
       run: sudo xcode-select -s /Applications/Xcode_27.1.app/Contents/Developer && xcodebuild -version
 
     # Release packs on build (GeneratePackageOnBuild); Version overrides the 0.0.0-dev default in Directory.Build.props
+    # Publishes tests/Shiny.TrimTests fully trimmed (as Blazor WebAssembly does) and runs it: JSInterop
+    # deserializes by reflection without a build warning, so trim breaks in browser code only show at runtime.
+    # Before Build, so a failure stops the run before anything is packed.
+    - name: Trim tests
+      run: tests/Shiny.TrimTests/run.sh
+
     - name: Build
       run: dotnet build Build.slnf /restore -m -property:Configuration=Release -property:EnableWindowsTargeting=true -property:Version="$VERSION"
 

@@ -1,3 +1,5 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
 using Microsoft.Extensions.Logging;
 using Microsoft.JSInterop;
 using Shiny.Gamepad.Infrastructure;
@@ -81,9 +83,11 @@ public class BlazorGamepadManager : AbstractGamepadManager, IAsyncDisposable
 
         this.reference = DotNetObjectReference.Create(this);
 
-        var existing = await module
-            .InvokeAsync<BlazorGamepadInfo[]>("start", ct, this.reference)
+        var existingJson = await module
+            .InvokeAsync<JsonElement>("start", ct, this.reference)
             .ConfigureAwait(false);
+
+        var existing = existingJson.Deserialize(BlazorGamepadJsonContext.Default.BlazorGamepadInfoArray) ?? [];
 
         foreach (var info in existing)
             this.Track(info);
@@ -92,9 +96,20 @@ public class BlazorGamepadManager : AbstractGamepadManager, IAsyncDisposable
     }
 
 
+    // The [JSInvokable] methods take JsonElement and read it through BlazorGamepadJsonContext. JSInterop
+    // deserializes a typed parameter by reflection, which the trimmer can't see: in a trimmed publish the
+    // records lost their constructors and no controller ever connected (DeserializeNoConstructor). The
+    // source-generated context keeps everything it needs, under trimming and native AOT alike.
+
     /// <summary>Called from JavaScript when a controller becomes visible to the page.</summary>
+    /// <param name="info">A <see cref="BlazorGamepadInfo"/> as JSON.</param>
     [JSInvokable]
-    public void OnConnected(BlazorGamepadInfo info) => this.Track(info);
+    public void OnConnected(JsonElement info)
+    {
+        var parsed = info.Deserialize(BlazorGamepadJsonContext.Default.BlazorGamepadInfo);
+        if (parsed != null)
+            this.Track(parsed);
+    }
 
 
     /// <summary>Called from JavaScript when a controller goes away.</summary>
@@ -118,20 +133,26 @@ public class BlazorGamepadManager : AbstractGamepadManager, IAsyncDisposable
     /// Batched rather than one call per controller: two players moving at once is one interop call
     /// per frame, not two.
     /// </remarks>
+    /// <param name="states">An array of <see cref="BlazorGamepadState"/> as JSON.</param>
     [JSInvokable]
-    public void OnStates(BlazorGamepadState[] states)
+    public void OnStates(JsonElement states)
     {
-        foreach (var state in states)
-        {
-            string? id;
-            lock (this.byIndex)
-            {
-                if (!this.byIndex.TryGetValue(state.Index, out id))
-                    continue;
-            }
+        var parsed = states.Deserialize(BlazorGamepadJsonContext.Default.BlazorGamepadStateArray) ?? [];
+        foreach (var state in parsed)
+            this.FindByIndex(state.Index)?.Apply(state);
+    }
 
-            (this.Find(id) as BlazorGamepad)?.Apply(state);
+
+    BlazorGamepad? FindByIndex(int index)
+    {
+        string? id;
+        lock (this.byIndex)
+        {
+            if (!this.byIndex.TryGetValue(index, out id))
+                return null;
         }
+
+        return this.Find(id) as BlazorGamepad;
     }
 
 
@@ -177,3 +198,11 @@ public class BlazorGamepadManager : AbstractGamepadManager, IAsyncDisposable
         this.reference = null;
     }
 }
+
+
+// JSInterop's own options: camelCase names, read case-insensitively
+[JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase, PropertyNameCaseInsensitive = true)]
+[JsonSerializable(typeof(BlazorGamepadInfo))]
+[JsonSerializable(typeof(BlazorGamepadInfo[]))]
+[JsonSerializable(typeof(BlazorGamepadState[]))]
+partial class BlazorGamepadJsonContext : JsonSerializerContext;

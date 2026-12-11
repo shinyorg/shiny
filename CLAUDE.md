@@ -65,6 +65,22 @@ warnings - keep it that way. Fix with annotations (`[DynamicallyAccessedMembers]
 `[RequiresDynamicCode]` next to a safe overload. `[UnconditionalSuppressMessage]` only with a justification that is
 actually true (see `Platforms/Net/Browser/JsInProcessExtensions.cs`).
 
+Zero warnings doesn't cover browser code: JSInterop serializes `[JSInvokable]` parameters, `object` arguments and
+the element/nested types of `InvokeAsync<T>` results by reflection **without warning**, and trimming then removes
+constructors and getters (Gamepad, BLE scan results, multipart HTTP uploads and ScreenRecorder all shipped broken
+this way: fine in Debug, broken in a Release publish). Rules for `Platforms/Net/Browser`:
+
+- Anything that isn't a primitive or a flat type returned straight from `InvokeAsync<T>` crosses as a `JsonElement`
+  read or written through a source-generated `JsonSerializerContext` (`[JSInvokable] void OnX(JsonElement x)`,
+  `InvokeAsync<JsonElement>`, `JsonSerializer.SerializeToElement(...)` for arguments). Match JSInterop's options:
+  camelCase, case-insensitive.
+- **`tests/Shiny.TrimTests/run.sh`** publishes a console app trimmed the way Blazor WebAssembly is (full trimming,
+  reflection JSON on) and drives each module's real browser code through a fake `JSRuntime` and JSInterop's own
+  dispatcher. CI and `release.yml` run it before Build. Add a scenario when you add or change browser interop, using
+  only the public API an app would call (a scenario that also calls a sibling method can keep a type alive and hide
+  the bug). It is trimmed-only on purpose: JSInterop isn't native-AOT compatible, and Blazor's AOT (Mono) keeps
+  reflection.
+
 ### Release notes
 
 Notes use the `<RN>` component (`import RN from '/src/components/ReleaseNote.astro'`), with

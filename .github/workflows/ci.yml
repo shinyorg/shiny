@@ -54,6 +54,12 @@ jobs:
         -sdk iphonesimulator -configuration Release
         build CODE_SIGNING_ALLOWED=NO
 
+    # Publishes tests/Shiny.TrimTests fully trimmed (as Blazor WebAssembly does) and runs it: JSInterop
+    # deserializes by reflection without a build warning, so trim breaks in browser code only show at runtime.
+    # Before Build, so a failure stops the run before anything is packed.
+    - name: Trim tests
+      run: tests/Shiny.TrimTests/run.sh
+
     - name: Build
       run: dotnet build Build.slnf /restore -m -property:Configuration=Release -property:EnableWindowsTargeting=true
 

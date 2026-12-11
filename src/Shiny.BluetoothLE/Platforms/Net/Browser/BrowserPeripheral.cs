@@ -5,6 +5,7 @@ using System.Reactive;
 using System.Reactive.Disposables;
 using System.Reactive.Linq;
 using System.Reactive.Subjects;
+using System.Text.Json;
 using System.Threading.Tasks;
 using Microsoft.JSInterop;
 using Shiny.BluetoothLE.Infrastructure;
@@ -154,9 +155,12 @@ public class BrowserPeripheral : IPeripheral, IAsyncDisposable
     public IObservable<IReadOnlyList<BleCharacteristicInfo>> GetCharacteristics(string serviceUuid) => this.Invoke(async module =>
     {
         var service = new BleServiceInfo(serviceUuid);
-        var results = await module
-            .InvokeAsync<JsCharacteristic[]>("getCharacteristics", this.Uuid, serviceUuid)
+        // read through BrowserBleJsonContext: as InvokeAsync<JsCharacteristic[]> the trimmer keeps the array
+        // but not the element type's constructor
+        var json = await module
+            .InvokeAsync<JsonElement>("getCharacteristics", this.Uuid, serviceUuid)
             .ConfigureAwait(false);
+        var results = json.Deserialize(BrowserBleJsonContext.Default.JsCharacteristicArray) ?? [];
 
         return (IReadOnlyList<BleCharacteristicInfo>)results
             .Select(x => new BleCharacteristicInfo(service, x.Uuid, false, (CharacteristicProperties)x.Properties))
@@ -326,7 +330,7 @@ public class BrowserPeripheral : IPeripheral, IAsyncDisposable
         => new(new BleServiceInfo(serviceUuid), characteristicUuid, isNotifying, (CharacteristicProperties)0);
 
 
-    class JsCharacteristic
+    internal class JsCharacteristic
     {
         public string Uuid { get; set; } = null!;
         public int Properties { get; set; }

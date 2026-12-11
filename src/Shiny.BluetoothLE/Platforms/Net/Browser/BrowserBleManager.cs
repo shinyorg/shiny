@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Reactive.Disposables;
 using System.Reactive.Linq;
+using System.Text.Json;
 using System.Threading.Tasks;
 using Microsoft.JSInterop;
 using Shiny.BluetoothLE.Infrastructure;
@@ -124,7 +125,10 @@ public class BrowserBleManager(IJSRuntime jsRuntime) : IBleManager, IAsyncDispos
         try
         {
             var uuids = scanConfig?.ServiceUuids ?? [];
-            var result = await module.InvokeAsync<JsScanResult?>("requestDevice", uuids).ConfigureAwait(false);
+            var json = await module.InvokeAsync<JsonElement>("requestDevice", uuids).ConfigureAwait(false);
+            var result = json.ValueKind == JsonValueKind.Object
+                ? json.Deserialize(BrowserBleJsonContext.Default.JsScanResult)
+                : null;
 
             // null means the user dismissed the chooser - complete quietly rather than erroring.
             if (result is not null)

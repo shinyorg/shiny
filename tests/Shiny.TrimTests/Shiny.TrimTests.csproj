@@ -1,0 +1,55 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+    <!--
+        Runtime trim/AOT tests. Build warnings can't catch everything: JSInterop deserializes [JSInvokable]
+        parameters by reflection without a warning, so a record whose constructor the trimmer removed compiles
+        clean and only fails in a published app. This app is published the way a Blazor WebAssembly app is
+        (full trimming) or as native AOT, then run - see run.sh.
+
+        Not an xunit project on purpose: test discovery is reflection, which is the thing under test.
+    -->
+    <PropertyGroup>
+        <OutputType>Exe</OutputType>
+        <TargetFramework>$(BaseTargetFramework)</TargetFramework>
+        <IsPackable>false</IsPackable>
+        <GeneratePackageOnBuild>false</GeneratePackageOnBuild>
+        <GenerateDocumentationFile>false</GenerateDocumentationFile>
+        <Nullable>enable</Nullable>
+        <ImplicitUsings>enable</ImplicitUsings>
+        <RootNamespace>Shiny.TrimTests</RootNamespace>
+
+        <!-- the browser code paths are what's tested; they are plain net11.0 code driven through a fake JSRuntime -->
+        <NoWarn>$(NoWarn);CA1416</NoWarn>
+
+        <PublishTrimmed>true</PublishTrimmed>
+        <!--
+            Blazor WebAssembly defaults to partial (only IsTrimmable assemblies - every Shiny library is one) and
+            turns reflection-based System.Text.Json back on, because JSInterop serializes through it. full is the
+            stricter of the two and what size-conscious apps set.
+        -->
+        <TrimMode>full</TrimMode>
+        <JsonSerializerIsReflectionEnabledByDefault>true</JsonSerializerIsReflectionEnabledByDefault>
+        <SelfContained>true</SelfContained>
+        <UseCurrentRuntimeIdentifier>true</UseCurrentRuntimeIdentifier>
+        <!--
+            Build-time trim warnings are Build.slnf's job (it has none). JSInterop's own dispatcher warns here
+            (IL2065/IL2111) the same way it does in every Blazor app, which Blazor hides - so do the same.
+        -->
+        <SuppressTrimAnalysisWarnings>true</SuppressTrimAnalysisWarnings>
+    </PropertyGroup>
+
+    <ItemGroup>
+        <PackageReference Include="Microsoft.JSInterop" />
+    </ItemGroup>
+
+    <ItemGroup>
+        <ProjectReference Include="..\..\src\Shiny.Gamepad\Shiny.Gamepad.csproj" />
+        <ProjectReference Include="..\..\src\Shiny.Gps\Shiny.Gps.csproj" />
+        <ProjectReference Include="..\..\src\Shiny.BluetoothLE\Shiny.BluetoothLE.csproj" />
+        <ProjectReference Include="..\..\src\Shiny.Push\Shiny.Push.csproj" />
+        <ProjectReference Include="..\..\src\Shiny.Net.Http\Shiny.Net.Http.csproj" />
+        <ProjectReference Include="..\..\src\Shiny.Printers\Shiny.Printers.csproj" />
+        <ProjectReference Include="..\..\src\Shiny.ScreenRecorder\Shiny.ScreenRecorder.csproj" />
+    </ItemGroup>
+
+</Project>

@@ -59,3 +59,14 @@ public class JsScanResult
     [JsonPropertyName("serviceData")]
     public JsAdvertisementServiceData[]? ServiceData { get; set; }
 }
+
+
+// Web Bluetooth payloads are read through this rather than by JSInterop's reflection: JsScanResult nests
+// JsManufacturerData / JsAdvertisementServiceData and JsCharacteristic arrives as an array, and in both cases
+// the trimmer kept the outer type but dropped the inner type's constructor - every scan result with
+// manufacturer or service data failed to deserialize in a trimmed publish (DeserializeNoConstructor).
+// JSInterop's own options: camelCase names, read case-insensitively.
+[JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase, PropertyNameCaseInsensitive = true)]
+[JsonSerializable(typeof(JsScanResult))]
+[JsonSerializable(typeof(BrowserPeripheral.JsCharacteristic[]))]
+partial class BrowserBleJsonContext : JsonSerializerContext;
