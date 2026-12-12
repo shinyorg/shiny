@@ -36,16 +36,23 @@ internal static class Dmap
     }
 
 
-    /// <summary>Parses a DMAP container into tag -> value (nested "mlit" is flattened).</summary>
+    /// <summary>
+    /// How many "mlit" containers deep <see cref="Decode"/> descends. Senders nest one level; the cap stops a
+    /// crafted body (any LAN host can send one to the receiver) from recursing until the stack overflows.
+    /// </summary>
+    internal const int MaxDepth = 8;
+
+
+    /// <summary>Parses a DMAP container into tag -> value (nested "mlit" is flattened, up to <see cref="MaxDepth"/>).</summary>
     public static Dictionary<string, byte[]> Decode(ReadOnlySpan<byte> data)
     {
         var result = new Dictionary<string, byte[]>(StringComparer.Ordinal);
-        DecodeInto(data, result);
+        DecodeInto(data, result, 0);
         return result;
     }
 
 
-    static void DecodeInto(ReadOnlySpan<byte> data, Dictionary<string, byte[]> result)
+    static void DecodeInto(ReadOnlySpan<byte> data, Dictionary<string, byte[]> result, int depth)
     {
         var offset = 0;
         while (offset + 8 <= data.Length)
@@ -57,7 +64,11 @@ internal static class Dmap
 
             var value = data.Slice(offset + 8, length);
             if (tag == "mlit")
-                DecodeInto(value, result);
+            {
+                // containers past the cap are skipped, not parsed
+                if (depth < MaxDepth)
+                    DecodeInto(value, result, depth + 1);
+            }
             else
                 result[tag] = value.ToArray();
 

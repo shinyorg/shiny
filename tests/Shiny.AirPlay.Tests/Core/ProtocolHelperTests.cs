@@ -73,6 +73,33 @@ public class ProtocolHelperTests
 
 
     [Fact]
+    public void Dmap_DeepNesting_DoesNotOverflow()
+    {
+        // 200,000 nested "mlit" containers (1.6 MB) used to recurse once per level and crash the process
+        const int levels = 200_000;
+        var bytes = new byte[levels * 8];
+        for (var i = 0; i < levels; i++)
+        {
+            Encoding.ASCII.GetBytes("mlit", bytes.AsSpan(i * 8, 4));
+            System.Buffers.Binary.BinaryPrimitives.WriteInt32BigEndian(bytes.AsSpan(i * 8 + 4), bytes.Length - (i + 1) * 8);
+        }
+        Assert.Empty(Dmap.Decode(bytes));
+    }
+
+
+    [Fact]
+    public void Dmap_NestingUpToMaxDepth_IsRead()
+    {
+        var bytes = Dmap.Item("minm", Encoding.UTF8.GetBytes("Song"));
+        for (var i = 0; i < Dmap.MaxDepth; i++)
+            bytes = Dmap.Item("mlit", bytes);
+
+        Assert.Equal("Song", Encoding.UTF8.GetString(Dmap.Decode(bytes)["minm"]));
+        Assert.False(Dmap.Decode(Dmap.Item("mlit", bytes)).ContainsKey("minm"));
+    }
+
+
+    [Fact]
     public void Sdp_Parses()
     {
         var sdp = RaopSdp.Parse("v=0\r\nm=audio 0 RTP/AVP 96\r\na=rtpmap:96 AppleLossless\r\na=fmtp:96 352 0 16 40 10 14 2 255 0 0 44100\r\na=aesiv:AAECAwQFBgcICQoLDA0ODw\r\n");
