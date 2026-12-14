@@ -77,6 +77,18 @@ abstract class DnsResourceRecord
     protected abstract void WriteData(DnsWriter writer);
 
 
+    /// <summary>
+    /// The record's RDATA as uncompressed wire bytes - written alone, so a name in it has nothing
+    /// earlier to point at. RFC 6762 section 8.2 compares records by exactly these bytes.
+    /// </summary>
+    public byte[] RData()
+    {
+        var writer = new DnsWriter();
+        this.WriteData(writer);
+        return writer.ToArray();
+    }
+
+
     public void Write(DnsWriter writer)
     {
         writer.WriteName(this.Name);

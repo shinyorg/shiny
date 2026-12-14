@@ -146,6 +146,7 @@ sealed class ManagedPublication : IMdnsPublication
     {
         var conflict = false;
         var probeName = this.fullName;
+        IReadOnlyList<DnsResourceRecord> proposed = [this.BuildSrv(HostTtl), this.BuildTxt(SharedTtl)];
 
         // multicast loopback hands our own probe straight back to us, and its authority section
         // carries the very records we are claiming - without a marker we would always lose to
@@ -157,11 +158,12 @@ sealed class ManagedPublication : IMdnsPublication
             if (message.Id == probeId)
                 return;
 
-            // somebody answering for the name owns it, and somebody probing for it at the same
-            // time as us is a tie we concede rather than fight
+            // somebody answering for the name with other records owns it, and somebody probing
+            // for it at the same time as us is settled by the RFC 6762 tiebreak - never by the
+            // transaction id alone, which a reflector or gateway may have rewritten
             var claimed = message.IsResponse
-                ? message.Answers.Any(x => x.Name.Equals(probeName))
-                : message.Authorities.Any(x => x.Name.Equals(probeName));
+                ? ProbeConflict.ResponseClaims(message, probeName, proposed)
+                : ProbeConflict.ProbeBeats(message, probeName, proposed);
 
             if (claimed)
                 Volatile.Write(ref conflict, true);
@@ -185,8 +187,8 @@ sealed class ManagedPublication : IMdnsPublication
 
                 // RFC 6762 section 8.2 - the proposed records go in the authority section so a
                 // simultaneous prober can break the tie without another round trip
-                probe.Authorities.Add(this.BuildSrv(HostTtl));
-                probe.Authorities.Add(this.BuildTxt(SharedTtl));
+                foreach (var record in proposed)
+                    probe.Authorities.Add(record);
 
                 await this.client.Send(probe, ct).ConfigureAwait(false);
                 await Task.Delay(probeInterval, ct).ConfigureAwait(false);
