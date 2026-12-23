@@ -15,6 +15,9 @@ public partial class LiveActivityViewModel(ILiveActivityManager manager, IDialog
     [ObservableProperty] string shortStatus = "12 min";
     [ObservableProperty] double progress = 0.25;
     [ObservableProperty] bool useTimer = true;
+    // Optional APNs broadcast channel (iOS 18+). One server push to the channel updates every activity following it.
+    // A channel replaces the per-activity push token, so RequestPushToken is turned off when one is set.
+    [ObservableProperty] string channelId = string.Empty;
 
     public bool IsSupported => manager.IsSupported;
 
@@ -51,11 +54,14 @@ public partial class LiveActivityViewModel(ILiveActivityManager manager, IDialog
 
         try
         {
+            var channel = String.IsNullOrWhiteSpace(this.ChannelId) ? null : this.ChannelId.Trim();
             await manager.Start(new LiveActivityRequest
             {
                 Kind = "delivery",
                 Attributes = new Dictionary<string, string> { ["orderId"] = "A-1234" },
-                Content = this.BuildContent()
+                Content = this.BuildContent(),
+                ChannelId = channel,
+                RequestPushToken = channel is null
             });
         }
         catch (Exception ex)

@@ -173,6 +173,11 @@ public record HttpTransferRequest(
     // tus only - max bytes per PATCH; null sends the rest of the file in one request
     public long? TusChunkSize { get; set; }
 
+    // A transfer the user started and is waiting on (default false). iOS 26+: runs under a
+    // BGContinuedProcessingTask with system progress UI; Android 14+: a user-initiated data transfer job with its
+    // own notification instead of the foreground service. Queue it from the foreground. Persisted with the transfer.
+    public bool UserInitiated { get; set; }
+
     // Returns the resolved HttpMethod based on Type and HttpMethod property
     public HttpMethod GetHttpMethod();
 }
@@ -961,4 +966,6 @@ public class AuthRetryDelegate : HttpTransferDelegate
 | `InvalidOperationException: Already running monitor` | `HttpTransferMonitor.Start()` called twice | Call `Stop()` before calling `Start()` again |
 | Transfer stuck in `Pending` on Android | No internet or foreground service not configured | Ensure the delegate implements `IAndroidForegroundServiceDelegate` and internet is available |
 | 401 errors not retrying | Using `IHttpTransferDelegate` directly instead of `HttpTransferDelegate` base class | Use `HttpTransferDelegate` and override `OnAuthorizationFailed` |
+| `UserInitiated` transfer shows no system progress UI (iOS 26) | `com.shiny.userjob.*` missing from `BGTaskSchedulerPermittedIdentifiers`, or queued from the background | Add the identifier; queue from a UI action. It still runs as a regular background transfer (Live Activity if `AddTransferProgress()` is on) |
+| `UserInitiated` transfer uses the foreground service on Android | Android 13 or lower, or queued while the app was not visible | Expected - user-initiated jobs need Android 14+ and a visible app; the transfer runs the regular way |
 | iOS transfers not resuming after app kill | Not using `NSUrlSession` background configuration properly | Ensure `INativeConfigurator` is registered if custom session config is needed |

@@ -160,17 +160,20 @@ public class PushManager(
             var nativeToken = await this.RequestNativeToken();
             var regToken = await this.provider.Register(nativeToken); // never null on firebase
 
-            if (regToken != null && this.RegistrationToken != regToken)
+            // stored before the delegates run, as the refresh and startup paths do, so OnNewToken can read both tokens
+            var changed = regToken != null && this.RegistrationToken != regToken;
+            this.NativeRegistrationToken = nativeToken;
+            this.RegistrationToken = regToken;
+
+            if (changed)
             {
                 await this.services
                     .RunDelegates<IPushDelegate>(
-                        x => x.OnNewToken(regToken),
+                        x => x.OnNewToken(regToken!),
                         this.logger
                     )
                     .ConfigureAwait(false);
             }
-            this.NativeRegistrationToken = nativeToken;
-            this.RegistrationToken = regToken;
 
             return new PushAccessState(AccessState.Available, this.RegistrationToken);
         }
@@ -318,41 +321,61 @@ public class PushManager(
             }
         };
 
-        ShinyFirebaseService.MessageReceived = async msg =>
-        {
-            try
-            {
-                Notification? notification = null;
-                var native = msg.GetNotification();
-
-                if (native != null)
-                {
-                    notification = new Notification(
-                        native.Title,
-                        native.Body,
-                        native.ImageUrl?.ToString() ?? PushImages.Find(msg.Data, this.config.ImageKeys)
-                    );
-                }
-                var push = new AndroidPushNotification(
-                    notification,
-                    msg,
-                    this.config,
-                    this.platform
-                );
-                await this.services
-                    .RunDelegates<IPushDelegate>(
-                        x => x.OnReceived(push),
-                        this.logger
-                    )
-                    .ConfigureAwait(false);
-            }
-            catch (Exception ex)
-            {
-                this.logger.LogError(ex, "Failed to receive firebase message");
-            }
-        };
-
+        ShinyFirebaseService.MessageReceived = this.OnMessageReceived;
         this.initialized = true;
+    }
+
+
+    // the returned task covers the IPushMessageHandlers only (ShinyFirebaseService waits on it); the push delegates are
+    // started afterwards without being waited for, as they always were
+    async Task OnMessageReceived(RemoteMessage msg)
+    {
+        try
+        {
+            Notification? notification = null;
+            var native = msg.GetNotification();
+
+            if (native != null)
+            {
+                notification = new Notification(
+                    native.Title,
+                    native.Body,
+                    native.ImageUrl?.ToString() ?? PushImages.Find(msg.Data, this.config.ImageKeys)
+                );
+            }
+            var push = new AndroidPushNotification(
+                notification,
+                msg,
+                this.config,
+                this.platform
+            );
+            if (await this.services.TryClaim(push, this.logger).ConfigureAwait(false))
+                return;
+
+            _ = this.RunReceivedDelegates(push);
+        }
+        catch (Exception ex)
+        {
+            this.logger.LogError(ex, "Failed to receive firebase message");
+        }
+    }
+
+
+    async Task RunReceivedDelegates(PushNotification push)
+    {
+        try
+        {
+            await this.services
+                .RunDelegates<IPushDelegate>(
+                    x => x.OnReceived(push),
+                    this.logger
+                )
+                .ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            this.logger.LogError(ex, "Failed to receive firebase message");
+        }
     }
 
 

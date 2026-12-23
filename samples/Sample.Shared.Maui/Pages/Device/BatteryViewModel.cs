@@ -3,10 +3,12 @@ using Shiny.Infrastructure;
 namespace Sample.Shared.Maui.Pages.Device;
 
 [ShellMap<BatteryPage>("battery")]
-public partial class BatteryViewModel(Shiny.Power.IBattery battery, IDispatcher dispatcher) : ObservableObject, IPageLifecycleAware
+public partial class BatteryViewModel(Shiny.Power.IBattery battery, Shiny.Power.IThermalMonitor thermal, IDispatcher dispatcher) : ObservableObject, IPageLifecycleAware
 {
     [ObservableProperty] string status = "Unknown";
     [ObservableProperty] double level;
+    [ObservableProperty] string thermalState = "Unknown";
+    [ObservableProperty] bool isThrottled;
 
     public ObservableCollection<BatteryHistoryEntry> History { get; } = new();
 
@@ -16,12 +18,16 @@ public partial class BatteryViewModel(Shiny.Power.IBattery battery, IDispatcher 
         this.Level = battery.Level;
         this.AddHistory(battery.Status.ToString(), battery.Level);
 
+        this.ReadThermal();
+
         battery.Changed += this.OnChanged;
+        thermal.Changed += this.OnThermalChanged;
     }
 
     public void OnDisappearing()
     {
         battery.Changed -= this.OnChanged;
+        thermal.Changed -= this.OnThermalChanged;
         this.History.Clear();
     }
 
@@ -33,6 +39,19 @@ public partial class BatteryViewModel(Shiny.Power.IBattery battery, IDispatcher 
             this.Level = battery.Level;
             this.AddHistory(battery.Status.ToString(), battery.Level);
         });
+    }
+
+    void OnThermalChanged(object? sender, EventArgs e) => dispatcher.DispatchAsync(() =>
+    {
+        this.ReadThermal();
+        this.AddHistory($"Thermal: {thermal.State}", battery.Level);
+    });
+
+    void ReadThermal()
+    {
+        // IsThrottled = Serious or Critical: the point at which optional work (sync, prefetch, effects) should back off
+        this.ThermalState = thermal.State.ToString();
+        this.IsThrottled = thermal.IsThrottled();
     }
 
     [RelayCommand]

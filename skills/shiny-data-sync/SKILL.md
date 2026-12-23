@@ -83,7 +83,7 @@ builder.Services.AddDataSync<MyDataSyncDelegate>(opts =>
         ep.Direction = SyncDirection.Both;           // or PullOnly / PushOnly
 
         // -- Network policy --
-        ep.UseMeteredConnection = false;             // wait for WiFi
+        ep.UseMeteredConnection = false;             // wait for an unmetered connection (IConnectivity.IsMetered false)
         ep.Batch = true;                             // coalesce ops per round-trip
         ep.MaxAttempts = 8;                          // retry transient failures up to 8x
         ep.RetryBaseDelay = TimeSpan.FromSeconds(3);

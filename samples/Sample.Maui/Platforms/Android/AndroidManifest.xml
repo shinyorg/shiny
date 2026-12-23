@@ -15,6 +15,8 @@
     <uses-permission android:name="android.permission.BLUETOOTH_ADVERTISE" />
     
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <!-- Shiny.Jobs user-initiated jobs / UserInitiated HTTP transfers (Android 14+) - Shiny.Jobs also merges this in -->
+    <uses-permission android:name="android.permission.RUN_USER_INITIATED_JOBS" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
     <!-- Shiny.Beacons: background region monitoring runs a BLE scan inside a foreground service.
          Android 14 requires the declared type to match what the service does, and a BLE scan is

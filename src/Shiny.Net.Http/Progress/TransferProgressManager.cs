@@ -6,6 +6,8 @@ using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
 
+using Shiny.Net.Http.Infrastructure;
+
 namespace Shiny.Net.Http;
 
 
@@ -115,6 +117,10 @@ public class TransferProgressManager : IShinyStartupTask, IDisposable
 
     void OnTransferUpdate(HttpTransferResult result)
     {
+        // a user-initiated transfer is on the OS progress UI (BGContinuedProcessingTask / the job notification)
+        if (UserInitiatedTransfers.IsClaimed(result.Request.Identifier))
+            return;
+
         if (this.options.Scope == TransferProgressScope.PerTransfer)
         {
             this.Push(

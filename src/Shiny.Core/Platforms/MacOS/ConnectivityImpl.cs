@@ -72,6 +72,16 @@ public class ConnectivityImpl : IConnectivity, IDisposable
     }
 
 
+    public bool IsMetered
+    {
+        get
+        {
+            var p = this.netmon.CurrentPath;
+            return p?.Status == NWPathStatus.Satisfied && p.IsExpensive;
+        }
+    }
+
+
     public void Dispose()
     {
         this.netmon.SnapshotHandler -= this.OnPathChanged;

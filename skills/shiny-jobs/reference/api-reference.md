@@ -67,7 +67,61 @@ public interface IJobManager
 
     /// <summary>Gets all currently registered jobs keyed by their CLR type.</summary>
     IReadOnlyDictionary<Type, JobRegistration> GetJobs();
+
+    /// <summary>
+    /// True when user-initiated jobs run under OS supervision with system progress UI - iOS 26+ (with
+    /// com.shiny.userjob.* in BGTaskSchedulerPermittedIdentifiers) and Android 14+. Default interface member (false).
+    /// </summary>
+    bool IsUserInitiatedSupported => false;
+
+    /// <summary>
+    /// Runs a job the user explicitly started so it keeps running after backgrounding, with OS progress UI.
+    /// Call from the foreground. Throws InvalidOperationException when the OS refuses the request and
+    /// ArgumentException for an invalid request; failures inside the job come back in the result.
+    /// Default interface member - AbstractJobManager implements it.
+    /// </summary>
+    Task<JobRunResult> RunUserInitiated<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors)] TJob>(
+        UserInitiatedJobRequest request,
+        CancellationToken cancelToken = default
+    ) where TJob : class, IUserInitiatedJob;
 }
+```
+
+### IUserInitiatedJob / IUserInitiatedJobContext
+
+```csharp
+namespace Shiny.Jobs;
+
+public interface IUserInitiatedJob
+{
+    // created per run with constructor injection - no registration; disposed afterwards if IDisposable/IAsyncDisposable
+    Task Run(IUserInitiatedJobContext context, CancellationToken cancelToken);
+}
+
+public interface IUserInitiatedJobContext
+{
+    UserInitiatedJobRequest Request { get; }
+
+    /// completed is clamped to 0..total; total 0 = indeterminate. iOS NSProgress / Android notification (rate limited).
+    void ReportProgress(long completed, long total);
+
+    /// iOS updateTitle(_:subtitle:) / Android notification text. title must not be empty.
+    void UpdateText(string title, string? subtitle = null);
+
+    /// true once the user stopped the job from the system UI (Android 14+ stop reason USER, iOS 26+ continued task
+    /// expiration). Default interface member - false. Check it when the token fires.
+    bool IsStoppedByUser => false;
+}
+
+public record UserInitiatedJobRequest(
+    string Identifier,              // letters, digits, '.', '-', '_' (max 200); iOS submits com.shiny.userjob.<Identifier>
+    string Title,                   // system progress UI headline
+    string? Subtitle = null,
+    bool RequiresNetwork = false,   // Android network constraint; informational on iOS
+    UserInitiatedSubmitStrategy Strategy = UserInitiatedSubmitStrategy.Fail   // iOS only
+);
+
+public enum UserInitiatedSubmitStrategy { Fail, Queue }
 ```
 
 ### AbstractJobManager (additional surface)
@@ -87,6 +141,19 @@ public abstract class AbstractJobManager : IJobManager
 
     /// <summary>Requests the platform permissions required to schedule background jobs.</summary>
     public abstract Task<AccessState> RequestAccess();
+
+    /// <summary>Overridden by the iOS / Android managers.</summary>
+    public virtual bool IsUserInitiatedSupported { get; }
+
+    /// <summary>
+    /// Platform hook for user-initiated jobs - the default runs the job in process. Throw before invoking run
+    /// to refuse a submission; once run is invoked, complete with its outcome.
+    /// </summary>
+    protected virtual Task RunUserInitiatedOnPlatform(
+        UserInitiatedJobRequest request,
+        Func<IUserInitiatedJobContext, CancellationToken, Task> run,
+        CancellationToken cancelToken
+    );
 }
 ```
 
@@ -215,6 +282,12 @@ public static class ServiceCollectionExtensions
         this IServiceCollection services,
         Func<JobRegistration, JobRegistration>? configure = null
     ) where TJob : class, IJob;
+
+    /// <summary>
+    /// Registers the job manager without scheduling any job - enough for RunUserInitiated. AddJob does the same;
+    /// calling both is fine.
+    /// </summary>
+    public static IServiceCollection AddUserInitiatedJobs(this IServiceCollection services);
 }
 ```
 
@@ -396,6 +469,14 @@ var result = await jobManager.RunJob(typeof(MyJob));
 - Ensure the `processing` background mode is enabled in `Info.plist`.
 - `RequestAccess()` returns `AccessState.NotSetup` when configuration is missing or scheduler registration fails.
 - Jobs do not run on the iOS Simulator.
+
+### User-Initiated Jobs
+
+- `RunUserInitiated` throws `InvalidOperationException` "must be started while the app is in the foreground" - iOS 26 / Android 14 only accept the request from a visible app. Start it from a UI action.
+- `IsUserInitiatedSupported` is `false` on iOS 26: `com.shiny.userjob.*` is missing from `BGTaskSchedulerPermittedIdentifiers` (debug log says so). The job still runs, in process, inside `BeginBackgroundTask`.
+- iOS expires a continued processing task that stops reporting progress - call `ReportProgress` regularly.
+- Android notification missing: grant `POST_NOTIFICATIONS` (Android 13+). The job still runs and shows in Task Manager.
+- Android: a user-initiated job left behind by a process that died is finished at once - nothing awaits it; start it again from the app.
 
 ### Jobs Not Running on Android
 

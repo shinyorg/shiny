@@ -1,7 +1,10 @@
+using System;
+using System.Threading.Tasks;
 using Android.App;
 using Android.Content;
 using Android.Content.PM;
 using Android.OS;
+using Microsoft.Extensions.Logging;
 
 namespace Shiny.Locations;
 
@@ -25,11 +28,30 @@ public class ShinyGpsService : ShinyAndroidForegroundService<IGpsManager, IGpsDe
     }
 
 
-    async void OnGpsReading(object? sender, GpsReading reading)
+    // readings of a batched LocationResult arrive back to back - chain them so the delegates see them in order
+    readonly object readingSync = new();
+    Task readingTail = Task.CompletedTask;
+
+    void OnGpsReading(object? sender, GpsReading reading)
     {
-        await this.Delegates!
-            .RunDelegates(x => x.OnReading(reading), this.Logger)
-            .ConfigureAwait(false);
+        lock (this.readingSync)
+            this.readingTail = this.RunDelegates(this.readingTail, reading);
+    }
+
+
+    async Task RunDelegates(Task previous, GpsReading reading)
+    {
+        await previous.ConfigureAwait(false);
+        try
+        {
+            await this.Delegates!
+                .RunDelegates(x => x.OnReading(reading), this.Logger)
+                .ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            this.Logger.LogError(ex, "Error processing GPS reading");
+        }
     }
 
 

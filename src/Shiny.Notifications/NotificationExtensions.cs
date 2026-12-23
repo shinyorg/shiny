@@ -26,6 +26,10 @@ public static class NotificationExtensions
             Geofence = notification.Geofence,
             Payload = notification.Payload,
             ImageUri = notification.ImageUri,
+            Sender = notification.Sender,
+            ConversationId = notification.ConversationId,
+            ConversationTitle = notification.ConversationTitle,
+            Recipients = notification.Recipients
         };
     }
     
@@ -73,7 +77,62 @@ public static class NotificationExtensions
 
         notification.RepeatInterval?.AssertValid();
         notification.Geofence?.AssertValid();
+        notification.AssertValidConversation();
     }
+
+
+    internal static void AssertValidConversation(this Notification notification)
+    {
+        if (notification.Sender == null)
+        {
+            if (!notification.ConversationId.IsEmpty() || !notification.ConversationTitle.IsEmpty() || notification.Recipients?.Count > 0)
+                throw new InvalidOperationException("ConversationId, ConversationTitle and Recipients require a Sender");
+
+            return;
+        }
+
+        AssertValidPerson(notification.Sender, nameof(Notification.Sender));
+        if (notification.Recipients != null)
+        {
+            foreach (var recipient in notification.Recipients)
+                AssertValidPerson(recipient, nameof(Notification.Recipients));
+        }
+    }
+
+
+    static void AssertValidPerson(NotificationPerson? person, string property)
+    {
+        if (person == null)
+            throw new InvalidOperationException($"{property} cannot contain a null person");
+
+        if (person.Id.IsEmpty())
+            throw new InvalidOperationException($"{property} must have an Id");
+
+        if (person.DisplayName.IsEmpty())
+            throw new InvalidOperationException($"{property} must have a DisplayName");
+    }
+
+
+    /// <summary>
+    /// The conversation a communication notification belongs to - <see cref="Notification.ConversationId"/>, otherwise
+    /// the sender's id (a one-to-one conversation). Null when the notification has no <see cref="Notification.Sender"/>.
+    /// </summary>
+    public static string? GetConversationId(this Notification notification)
+    {
+        if (notification.Sender == null)
+            return null;
+
+        return notification.ConversationId.IsEmpty() ? notification.Sender.Id : notification.ConversationId;
+    }
+
+
+    /// <summary>
+    /// True when the notification should show as a group conversation - it has a
+    /// <see cref="Notification.ConversationTitle"/> or more than one recipient.
+    /// </summary>
+    public static bool IsGroupConversation(this Notification notification)
+        => notification.Sender != null &&
+           (!notification.ConversationTitle.IsEmpty() || notification.Recipients?.Count > 1);
 
 
     public static Task Send(this INotificationManager notifications, string title, string message, string? channel = null, DateTime? scheduleDate = null)

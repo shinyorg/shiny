@@ -110,6 +110,18 @@
         <string>com.shiny.jobpower</string>
         <string>com.shiny.jobnet</string>
         <string>com.shiny.jobpowernet</string>
+        <!-- Shiny.Jobs user-initiated jobs + Shiny.Net.Http UserInitiated transfers (iOS 26 BGContinuedProcessingTask) -->
+        <string>com.shiny.userjob.*</string>
+    </array>
+    <!--
+        Communication notifications (Notifications page "Send conversation", and push with shiny.sender.* keys): iOS
+        only accepts a notification's INSendMessageIntent update when INSendMessageIntent is listed here AND the app has
+        the communication notifications entitlement (ShinyNotificationsCommunication / ShinyPushCommunication in the
+        csproj). Listing it alone is harmless - without the entitlement they show as ordinary notifications.
+    -->
+    <key>NSUserActivityTypes</key>
+    <array>
+        <string>INSendMessageIntent</string>
     </array>
 </dict>
 </plist>

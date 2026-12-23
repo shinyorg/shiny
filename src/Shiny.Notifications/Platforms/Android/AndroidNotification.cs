@@ -22,7 +22,16 @@ public class AndroidNotification : Notification
     public string? LargeIconResourceName { get; set; }
     public string? ColorResourceName { get; set; }
     public bool UseBigTextStyle { get; set; }
+    /// <summary>
+    /// The activity a tap opens. Null uses <see cref="AndroidConfiguration.LaunchActivityType"/>, and when that is null
+    /// too, the package's launcher activity.
+    /// </summary>
     public Type? LaunchActivityType { get; set; }
-    public ActivityFlags LaunchActivityFlags { get; set; } = ActivityFlags.NewTask | ActivityFlags.ClearTask;
+
+    /// <summary>
+    /// The intent flags of the activity a tap opens. Null uses <see cref="AndroidConfiguration.LaunchActivityFlags"/>
+    /// (default <c>NewTask | ClearTask</c>).
+    /// </summary>
+    public ActivityFlags? LaunchActivityFlags { get; set; }
     public string? Ticker { get; set; }
 }

@@ -1,6 +1,6 @@
 ---
 name: shiny-liveactivities
-description: Live Activities for .NET MAUI with Shiny.Mobile.LiveActivities - iOS/iPadOS ActivityKit (Lock Screen, Dynamic Island) and Android 16 Live Updates (promoted ongoing notification, status bar chip) behind one typed API, with both APNs push token kinds for server-driven updates.
+description: Live Activities for .NET MAUI with Shiny.Mobile.LiveActivities - iOS/iPadOS ActivityKit (Lock Screen, Dynamic Island) and Android 16 Live Updates (promoted ongoing notification, status bar chip) behind one typed API, with both APNs push token kinds for server-driven updates and iOS 18 broadcast channels (ChannelId).
 auto_invoke: true
 triggers:
   - live activity
@@ -45,6 +45,12 @@ triggers:
   - promoted ongoing notification
   - requestPromotedOngoing
   - setShortCriticalText
+  - broadcast channel
+  - channel push
+  - ChannelId
+  - apns-channel-id
+  - pushType channel
+  - IApnsBroadcastService
 ---
 
 # Shiny Live Activities
@@ -297,6 +303,29 @@ is normal — that activity ended. Both tokens are null on Android, where you up
 (typically from an FCM data message handled by `Shiny.Push`). Never poll `PushToStartToken`; watch the
 delegate.
 
+## Broadcast channels (iOS 18+) — `ChannelId`
+
+One server push to an APNs broadcast channel updates every activity subscribed to it (scores, transit). The server
+creates the channel (`Shiny.Extensions.Push` `IApnsBroadcastService.CreateChannel`) and hands the id to the app:
+
+```csharp
+await liveActivities.Start(new LiveActivityRequest
+{
+    Content = content,
+    ChannelId = channelId,          // ActivityKit pushType: .channel(channelId)
+    RequestPushToken = false        // REQUIRED - channel and per-activity token are mutually exclusive
+});
+```
+
+- `ChannelId` + `RequestPushToken = true` (the default!) → `ArgumentException`. Empty/whitespace `ChannelId` →
+  `ArgumentException`. No `OnPushTokenChanged` for a channel activity.
+- iOS < 18 → `NotSupportedException`. Fall back explicitly:
+  `ChannelId = OperatingSystem.IsIOSVersionAtLeast(18) ? id : null, RequestPushToken = !OperatingSystem.IsIOSVersionAtLeast(18)`.
+- **Android ignores `ChannelId`** (validated only). Map the channel to an FCM topic: `push.Tags!.AddTag(channelId)`
+  (Shiny.Push `IPushTagSupport`), publish the update to that topic as a data message, and call
+  `ILiveActivityManager.Update` from `PushDelegate.OnReceived` with the app's own channel → activity id map.
+- Channels are per APNs environment (sandbox vs production).
+
 ## The wire contract — three definitions, one shape
 
 `LiveActivityContentSchema` is the JSON both platforms and a server push agree on:
@@ -325,7 +354,8 @@ Keep the payload small: ActivityKit caps content-state at 4KB. `Data` is deliber
 
 `Shiny.Extensions.Push` sends these: `LiveActivityPush.Start(...)` / `.Update(...)` / `.End(...)` with
 `SendLiveActivityToTokens(...)`. Live Activity pushes use a different push type, topic and `aps` body from an
-ordinary alert — that library handles it.
+ordinary alert — that library handles it. Broadcast channels: `IApnsBroadcastService` (`CreateChannel`, `Broadcast`,
+`ListChannels`, `GetChannel`, `DeleteChannel`).
 
 ## Already done for you: HTTP transfer progress
 

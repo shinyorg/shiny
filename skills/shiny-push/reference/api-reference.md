@@ -63,7 +63,30 @@ public record PushAccessState(
 public record PushNotification(
     IDictionary<string, string> Data,
     Notification? Notification
-);
+)
+{
+    public PushConversation? Conversation { get; } // shiny.sender.* / shiny.conversation.* keys; null otherwise
+}
+```
+
+### PushConversation / PushSender (namespace: Shiny.Push)
+
+```csharp
+public record PushSender(string Id, string DisplayName, string? ImageUri = null, string? Handle = null);
+
+public record PushConversation(PushSender Sender, string ConversationId, string? ConversationTitle = null)
+{
+    public const string SenderIdKey = "shiny.sender.id";               // required
+    public const string SenderNameKey = "shiny.sender.name";           // required
+    public const string SenderImageKey = "shiny.sender.image";         // http(s) avatar
+    public const string SenderHandleKey = "shiny.sender.handle";       // email (has @) / phone number
+    public const string ConversationIdKey = "shiny.conversation.id";   // default: sender id
+    public const string ConversationTitleKey = "shiny.conversation.title"; // group conversation
+
+    public bool IsGroup { get; }                                       // ConversationTitle set
+    public static PushConversation? Find(IDictionary<string, string>? data);
+    public static string? GetHandleUri(string? handle);                // mailto: / tel: / null
+}
 ```
 
 ### Notification (namespace: Shiny.Push)
@@ -144,8 +167,12 @@ public record AndroidPushNotification(
     // Downloads ImageUri scaled for a notification; null when missing or it fails (never throws for a bad image)
     public Task<Bitmap?> LoadImageAsync(CancellationToken cancelToken = default);
 
-    // CreateBuilder() + the image as BigPictureStyle and large icon
+    // CreateBuilder() + a MessagingStyle conversation for a communication push, otherwise the image as BigPictureStyle and large icon
     public Task<NotificationCompat.Builder> CreateBuilderAsync(CancellationToken cancelToken = default);
+
+    // MessagingStyle from the sender (avatar from shiny.sender.image) + long-lived conversation shortcut;
+    // false (builder untouched) without a conversation or message text (defaults to the notification body)
+    public Task<bool> TryApplyConversationAsync(NotificationCompat.Builder builder, string? message = null, string userDisplayName = "You", CancellationToken cancelToken = default);
 
     // CreateBuilderAsync() and posts it
     public Task SendDefaultAsync(int notificationId, CancellationToken cancelToken = default);

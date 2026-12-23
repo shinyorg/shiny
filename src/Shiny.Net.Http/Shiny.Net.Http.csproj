@@ -15,6 +15,9 @@
         <PackageReference Include="Microsoft.Extensions.Http"/>
         <PackageReference Include="Shiny.Extensions.Serialization"/>
         <ProjectReference Include="..\Shiny.Core\Shiny.Core.csproj"/>
+        <!-- user-initiated transfers (HttpTransferRequest.UserInitiated) run as Shiny.Jobs user-initiated jobs, which own the
+             one iOS BGContinuedProcessingTask launch handler and the Android user-initiated JobService -->
+        <ProjectReference Include="..\Shiny.Jobs\Shiny.Jobs.csproj"/>
         <InternalsVisibleTo Include="Shiny.Net.Http.Tests" />
     </ItemGroup>
 

@@ -10,6 +10,7 @@ public partial class ConnectivityViewModel(
 {
     [ObservableProperty] string access = "Unknown";
     [ObservableProperty] string connectionTypes = "Unknown";
+    [ObservableProperty] bool isMetered;
 
     public ObservableCollection<ConnectivityHistoryEntry> History { get; } = new();
 
@@ -17,7 +18,8 @@ public partial class ConnectivityViewModel(
     {
         this.Access = connectivity.Access.ToString();
         this.ConnectionTypes = connectivity.ConnectionTypes.ToString();
-        this.AddHistory(this.Access, this.ConnectionTypes);
+        this.IsMetered = connectivity.IsMetered;
+        this.AddHistory(this.Access, this.ConnectionTypes, this.IsMetered);
 
         connectivity.Changed += this.OnChanged;
     }
@@ -34,21 +36,23 @@ public partial class ConnectivityViewModel(
         {
             var access = connectivity.Access.ToString();
             var types = connectivity.ConnectionTypes.ToString();
+            var metered = connectivity.IsMetered;
             this.Access = access;
             this.ConnectionTypes = types;
-            this.AddHistory(access, types);
+            this.IsMetered = metered;
+            this.AddHistory(access, types, metered);
         });
     }
 
     [RelayCommand]
     void ClearHistory() => this.History.Clear();
 
-    void AddHistory(string access, string connectionTypes)
+    void AddHistory(string access, string connectionTypes, bool metered)
     {
-        this.History.Insert(0, new ConnectivityHistoryEntry(DateTime.Now, access, connectionTypes));
+        this.History.Insert(0, new ConnectivityHistoryEntry(DateTime.Now, access, connectionTypes, metered ? "Metered" : "Unmetered"));
         while (this.History.Count > 100)
             this.History.RemoveAt(this.History.Count - 1);
     }
 }
 
-public record ConnectivityHistoryEntry(DateTime Timestamp, string Access, string ConnectionTypes);
+public record ConnectivityHistoryEntry(DateTime Timestamp, string Access, string ConnectionTypes, string Cost);

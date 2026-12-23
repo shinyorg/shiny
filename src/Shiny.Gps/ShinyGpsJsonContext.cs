@@ -16,6 +16,7 @@ namespace Shiny.Locations;
 [JsonSerializable(typeof(AndroidGpsRequest))]
 [JsonSerializable(typeof(List<AndroidGpsRequest>))]
 [JsonSerializable(typeof(AndroidGpsRequest[]))]
+[JsonSerializable(typeof(Shiny.Locations.Infrastructure.VisitDetectorState))]
 #endif
 internal partial class ShinyGpsJsonContext : JsonSerializerContext;
 #endif

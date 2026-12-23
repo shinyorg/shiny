@@ -20,6 +20,7 @@
 
             <shiny:TableSection Title="Options">
                 <shiny:SwitchCell Title="Use Metered Connection" On="{Binding UseMeteredConnection, Mode=TwoWay}" />
+                <shiny:SwitchCell Title="User-Initiated (system progress UI)" On="{Binding UserInitiated, Mode=TwoWay}" />
             </shiny:TableSection>
 
             <shiny:TableSection Title="Custom Headers">

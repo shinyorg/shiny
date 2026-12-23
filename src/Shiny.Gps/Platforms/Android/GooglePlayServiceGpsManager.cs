@@ -37,6 +37,11 @@ public class GooglePlayServiceGpsManager(
         if (request.DistanceFilterMeters > 0)
             builder = builder.SetMinUpdateDistanceMeters((float)request.DistanceFilterMeters);
 
+        // the fused provider then hands over LocationResults holding several locations, which
+        // ShinyLocationCallback delivers one at a time, oldest first
+        if (request.MaxBatchDelay is { } maxDelay && maxDelay > TimeSpan.Zero)
+            builder = builder.SetMaxUpdateDelayMillis((long)maxDelay.TotalMilliseconds);
+
         this.listenerClient ??= LocationServices.GetFusedLocationProviderClient(this.Platform.AppContext);
         return this.listenerClient.RequestLocationUpdatesAsync(
             builder.Build(),

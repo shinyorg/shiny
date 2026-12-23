@@ -124,6 +124,9 @@ public partial class GpsViewModel : ObservableObject, IDisposable, IPageLifecycl
     [ObservableProperty] int selectedGpsPriorityIndex;
     [ObservableProperty] bool waitForAccurateLocation;
     [ObservableProperty] bool stopForegroundServiceWithTask;
+    // GpsRequest.MaxBatchDelay: the fused provider holds readings for up to this long and hands them over together
+    // (each still reaches the delegate, oldest first). Android only - ignored elsewhere.
+    [ObservableProperty] bool batchReadings;
 
     public bool IsIos => Microsoft.Maui.Devices.DeviceInfo.Platform == DevicePlatform.iOS;
     public bool IsAndroid => Microsoft.Maui.Devices.DeviceInfo.Platform == DevicePlatform.Android;
@@ -188,7 +191,10 @@ public partial class GpsViewModel : ObservableObject, IDisposable, IPageLifecycl
             WaitForAccurateLocation: this.WaitForAccurateLocation,
             StopForegroundServiceWithTask: this.StopForegroundServiceWithTask,
             RequestPreciseAccuracy: this.RequestPreciseAccuracy
-        );
+        )
+        {
+            MaxBatchDelay = this.BatchReadings ? TimeSpan.FromMinutes(5) : null
+        };
 #else
         return new GpsRequest(mode, this.RequestPreciseAccuracy);
 #endif

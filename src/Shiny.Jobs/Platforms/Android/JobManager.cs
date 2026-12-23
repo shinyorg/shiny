@@ -19,6 +19,25 @@ public class JobManager(
     public override Task<AccessState> RequestAccess() => Task.FromResult(AccessState.Available);
 
 
+    AndroidUserInitiatedJobs? userInitiated;
+    AndroidUserInitiatedJobs UserInitiated => this.userInitiated ??= new(platform, this.Log);
+
+
+    /// <summary>
+    /// True on Android 14+ (API 34) when the OS allows this app to run user-initiated jobs -
+    /// <c>RUN_USER_INITIATED_JOBS</c> is added to the manifest by this package.
+    /// </summary>
+    public override bool IsUserInitiatedSupported => this.UserInitiated.IsSupported;
+
+
+    protected override Task RunUserInitiatedOnPlatform(
+        UserInitiatedJobRequest request,
+        Func<IUserInitiatedJobContext, System.Threading.CancellationToken, Task> run,
+        System.Threading.CancellationToken cancelToken
+    )
+        => this.UserInitiated.Run(request, run, cancelToken);
+
+
     /// <summary>
     /// Registers category-based periodic workers matching the iOS BGTask pattern.
     /// Called once at startup after all jobs have been added.

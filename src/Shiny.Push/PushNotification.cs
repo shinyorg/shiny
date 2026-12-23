@@ -11,4 +11,11 @@ namespace Shiny.Push;
 public record PushNotification(
     IDictionary<string, string> Data,
     Notification? Notification
-);
+)
+{
+    /// <summary>
+    /// The conversation of a communication (messaging) push - the shiny.sender.* / shiny.conversation.* payload keys
+    /// (<see cref="PushConversation"/>). Null for any other push.
+    /// </summary>
+    public PushConversation? Conversation => PushConversation.Find(this.Data);
+}

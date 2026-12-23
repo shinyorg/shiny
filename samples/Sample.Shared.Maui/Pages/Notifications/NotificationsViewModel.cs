@@ -249,6 +249,121 @@ public partial class NotificationsViewModel(
         }
     }
 
+    // ---- communication notifications (Sender) ----
+
+    [ObservableProperty] string senderName = "Ada Lovelace";
+    [ObservableProperty] bool senderAvatar = true;
+    [ObservableProperty] string conversationId = "sample-chat";
+    [ObservableProperty] string conversationTitle = string.Empty;
+
+    // Android continues the MessagingStyle conversation when the same id is sent again; iOS shows each message as its own
+    // notification, grouped by thread
+    const int ConversationNotificationId = 7001;
+
+    [RelayCommand]
+    async Task SendConversation()
+    {
+        if (string.IsNullOrWhiteSpace(this.SenderName))
+        {
+            this.Status = "Sender name is required";
+            return;
+        }
+
+        try
+        {
+            var access = await notifications.RequestAccess();
+            if (access != AccessState.Available)
+            {
+                this.Status = $"Access: {access}";
+                return;
+            }
+
+            var conversationId = string.IsNullOrWhiteSpace(this.ConversationId) ? null : this.ConversationId.Trim();
+            var title = string.IsNullOrWhiteSpace(this.ConversationTitle) ? null : this.ConversationTitle.Trim();
+            var sender = new NotificationPerson(
+                "sample-sender-" + this.SenderName.Trim().ToLowerInvariant().Replace(' ', '-'),
+                this.SenderName.Trim(),
+                this.SenderAvatar ? StoreAvatar() : null
+            );
+            // a title (or 2+ recipients) makes it a group conversation
+            IReadOnlyList<NotificationPerson>? recipients = title == null
+                ? null
+                : [new NotificationPerson("sample-bo", "Bo"), new NotificationPerson("sample-cy", "Cy")];
+
+            string[] messages = ["Are we still on for lunch?", "I booked the place on 5th - see you at noon!"];
+            foreach (var message in messages)
+            {
+                await notifications.Send(new Shiny.Notifications.Notification
+                {
+                    Id = this.IsAndroid ? ConversationNotificationId : 0,
+                    Title = sender.DisplayName,
+                    Message = message,
+                    Thread = conversationId ?? sender.Id,
+                    Channel = this.ChannelNames.Count > this.SelectedChannelIndex && this.SelectedChannelIndex >= 0
+                        ? this.ChannelNames[this.SelectedChannelIndex]
+                        : null,
+                    Sender = sender,
+                    ConversationId = conversationId,
+                    ConversationTitle = title,
+                    Recipients = recipients
+                });
+                await Task.Delay(1500);
+            }
+            this.Status = "Conversation sent - on iOS it needs ShinyNotificationsCommunication (see Sample.Maui.csproj) to show the avatar";
+        }
+        catch (Exception ex)
+        {
+            this.Status = $"Error: {ex.Message}";
+        }
+    }
+
+
+    [RelayCommand]
+    async Task SendThread()
+    {
+        try
+        {
+            var access = await notifications.RequestAccess();
+            if (access != AccessState.Available)
+            {
+                this.Status = $"Access: {access}";
+                return;
+            }
+
+            // Android: from the second one on, Shiny posts an InboxStyle group summary for the thread
+            for (var i = 1; i <= 3; i++)
+            {
+                await notifications.Send(new Shiny.Notifications.Notification
+                {
+                    Title = $"Order update {i}",
+                    Message = $"Order #100{i} has shipped",
+                    Thread = "sample-orders"
+                });
+            }
+            this.Status = "3 notifications sent in thread 'sample-orders'";
+        }
+        catch (Exception ex)
+        {
+            this.Status = $"Error: {ex.Message}";
+        }
+    }
+
+
+    // AvatarUri takes a URL or a file - the sample copies an embedded image out to a temp file
+    static string? StoreAvatar()
+    {
+        using var stream = typeof(NotificationsViewModel).Assembly.GetManifestResourceStream(AvatarResource);
+        if (stream == null)
+            return null;
+
+        var path = Path.Combine(Path.GetTempPath(), "sample-avatar.png");
+        using var file = File.Create(path);
+        stream.CopyTo(file);
+        return path;
+    }
+    const string AvatarResource = "Sample.Shared.Maui.Pages.Notifications.avatar.png";
+
+
     Shiny.Notifications.Notification CreateNotification()
     {
         Shiny.Notifications.Notification notification;

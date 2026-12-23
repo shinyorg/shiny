@@ -101,7 +101,11 @@ public class LiveActivityManager(
     /// <inheritdoc />
     public async Task<LiveActivity> Start(LiveActivityRequest request, CancellationToken cancelToken = default)
     {
+        request.Validate();
         this.AssertSupported();
+
+        if (request.ChannelId is not null && !OperatingSystem.IsIOSVersionAtLeast(18))
+            throw new NotSupportedException("Live Activity broadcast channels require iOS 18 or later - start without ChannelId (RequestPushToken = true) on older versions");
 
         var id = ShinyActivityBridge.Start(
             LiveActivityContentSchema.AttributesToJson(request),
@@ -109,6 +113,7 @@ public class LiveActivityManager(
             ToUnixSeconds(request.Content.StaleDate),
             request.Content.RelevanceScore is { } score ? NSNumber.FromDouble(score) : null,
             request.RequestPushToken,
+            request.ChannelId,
             out var error
         );
 

@@ -10,6 +10,7 @@ using Foundation;
 using Microsoft.Extensions.Logging;
 using Shiny.Hosting;
 using Shiny.Extensions.Stores.Repositories;
+using Shiny.Net.Http.Infrastructure;
 
 namespace Shiny.Net.Http;
 
@@ -126,6 +127,31 @@ public partial class HttpTransferManager(
     public async Task<HttpTransfer> Queue(HttpTransferRequest request)
     {
         request.AssertValid();
+
+        // claimed before the first progress update, so the Live Activity renderer leaves it to the system UI
+        var jobId = UserInitiatedTransfers.TryClaim(services, request, logger);
+        try
+        {
+            var transfer = await this.QueueNative(request).ConfigureAwait(false);
+
+            // iOS 26+: the BGContinuedProcessingTask keeps the app running and mirrors this transfer's progress.
+            // If iOS refuses it, the background session carries on regardless.
+            if (jobId != null)
+                UserInitiatedTransfers.Start(services, transfer, jobId, logger, null);
+
+            return transfer;
+        }
+        catch
+        {
+            if (jobId != null)
+                UserInitiatedTransfers.Release(request.Identifier, jobId);
+            throw;
+        }
+    }
+
+
+    async Task<HttpTransfer> QueueNative(HttpTransferRequest request)
+    {
         try
         {
             if (request.Type == TransferType.UploadTus)

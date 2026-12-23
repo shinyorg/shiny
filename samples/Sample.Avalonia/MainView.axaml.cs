@@ -58,7 +58,7 @@ public partial class MainView : UserControl
     void OnStateChanged(object? sender, EventArgs e) => Dispatcher.UIThread.Post(this.UpdateLastTap);
 
     void UpdateConnectivity()
-        => this.ConnectivityText.Text = $"{this.connectivity.Access} ({this.connectivity.ConnectionTypes})";
+        => this.ConnectivityText.Text = $"{this.connectivity.Access} ({this.connectivity.ConnectionTypes}){(this.connectivity.IsMetered ? ", metered" : "")}";
 
     void UpdateLastTap()
         => this.LastTapText.Text = this.state.LastNotificationTap == null

@@ -117,9 +117,14 @@ public class NotificationManager(
         if (image != null)
             content.Attachments = [.. content.Attachments ?? [], image];
 
+        // a Sender makes it a communication notification (INSendMessageIntent) - the content iOS hands back replaces ours
+        var finalContent = await AppleCommunicationNotifications
+            .TryApply(notification, content, Path.Combine(platform.Cache.FullName, "shiny-notification-images"), logger)
+            .ConfigureAwait(false);
+
         var request = UNNotificationRequest.FromIdentifier(
             notification.Id.ToString(),
-            content,
+            finalContent,
             this.GetTrigger(notification)
         );
         

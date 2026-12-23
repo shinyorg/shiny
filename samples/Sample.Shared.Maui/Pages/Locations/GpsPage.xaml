@@ -29,6 +29,7 @@
                                    SelectedIndex="{Binding SelectedGpsPriorityIndex, Mode=TwoWay}" />
                 <shiny:SwitchCell Title="Wait for Accurate Location" On="{Binding WaitForAccurateLocation, Mode=TwoWay}" />
                 <shiny:SwitchCell Title="Stop Service With Task" On="{Binding StopForegroundServiceWithTask, Mode=TwoWay}" />
+                <shiny:SwitchCell Title="Batch Readings (up to 5 min)" On="{Binding BatchReadings, Mode=TwoWay}" />
             </shiny:TableSection>
 
             <shiny:TableSection Title="Reading Filters (Delegate)">

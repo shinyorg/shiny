@@ -271,10 +271,20 @@ public class PushManager(
 
         var dict = userInfo.FromNsDictionary();
         var data = new PushNotification(dict, null);
-        services.RunDelegates<IPushDelegate>(
+        _ = this.DispatchBackground(data);
+    }
+
+
+    // an IPushMessageHandler that claims the push keeps it from the push delegates
+    async Task DispatchBackground(PushNotification data)
+    {
+        if (await services.TryClaim(data, logger).ConfigureAwait(false))
+            return;
+
+        await services.RunDelegates<IPushDelegate>(
             x => x.OnReceived(data),
             logger
-        );
+        ).ConfigureAwait(false);
     }
 
 

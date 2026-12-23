@@ -79,7 +79,8 @@ public class HttpTransferService : ShinyAndroidForegroundService<IHttpTransferMa
 
             // the loop only exits once no transfers remain - one queued while it was shutting down saw
             // IsStarted == true and didn't start the service, so keep going instead of stopping
-            var queued = this.GetService<IRepository>().GetAll<HttpTransfer>().Count;
+            // transfers owned by a user-initiated job (Android 14+) don't keep this service alive
+            var queued = this.GetService<HttpClientHttpTransferProcess>().GetLoopTransfers().Count;
             if (queued > 0)
                 this.RunLoop(cancelToken);
             else

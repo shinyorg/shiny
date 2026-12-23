@@ -1,10 +1,13 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics.CodeAnalysis;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
+using Shiny.Jobs.Infrastructure;
 
 namespace Shiny.Jobs;
 
@@ -96,6 +99,91 @@ public abstract class AbstractJobManager(
             }
         }
         return list;
+    }
+
+
+    readonly ConcurrentDictionary<string, byte> userInitiatedRuns = new(StringComparer.OrdinalIgnoreCase);
+
+
+    /// <inheritdoc />
+    public virtual bool IsUserInitiatedSupported => false;
+
+
+    /// <inheritdoc />
+    public async Task<JobRunResult> RunUserInitiated<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors)] TJob>(
+        UserInitiatedJobRequest request,
+        CancellationToken cancelToken = default
+    ) where TJob : class, IUserInitiatedJob
+    {
+        request.AssertValid();
+
+        if (!this.userInitiatedRuns.TryAdd(request.Identifier, 0))
+            throw new InvalidOperationException($"User-initiated job '{request.Identifier}' is already running");
+
+        var reg = new JobRegistration(typeof(TJob));
+        TJob? job = null;
+        var started = false;
+        try
+        {
+            job = ActivatorUtilities.CreateInstance<TJob>(container);
+
+            await this
+                .RunUserInitiatedOnPlatform(
+                    request,
+                    (context, token) =>
+                    {
+                        // anything thrown before the platform hands the work over is a refused submission and
+                        // propagates; from here on, failures are the job's and become the result
+                        started = true;
+                        this.LogJob(JobState.Start, typeof(TJob), reg);
+                        return job.Run(context, token);
+                    },
+                    cancelToken
+                )
+                .ConfigureAwait(false);
+
+            this.LogJob(JobState.Finish, typeof(TJob), reg);
+            return new JobRunResult(reg, null);
+        }
+        catch (Exception ex) when (started || ex is OperationCanceledException)
+        {
+            this.LogJob(JobState.Error, typeof(TJob), reg, ex);
+            return new JobRunResult(reg, ex);
+        }
+        finally
+        {
+            this.userInitiatedRuns.TryRemove(request.Identifier, out _);
+            await DisposeJob(job).ConfigureAwait(false);
+        }
+    }
+
+
+    /// <summary>
+    /// Hands a user-initiated job to the platform. The default runs it in process with no system UI; platforms
+    /// with an OS facility (iOS <c>BGContinuedProcessingTask</c>, Android user-initiated jobs) override it.
+    /// </summary>
+    /// <remarks>
+    /// Throw before invoking <paramref name="run"/> when the OS refuses the request - that exception reaches the
+    /// caller of <see cref="RunUserInitiated{TJob}"/>. Once <paramref name="run"/> has been invoked, complete with
+    /// its outcome.
+    /// </remarks>
+    /// <param name="request">The validated request.</param>
+    /// <param name="run">Runs the job against the context the platform supplies.</param>
+    /// <param name="cancelToken">The caller's cancellation.</param>
+    protected virtual Task RunUserInitiatedOnPlatform(
+        UserInitiatedJobRequest request,
+        Func<IUserInitiatedJobContext, CancellationToken, Task> run,
+        CancellationToken cancelToken
+    )
+        => run(new InProcessUserInitiatedJobContext(request), cancelToken);
+
+
+    static async ValueTask DisposeJob(object? job)
+    {
+        if (job is IAsyncDisposable asyncDisposable)
+            await asyncDisposable.DisposeAsync().ConfigureAwait(false);
+        else if (job is IDisposable disposable)
+            disposable.Dispose();
     }
 
 

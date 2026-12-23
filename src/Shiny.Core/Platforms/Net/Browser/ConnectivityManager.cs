@@ -22,8 +22,8 @@ namespace Shiny.Infrastructure;
 /// </para>
 /// <para>
 /// <c>navigator.onLine</c> is available everywhere, so <see cref="Access"/> is reliable. The
-/// connection type comes from the Network Information API, which only Chromium-based browsers
-/// implement - elsewhere it stays <see cref="ConnectionTypes.Unknown"/>.
+/// connection type and <see cref="IsMetered"/> come from the Network Information API, which only Chromium-based
+/// browsers implement - elsewhere they stay <see cref="ConnectionTypes.Unknown"/> / false.
 /// </para>
 /// </remarks>
 public class ConnectivityManager(IJSRuntime jsRuntime, ILogger<ConnectivityManager> logger) : IConnectivity, IAsyncDisposable
@@ -75,6 +75,23 @@ public class ConnectivityManager(IJSRuntime jsRuntime, ILogger<ConnectivityManag
             return this.inProcess.InvokeNoArgs<bool>("isConnected")
                 ? NetworkAccess.Internet
                 : NetworkAccess.None;
+        }
+    }
+
+
+    /// <summary>
+    /// <c>navigator.connection.saveData</c> (the user turned on Data Saver) or a <c>cellular</c> connection type.
+    /// Only Chromium-based browsers implement the Network Information API - elsewhere this is false.
+    /// </summary>
+    public bool IsMetered
+    {
+        get
+        {
+            this.EnsureStarted();
+            if (this.inProcess == null)
+                return false;
+
+            return this.inProcess.InvokeNoArgs<bool>("isMetered");
         }
     }
 

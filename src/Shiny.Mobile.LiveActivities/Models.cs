@@ -121,6 +121,36 @@ public record LiveActivityRequest
     /// <see cref="ILiveActivityDelegate.OnPushTokenChanged"/> — it is not available synchronously.
     /// </summary>
     public bool RequestPushToken { get; init; } = true;
+
+    /// <summary>
+    /// Subscribes the activity to an APNs <b>broadcast channel</b> (iOS 18+) instead of giving it a token of
+    /// its own, so one server push to the channel updates every activity listening to it (a sports score, a
+    /// flight status). The channel id comes from your server, which creates the channel through Apple's channel
+    /// management API and sends with <c>apns-channel-id</c>.
+    /// </summary>
+    /// <remarks>
+    /// A channel and a per-activity token are mutually exclusive - set <see cref="RequestPushToken"/> to
+    /// <c>false</c> when you set this, or <see cref="ILiveActivityManager.Start"/> throws
+    /// <see cref="ArgumentException"/>. Below iOS 18 a channel request throws
+    /// <see cref="NotSupportedException"/>; start without one there (with <see cref="RequestPushToken"/>) if you
+    /// need a fallback. Android has no broadcast channels and ignores this value - subscribe the device to an
+    /// FCM topic of the same name with Shiny.Push and update the activity from your push delegate.
+    /// </remarks>
+    public string? ChannelId { get; init; }
+
+
+    /// <summary>Throws when the request asks for things that cannot be combined.</summary>
+    internal void Validate()
+    {
+        if (this.ChannelId is null)
+            return;
+
+        if (String.IsNullOrWhiteSpace(this.ChannelId))
+            throw new ArgumentException("ChannelId cannot be empty - leave it null to start without a broadcast channel", "request");
+
+        if (this.RequestPushToken)
+            throw new ArgumentException("A live activity cannot use a broadcast channel and its own push token - set RequestPushToken = false when ChannelId is set", "request");
+    }
 }
 
 

@@ -38,13 +38,13 @@ static class JobConstraints
 
 
     /// <summary>
-    /// <see cref="IConnectivity"/> has no "metered" flag, so unmetered means internet that is neither
-    /// constrained (roaming / Low Data Mode) nor over a cellular transport.
+    /// Unmetered means internet that is neither constrained (roaming / Low Data Mode) nor
+    /// <see cref="IConnectivity.IsMetered"/>.
     /// </summary>
     internal static bool HasReqInternet(JobRegistration reg, IConnectivity connectivity) => reg.RequiredInternetAccess switch
     {
         InternetAccess.Any => connectivity.IsInternetAvailable(true),
-        InternetAccess.Unmetered => connectivity.IsInternetAvailable(false) && !connectivity.ConnectionTypes.HasFlag(ConnectionTypes.Cellular),
+        InternetAccess.Unmetered => connectivity.IsUnmeteredInternetAvailable(),
         InternetAccess.None => true,
         _ => false
     };

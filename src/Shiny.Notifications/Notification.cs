@@ -68,6 +68,33 @@ public class Notification : IRepositoryEntity
     /// </summary>
     public IntervalTrigger? RepeatInterval { get; set; }
 
+    /// <summary>
+    /// Makes this a communication (messaging) notification from this person. iOS/Mac Catalyst/macOS: an
+    /// INSendMessageIntent is donated and the notification shows the sender's avatar and can break through Focus for
+    /// allowed people - the app needs the communication notifications entitlement and NSUserActivityTypes
+    /// (<c>&lt;ShinyNotificationsCommunication&gt;true&lt;/ShinyNotificationsCommunication&gt;</c>). Android: a
+    /// MessagingStyle notification with a long-lived conversation shortcut, so it lands in the Conversations section.
+    /// <see cref="Notification.Message"/> is the message text. Ignored on Windows and Linux.
+    /// </summary>
+    public NotificationPerson? Sender { get; set; }
+
+    /// <summary>
+    /// Identifies the conversation the message belongs to - iOS conversationIdentifier, Android conversation shortcut id.
+    /// Defaults to the <see cref="Sender"/>'s Id (a one-to-one conversation). Requires <see cref="Sender"/>.
+    /// </summary>
+    public string? ConversationId { get; set; }
+
+    /// <summary>
+    /// The name of a group conversation (iOS speakableGroupName, Android MessagingStyle conversation title). Setting it,
+    /// or more than one <see cref="Recipients"/>, shows the notification as a group conversation. Requires <see cref="Sender"/>.
+    /// </summary>
+    public string? ConversationTitle { get; set; }
+
+    /// <summary>
+    /// The other people in a group conversation. Requires <see cref="Sender"/>.
+    /// </summary>
+    public IReadOnlyList<NotificationPerson>? Recipients { get; set; }
+
 
     /// <summary>
     /// The repository identifier for this notification (the string form of <see cref="Id"/>).

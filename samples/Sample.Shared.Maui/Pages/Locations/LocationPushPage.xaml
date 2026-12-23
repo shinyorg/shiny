@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<ContentPage xmlns="http://schemas.microsoft.com/dotnet/2021/maui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2009/xaml"
+             xmlns:vm="clr-namespace:Sample.Shared.Maui.Pages.Locations"
+             x:Class="Sample.Shared.Maui.Pages.Locations.LocationPushPage"
+             x:DataType="vm:LocationPushViewModel"
+             Title="Location Push">
+    <ScrollView Padding="16">
+        <VerticalStackLayout Spacing="12">
+            <Label FontSize="12"
+                   Text="Your server sends a location query push and the device answers with its location - no UI. iOS needs Apple's location push entitlement and Always location access; Android needs background location and Shiny.Push (FCM)." />
+
+            <Button Text="Request Access" Command="{Binding RequestAccessCommand}" />
+            <Label Text="{Binding Access, StringFormat='Access: {0}'}" FontSize="14" />
+
+            <Button Text="Register" Command="{Binding RegisterCommand}" />
+            <Button Text="Unregister" Command="{Binding UnregisterCommand}" />
+            <Label Text="{Binding Status}" FontSize="14" />
+
+            <Label Text="{Binding Platform, StringFormat='Platform: {0}'}" />
+            <Label Text="{Binding Capabilities, StringFormat='Capabilities: {0}'}" />
+            <Label Text="Token:" FontAttributes="Bold" />
+            <Label Text="{Binding Token}" FontSize="12" LineBreakMode="CharacterWrap" />
+            <Button Text="Copy Platform + Token" Command="{Binding CopyTokenCommand}" />
+
+            <Label Text="Recent Queries" FontAttributes="Bold" Margin="0,12,0,0" />
+            <Button Text="Refresh" Command="{Binding LoadQueriesCommand}" />
+            <VerticalStackLayout BindableLayout.ItemsSource="{Binding Queries}" Spacing="8">
+                <BindableLayout.EmptyView>
+                    <Label Text="No queries answered yet" FontSize="12" />
+                </BindableLayout.EmptyView>
+                <BindableLayout.ItemTemplate>
+                    <DataTemplate x:DataType="vm:LocationQueryRecordViewModel">
+                        <VerticalStackLayout>
+                            <Label Text="{Binding Title}" FontAttributes="Bold" />
+                            <Label Text="{Binding Detail}" FontSize="12" />
+                        </VerticalStackLayout>
+                    </DataTemplate>
+                </BindableLayout.ItemTemplate>
+            </VerticalStackLayout>
+        </VerticalStackLayout>
+    </ScrollView>
+</ContentPage>

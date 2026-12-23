@@ -23,6 +23,8 @@ public static class DeviceTestModules
         services.AddLiveActivityDeviceTests();
         services.AddCallDirectoryDeviceTests();
         services.AddAgeSignalsDeviceTests();
+        // after the Gps and Push modules - AddLocationPush reuses their registrations
+        services.AddLocationPushDeviceTests();
         return services;
     }
 }

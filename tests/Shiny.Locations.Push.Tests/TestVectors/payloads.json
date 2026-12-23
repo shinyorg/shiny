@@ -1,0 +1,78 @@
+[
+  {
+    "name": "apns-full",
+    "payload": {
+      "aps": {},
+      "shinyLocationQueryId": "q-123",
+      "shinyLocationQueryReplyUri": "https://api.example.com/location-replies/q-123?exp=1767000000&sig=abc%2Bdef%3D",
+      "requester": "alice",
+      "reason": "family-check",
+      "count": 3,
+      "nested": { "a": "b" }
+    },
+    "defaultReplyUri": null,
+    "expected": {
+      "kind": "query",
+      "queryId": "q-123",
+      "replyUri": "https://api.example.com/location-replies/q-123?exp=1767000000&sig=abc%2Bdef%3D",
+      "data": { "requester": "alice", "reason": "family-check" }
+    }
+  },
+  {
+    "name": "fcm-data-only",
+    "payload": {
+      "shinyLocationQueryId": "7f1c2a",
+      "shinyLocationQueryReplyUri": "http://10.0.2.2:5000/replies/7f1c2a",
+      "deviceName": "Pixel"
+    },
+    "defaultReplyUri": null,
+    "expected": {
+      "kind": "query",
+      "queryId": "7f1c2a",
+      "replyUri": "http://10.0.2.2:5000/replies/7f1c2a",
+      "data": { "deviceName": "Pixel" }
+    }
+  },
+  {
+    "name": "default-reply-uri",
+    "payload": { "aps": {}, "shinyLocationQueryId": "q-2" },
+    "defaultReplyUri": "https://fallback.example.com/replies",
+    "expected": { "kind": "query", "queryId": "q-2", "replyUri": "https://fallback.example.com/replies", "data": {} }
+  },
+  {
+    "name": "pushed-reply-uri-wins",
+    "payload": { "shinyLocationQueryId": "q-3", "shinyLocationQueryReplyUri": "https://push.example.com/r" },
+    "defaultReplyUri": "https://fallback.example.com/replies",
+    "expected": { "kind": "query", "queryId": "q-3", "replyUri": "https://push.example.com/r", "data": {} }
+  },
+  {
+    "name": "unusable-reply-uri-falls-back",
+    "payload": { "shinyLocationQueryId": "q-4", "shinyLocationQueryReplyUri": "ftp://files.example.com/r" },
+    "defaultReplyUri": "https://fallback.example.com/replies",
+    "expected": { "kind": "query", "queryId": "q-4", "replyUri": "https://fallback.example.com/replies", "data": {} }
+  },
+  {
+    "name": "no-reply-uri",
+    "payload": { "aps": {}, "shinyLocationQueryId": "q-5", "other": "x" },
+    "defaultReplyUri": null,
+    "expected": { "kind": "invalid" }
+  },
+  {
+    "name": "relative-reply-uri",
+    "payload": { "shinyLocationQueryId": "q-6", "shinyLocationQueryReplyUri": "/replies/q-6" },
+    "defaultReplyUri": null,
+    "expected": { "kind": "invalid" }
+  },
+  {
+    "name": "empty-query-id",
+    "payload": { "shinyLocationQueryId": " ", "shinyLocationQueryReplyUri": "https://api.example.com/r" },
+    "defaultReplyUri": null,
+    "expected": { "kind": "invalid" }
+  },
+  {
+    "name": "regular-push",
+    "payload": { "aps": { "alert": "hi" }, "title": "Hello", "shinyLocationQueryReplyUri": "https://api.example.com/r" },
+    "defaultReplyUri": null,
+    "expected": { "kind": "notAQuery" }
+  }
+]

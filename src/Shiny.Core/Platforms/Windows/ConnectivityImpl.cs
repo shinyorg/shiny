@@ -88,4 +88,24 @@ public class ConnectivityImpl : IConnectivity
             };
         }
     }
+
+
+    public bool IsMetered
+    {
+        get
+        {
+            var cost = NetworkInformation
+                .GetInternetConnectionProfile()?
+                .GetConnectionCost();
+
+            if (cost == null)
+                return false;
+
+            return cost.NetworkCostType == NetworkCostType.Fixed ||
+                cost.NetworkCostType == NetworkCostType.Variable ||
+                cost.Roaming ||
+                cost.ApproachingDataLimit ||
+                cost.OverDataLimit;
+        }
+    }
 }

@@ -108,4 +108,11 @@ public class ConnectivityImpl : IConnectivity
             return anyUp ? NetworkAccess.Internet : NetworkAccess.Local;
         }
     }
+
+
+    /// <summary>
+    /// True when a cellular (WWAN) interface is up. NetworkManager's per-connection <c>Metered</c> setting is not
+    /// read - that needs D-Bus, which Shiny.Core does not take a dependency on.
+    /// </summary>
+    public bool IsMetered => this.ConnectionTypes.HasFlag(ConnectionTypes.Cellular);
 }

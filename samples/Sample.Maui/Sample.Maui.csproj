@@ -42,6 +42,17 @@
             image of a push sent with "mutable-content": 1. Its bundle id is org.shiny.sample.NotificationService.
         -->
         <ShinyPushServiceExtension>true</ShinyPushServiceExtension>
+        <!--
+            Communication notifications (sender avatar, Focus allow-lists) for the Notifications page's "Send
+            conversation" and for pushes carrying shiny.sender.* keys. Both add the
+            com.apple.developer.usernotifications.communication entitlement, which needs a provisioning profile with the
+            Communication Notifications capability - a profile without it fails the signing step, so they are left off.
+            Enable the capability on your App ID, refresh the profile, then uncomment. NSUserActivityTypes is already in
+            Platforms/iOS/Info.plist. Off, the same notifications still show, as ordinary ones.
+
+            <ShinyNotificationsCommunication>true</ShinyNotificationsCommunication>
+            <ShinyPushCommunication>true</ShinyPushCommunication>
+        -->
     </PropertyGroup>
     
     <ItemGroup Condition="$([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)')) == 'maccatalyst'">
@@ -124,6 +135,29 @@
             <CustomEntitlements Include="aps-environment" Type="string" Value="production" Condition="'$(Configuration)' == 'Release'" Visible="false" />
         </ItemGroup>
     -->
+
+    <!--
+        Location Push page (Shiny.Locations.Push) - OFF by default. Turn on with -p:ShinyLocationPushSample=true.
+
+        iOS answers location query pushes from a CLLocationPushServiceExtension (PlugIns/ShinyLocationPush.appex, bundle
+        id org.shiny.sample.LocationPush). It needs com.apple.developer.location.push, which Apple only grants on request
+        for approved use cases (request it for your team on the Apple developer site), plus
+        aps-environment and an app group shared by the app and the extension. A provisioning profile without them fails
+        the signing step, so a normal sample build must not ask for them. With the property on:
+          - the extension is built and both bundles get the app group below (Shiny.Locations.Push.targets);
+          - the app gets com.apple.developer.location.push and aps-environment;
+          - the extension needs its own provisioning profile (App Groups) for org.shiny.sample.LocationPush.
+        With it off the page still opens and Register reports the missing extension. Android needs nothing here: it uses
+        the FCM registration of the Push page (google-services.json) and background location permission.
+    -->
+    <PropertyGroup Condition="'$(ShinyLocationPushSample)' == 'true' and $([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)')) == 'ios'">
+        <ShinyLocationPushExtension>true</ShinyLocationPushExtension>
+        <ShinyLocationPushAppGroup>group.org.shiny.sample.locationpush</ShinyLocationPushAppGroup>
+    </PropertyGroup>
+    <ItemGroup Condition="'$(ShinyLocationPushSample)' == 'true' and $([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)')) == 'ios'">
+        <CustomEntitlements Include="aps-environment" Type="string" Value="development" Condition="'$(Configuration)' == 'Debug'" Visible="false" />
+        <CustomEntitlements Include="aps-environment" Type="string" Value="production" Condition="'$(Configuration)' == 'Release'" Visible="false" />
+    </ItemGroup>
 
     <ItemGroup>
         <PackageReference Include="Microsoft.Maui.Controls"/>

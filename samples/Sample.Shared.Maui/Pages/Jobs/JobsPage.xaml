@@ -6,9 +6,13 @@
              x:DataType="vm:JobsViewModel"
              Title="Jobs">
     <Grid RowDefinitions="Auto,Auto,Auto,*,Auto,*" Padding="16" RowSpacing="8">
-        <HorizontalStackLayout Grid.Row="0" Spacing="8">
-            <Button Text="Run All" Command="{Binding RunAllCommand}" />
-        </HorizontalStackLayout>
+        <VerticalStackLayout Grid.Row="0" Spacing="8">
+            <HorizontalStackLayout Spacing="8">
+                <Button Text="Run All" Command="{Binding RunAllCommand}" />
+                <Button Text="Start Export (User-Initiated)" Command="{Binding StartExportCommand}" />
+            </HorizontalStackLayout>
+            <Label Text="{Binding UserInitiatedSupport}" FontSize="12" TextColor="Gray" />
+        </VerticalStackLayout>
 
         <Label Grid.Row="1" Text="{Binding Status}" FontAttributes="Italic" />
 

@@ -70,7 +70,16 @@ public class AndroidNotificationProcessor
                 )
                 .ConfigureAwait(false);
 
-            this.notificationManager.NativeManager.Cancel(notification.Id);
+            // a reply to a conversation joins its history (Android shows a spinner until the notification is updated);
+            // anything else is done with once the delegates have seen it
+            var appended =
+                !text.IsEmpty() &&
+                notification.Sender != null &&
+                this.notificationManager.Configuration.AppendRepliesToConversation &&
+                this.notificationManager.TryAppendReply(notification.Id, text!);
+
+            if (!appended)
+                this.notificationManager.CancelDisplayed(notification.Id);
         }
     }
 

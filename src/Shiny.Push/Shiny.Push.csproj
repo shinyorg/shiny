@@ -30,6 +30,10 @@
         <None Include="buildTransitive\**" Pack="true" PackagePath="buildTransitive\" />
     </ItemGroup>
 
+    <ItemGroup>
+        <InternalsVisibleTo Include="Shiny.Push.Tests" />
+    </ItemGroup>
+
     <ItemGroup Condition="$(TargetFramework.Contains('-android'))">
         <PackageReference Include="Xamarin.Firebase.Messaging"/>
     </ItemGroup>

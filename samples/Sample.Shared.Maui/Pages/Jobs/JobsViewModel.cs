@@ -5,6 +5,10 @@ public partial class JobsViewModel(IJobManager jobManager) : ObservableObject, I
 {
     [ObservableProperty] string status = string.Empty;
 
+    public string UserInitiatedSupport => jobManager.IsUserInitiatedSupported
+        ? "User-initiated jobs: system progress UI (keeps running in the background)"
+        : "User-initiated jobs: not supported here - runs in process";
+
     public ObservableCollection<JobItemViewModel> Jobs { get; } = new();
     public ObservableCollection<JobRunEntry> RunLog { get; } = new();
 
@@ -73,6 +77,29 @@ public partial class JobsViewModel(IJobManager jobManager) : ObservableObject, I
         {
             this.Status = $"{label}: {ex.Message}";
             this.RunLog.Insert(0, new JobRunEntry(DateTime.Now, label, "Failed", ex.Message));
+        }
+        Trim();
+    }
+
+    [RelayCommand]
+    async Task StartExport()
+    {
+        // must be started while the app is in the foreground - iOS/Android refuse it otherwise
+        const string label = "SampleExportJob (user-initiated)";
+        this.Status = "Export running - background the app to see the system progress UI";
+        try
+        {
+            var result = await jobManager.RunUserInitiated<SampleExportJob>(
+                new UserInitiatedJobRequest("sample-export", "Exporting sample data", "Starting...")
+            );
+            var outcome = result.Success ? "Success" : "Failed";
+            this.Status = $"{label}: {outcome}";
+            this.RunLog.Insert(0, new JobRunEntry(DateTime.Now, label, outcome, result.Exception?.Message));
+        }
+        catch (Exception ex)
+        {
+            this.Status = $"{label}: refused - {ex.Message}";
+            this.RunLog.Insert(0, new JobRunEntry(DateTime.Now, label, "Refused", ex.Message));
         }
         Trim();
     }

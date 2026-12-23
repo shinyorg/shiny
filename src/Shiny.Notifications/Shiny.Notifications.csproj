@@ -15,6 +15,11 @@
         <InternalsVisibleTo Include="Shiny.Notifications.Tests" />
     </ItemGroup>
 
+    <!-- The opt-in communication notifications entitlement + NSUserActivityTypes check (ShinyNotificationsCommunication=true) -->
+    <ItemGroup>
+        <None Include="buildTransitive\**" Pack="true" PackagePath="buildTransitive\" />
+    </ItemGroup>
+
     <ItemGroup>
         <PackageReference Include="Shiny.Extensions.Serialization" />
         <ProjectReference Include="..\Shiny.Core\Shiny.Core.csproj" />

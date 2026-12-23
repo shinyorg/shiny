@@ -3,10 +3,20 @@ using System;
 namespace Shiny.Net;
 
 
+/// <summary>
+/// The kind of internet connection a piece of work needs - see
+/// <see cref="ConnectivityExtensions.IsInternetAvailable(IConnectivity, InternetAccess)"/>.
+/// </summary>
 public enum InternetAccess
 {
+    /// <summary>No internet requirement.</summary>
     None = 0,
+    /// <summary>Any internet connection, metered, roaming or in Low Data Mode included.</summary>
     Any = 1,
+    /// <summary>
+    /// Internet that is neither metered (<see cref="IConnectivity.IsMetered"/>) nor constrained
+    /// (<see cref="NetworkAccess.ConstrainedInternet"/> - roaming / Low Data Mode).
+    /// </summary>
     Unmetered = 2
 }
 

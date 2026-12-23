@@ -16,7 +16,17 @@ public static class ShinyStartup
         services.AddSingleton<IShinyStartupTask, StartupRecorder>();
         services.AddConnectivity();
         services.AddBattery();
-#if PLATFORM
+#if ANDROID
+        // Uno's Skia renderer does not re-host its window in a recreated activity, so a tap must bring the running
+        // MainActivity forward (OnNewIntent) rather than clear the task and start a new one - Shiny's default
+        // (NewTask | ClearTask) leaves a blank screen
+        services.AddNotifications<SampleNotificationDelegate>(new Shiny.Notifications.AndroidConfiguration
+        {
+            LaunchActivityFlags = Android.Content.ActivityFlags.NewTask
+                | Android.Content.ActivityFlags.ClearTop
+                | Android.Content.ActivityFlags.SingleTop
+        });
+#elif PLATFORM
         services.AddNotifications<SampleNotificationDelegate>();
 #endif
     }

@@ -29,8 +29,23 @@ public abstract class AbstractGpsManager : IGpsManager, IShinyStartupTask
     }
 
 
-    async void OnReading(GpsReading reading)
+    // A batched LocationResult (GpsRequest.MaxBatchDelay) hands over many readings in one callback. Each one is
+    // chained behind the previous so the delegates see them one at a time, in the order they were taken -
+    // fire-and-forget per reading would run a whole batch's delegates at once, in any order.
+    readonly object readingSync = new();
+    Task readingTail = Task.CompletedTask;
+
+    void OnReading(GpsReading reading)
     {
+        lock (this.readingSync)
+            this.readingTail = this.ProcessReading(this.readingTail, reading);
+    }
+
+
+    async Task ProcessReading(Task previous, GpsReading reading)
+    {
+        // ProcessReading never faults (everything below is caught), so awaiting the previous one cannot throw
+        await previous.ConfigureAwait(false);
         try
         {
             this.GpsReadingReceived?.Invoke(this, reading);
@@ -208,7 +223,10 @@ public abstract class AbstractGpsManager : IGpsManager, IShinyStartupTask
                 request.BackgroundMode,
                 RequestPreciseAccuracy: request.RequestPreciseAccuracy,
                 AutoRestart: request.AutoRestart
-            );
+            )
+            {
+                MaxBatchDelay = request.MaxBatchDelay
+            };
 
         this.Callback.StationaryMetersThreshold = android.StationaryMetersThreshold;
         this.Callback.StationarySecondsThreshold = android.StationarySecondsThreshold;

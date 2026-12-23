@@ -31,6 +31,10 @@ public static class AppleGpsRequestExtensions
             request.BackgroundMode,
             request.RequestPreciseAccuracy,
             request.AutoRestart
-        );
+        )
+        {
+            // ignored on Apple (no batching API) but kept so the persisted request round-trips unchanged
+            MaxBatchDelay = request.MaxBatchDelay
+        };
     }
 }

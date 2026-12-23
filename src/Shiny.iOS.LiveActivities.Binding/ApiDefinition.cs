@@ -25,6 +25,12 @@ namespace ShinyLiveActivities
         [return: NullAllowed]
         string Start(string attributesJson, string contentStateJson, [NullAllowed] NSNumber staleDate, [NullAllowed] NSNumber relevanceScore, bool requestPushToken, [NullAllowed] out NSError error);
 
+        // +(NSString * _Nullable)startWithAttributes:(NSString *)attributesJson contentState:(NSString *)contentStateJson staleDate:(NSNumber * _Nullable)staleDate relevanceScore:(NSNumber * _Nullable)relevanceScore requestPushToken:(BOOL)requestPushToken channelId:(NSString * _Nullable)channelId error:(NSError **)error;
+        [Static]
+        [Export("startWithAttributes:contentState:staleDate:relevanceScore:requestPushToken:channelId:error:")]
+        [return: NullAllowed]
+        string Start(string attributesJson, string contentStateJson, [NullAllowed] NSNumber staleDate, [NullAllowed] NSNumber relevanceScore, bool requestPushToken, [NullAllowed] string channelId, [NullAllowed] out NSError error);
+
         // +(void)updateWithId:(NSString *)id contentState:(NSString *)contentStateJson staleDate:(NSNumber * _Nullable)staleDate relevanceScore:(NSNumber * _Nullable)relevanceScore alertTitle:(NSString * _Nullable)alertTitle alertBody:(NSString * _Nullable)alertBody completion:(void (^)(NSError * _Nullable))completion;
         [Static]
         [Export("updateWithId:contentState:staleDate:relevanceScore:alertTitle:alertBody:completion:")]

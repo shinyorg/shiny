@@ -18,6 +18,7 @@ public static class NotificationsServiceCollectionExtensions
         services.AddSingletonAsImplementedInterfaces<ChannelManager>();
         services.AddDefaultRepository();
 #if ANDROID
+        services.TryAddSingleton(new AndroidConfiguration());
         services.AddSingleton<AndroidNotificationManager>();
         services.AddSingleton<AndroidNotificationProcessor>();
         services.AddGeofencing<NotificationGeofenceDelegate>();
@@ -38,6 +39,26 @@ public static class NotificationsServiceCollectionExtensions
         return services.AddNotifications();
     }
     
+#if ANDROID
+    /// <summary>
+    /// Registers notification manager with Shiny, with Android options (group summaries, MessagingStyle)
+    /// </summary>
+    public static IServiceCollection AddNotifications<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors | DynamicallyAccessedMemberTypes.Interfaces)] TDelegate>(this IServiceCollection services, AndroidConfiguration configuration) where TDelegate : class, INotificationDelegate
+    {
+        services.AddSingleton(configuration ?? new());
+        return services.AddNotifications<TDelegate>();
+    }
+
+    /// <summary>
+    /// Registers notification manager with Shiny, with Android options (group summaries, MessagingStyle)
+    /// </summary>
+    public static IServiceCollection AddNotifications(this IServiceCollection services, AndroidConfiguration configuration)
+    {
+        services.AddSingleton(configuration ?? new());
+        return services.AddNotifications();
+    }
+#endif
+
 #if IOS || MACCATALYST
     /// <summary>
     /// Registers notification manager with Shiny

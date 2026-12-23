@@ -93,7 +93,7 @@ public class HttpClientHttpTransferProcess(
 
             try
             {
-                var transfers = repository.GetAll<HttpTransfer>();
+                var transfers = this.GetLoopTransfers();
                 while (!cancelSrc.IsCancellationRequested && transfers.Count > 0)
                 {
                     logger.LogDebug("Starting Loop");
@@ -111,7 +111,7 @@ public class HttpClientHttpTransferProcess(
                         logger.LogError(ex, "Error in transfer loop pass");
                     }
 
-                    transfers = repository.GetAll<HttpTransfer>();
+                    transfers = this.GetLoopTransfers();
                     if (transfers.Count > 0)
                     {
                         logger.LogDebug("Waiting for loop pass");
@@ -143,8 +143,8 @@ public class HttpClientHttpTransferProcess(
             return;
         }
 
-        var full = connectivity.ConnectionTypes.HasFlag(ConnectionTypes.Wifi);
-        logger.LogDebug("Internet Available - WIFI: " + full);
+        var full = !connectivity.IsMetered;
+        logger.LogDebug("Internet Available - Unmetered: " + full);
 
         foreach (var snapshot in transfers)
         {
@@ -164,6 +164,10 @@ public class HttpClientHttpTransferProcess(
             {
                 logger.LogDebug($"HTTP Transfer {transfer.Identifier} is paused - skipping");
             }
+            else if (UserInitiatedTransfers.IsClaimed(transfer.Identifier))
+            {
+                logger.LogDebug($"HTTP Transfer {transfer.Identifier} is running as a user-initiated job - skipping");
+            }
             else if (transfer.Request.UseMeteredConnection || full)
             {
                 logger.LogInformation($"Transfer {transfer.Identifier} starting");
@@ -171,7 +175,7 @@ public class HttpClientHttpTransferProcess(
             }
             else
             {
-                logger.LogDebug($"Transfer {transfer.Identifier} is a metered transfer - waiting for WIFI");
+                logger.LogDebug($"Transfer {transfer.Identifier} is a metered transfer - waiting for an unmetered connection");
                 repository.Set(transfer with
                 {
                     Status = HttpTransferState.PausedByCostedNetwork
@@ -185,7 +189,82 @@ public class HttpClientHttpTransferProcess(
         => Task.Delay(this.loopInterval, cancelToken);
 
 
-    async Task RunTransfer(HttpTransfer transfer, CancellationToken cancelToken)
+    /// <summary>
+    /// The transfers the loop is responsible for - everything queued except transfers a user-initiated job
+    /// currently owns. The loop ends once this is empty.
+    /// </summary>
+    internal List<HttpTransfer> GetLoopTransfers() => repository
+        .GetAll<HttpTransfer>()
+        .Where(x => !UserInitiatedTransfers.IsClaimed(x.Identifier))
+        .ToList();
+
+
+    /// <summary>
+    /// Runs one transfer to the end - for a user-initiated job (Android 14+), which moves the bytes in place of the
+    /// foreground-service loop. Waits out pauses and network loss the way the loop does.
+    /// </summary>
+    /// <returns>The terminal result: completed, failed, or cancelled when the transfer was removed.</returns>
+    /// <exception cref="OperationCanceledException">The job was stopped - the transfer stays queued.</exception>
+    internal async Task<HttpTransferResult> RunSingle(string identifier, CancellationToken cancelToken)
+    {
+        using var cancelSrc = CancellationTokenSource.CreateLinkedTokenSource(cancelToken);
+
+        EventHandler<(RepositoryAction Action, Type EntityType, IRepositoryEntity? Entity)> repoHandler = (_, x) =>
+        {
+            if (x.EntityType == typeof(HttpTransfer) &&
+                x.Action == RepositoryAction.Update &&
+                x.Entity is HttpTransfer ht &&
+                ht.Status == HttpTransferState.Paused &&
+                ht.Identifier.Equals(identifier, StringComparison.InvariantCultureIgnoreCase) &&
+                this.activeTransfers.TryGetValue(ht.Identifier, out var transferCancel))
+            {
+                logger.StandardInfo(ht.Identifier, "Pausing active user-initiated transfer");
+                try
+                {
+                    transferCancel.Cancel();
+                }
+                catch (ObjectDisposedException) { }
+            }
+        };
+        repository.ActionOccurred += repoHandler;
+        using var sub = new RepoSub(() => repository.ActionOccurred -= repoHandler);
+
+        HttpTransferRequest? lastRequest = null;
+        while (true)
+        {
+            cancelSrc.Token.ThrowIfCancellationRequested();
+
+            var transfer = repository.Get<HttpTransfer>(identifier);
+            if (transfer == null)
+                return new HttpTransferResult(lastRequest ?? new HttpTransferRequest(identifier, String.Empty, TransferType.Download, String.Empty), HttpTransferState.Canceled, TransferProgress.Empty, null);
+
+            lastRequest = transfer.Request;
+            HttpTransferResult? final = null;
+
+            if (transfer.Status == HttpTransferState.Paused || !connectivity.IsInternetAvailable())
+            {
+                await this.WaitForNextPass(cancelSrc.Token).ConfigureAwait(false);
+            }
+            else if (!transfer.Request.UseMeteredConnection && connectivity.IsMetered)
+            {
+                if (transfer.Status != HttpTransferState.PausedByCostedNetwork)
+                    repository.Set(transfer with { Status = HttpTransferState.PausedByCostedNetwork });
+
+                await this.WaitForNextPass(cancelSrc.Token).ConfigureAwait(false);
+            }
+            else
+            {
+                final = await this.RunTransfer(transfer, cancelSrc.Token).ConfigureAwait(false);
+            }
+
+            if (final != null)
+                return final;
+        }
+    }
+
+
+    /// <returns>The terminal result when the transfer completed or failed, null when it is still queued (paused, interrupted, removed).</returns>
+    async Task<HttpTransferResult?> RunTransfer(HttpTransfer transfer, CancellationToken cancelToken)
     {
         using var cancelSrc = CancellationTokenSource.CreateLinkedTokenSource(cancelToken);
         this.activeTransfers[transfer.Identifier] = cancelSrc;
@@ -210,7 +289,7 @@ public class HttpClientHttpTransferProcess(
         // above would otherwise go unnoticed
         var latest = repository.Get<HttpTransfer>(transfer.Identifier);
         if (latest == null || latest.Status == HttpTransferState.Paused)
-            return;
+            return null;
 
         try
         {
@@ -223,7 +302,7 @@ public class HttpClientHttpTransferProcess(
                 .RunDelegates<IHttpTransferDelegate>(x => x.OnCompleted(transfer.Request), logger)
                 .ConfigureAwait(false);
 
-            ProgressOccurred?.Invoke(null, new(
+            var completed = new HttpTransferResult(
                 transfer.Request,
                 HttpTransferState.Completed,
                 new TransferProgress(
@@ -232,9 +311,11 @@ public class HttpClientHttpTransferProcess(
                     transfer.BytesTransferred
                 ),
                 null
-            ));
+            );
+            ProgressOccurred?.Invoke(null, completed);
             repository.Remove(transfer);
             repository.RemoveTransferValidator(transfer.Identifier);
+            return completed;
         }
         catch (HttpRequestException ex) when (ex.StatusCode == null && (transfer.Request.Type == TransferType.UploadTus || IsConnectionFailure(ex)))
         {
@@ -252,12 +333,14 @@ public class HttpClientHttpTransferProcess(
                 .RunDelegates<IHttpTransferDelegate>(x => x.OnError(transfer!.Request, ex.StatusCode == null ? 0 : (int)ex.StatusCode, ex), logger)
                 .ConfigureAwait(false);
 
-            ProgressOccurred?.Invoke(null, new(
+            var failed = new HttpTransferResult(
                 transfer!.Request,
                 HttpTransferState.Error,
                 TransferProgress.Empty,
                 ex
-            ));
+            );
+            ProgressOccurred?.Invoke(null, failed);
+            return failed;
         }
         catch (IOException ex)
         {
@@ -280,6 +363,7 @@ public class HttpClientHttpTransferProcess(
         {
             this.PauseTransfer(transfer, "Error with transfer - " + ex, ex);
         }
+        return null;
     }
 
 

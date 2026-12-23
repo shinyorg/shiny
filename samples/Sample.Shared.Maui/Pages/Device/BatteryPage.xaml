@@ -4,20 +4,27 @@
              xmlns:vm="clr-namespace:Sample.Shared.Maui.Pages.Device"
              x:Class="Sample.Shared.Maui.Pages.Device.BatteryPage"
              x:DataType="vm:BatteryViewModel"
-             Title="Battery">
-    <Grid Padding="16" RowSpacing="12" RowDefinitions="Auto,Auto,Auto,Auto,Auto,*">
+             Title="Battery &amp; Thermal">
+    <Grid Padding="16" RowSpacing="12" RowDefinitions="Auto,Auto,Auto,Auto,Auto,Auto,*">
         <Label Grid.Row="0" Text="Status" FontAttributes="Bold" />
         <Label Grid.Row="1" Text="{Binding Status}" />
 
         <Label Grid.Row="2" Text="{Binding Level, StringFormat='Level: {0:P0}'}" FontAttributes="Bold" />
         <ProgressBar Grid.Row="3" Progress="{Binding Level}" />
 
-        <Grid Grid.Row="4" ColumnDefinitions="*,Auto">
+        <!-- IThermalMonitor: NSProcessInfo.ThermalState on Apple, PowerManager thermal status on Android 10+, Unknown elsewhere -->
+        <HorizontalStackLayout Grid.Row="4" Spacing="8">
+            <Label Text="Thermal" FontAttributes="Bold" VerticalOptions="Center" />
+            <Label Text="{Binding ThermalState}" VerticalOptions="Center" />
+            <Label Text="(throttled)" TextColor="OrangeRed" IsVisible="{Binding IsThrottled}" VerticalOptions="Center" />
+        </HorizontalStackLayout>
+
+        <Grid Grid.Row="5" ColumnDefinitions="*,Auto">
             <Label Grid.Column="0" Text="History" FontAttributes="Bold" VerticalOptions="Center" />
             <Button Grid.Column="1" Text="Clear" Command="{Binding ClearHistoryCommand}" />
         </Grid>
 
-        <CollectionView Grid.Row="5" ItemsSource="{Binding History}">
+        <CollectionView Grid.Row="6" ItemsSource="{Binding History}">
             <CollectionView.EmptyView>
                 <Label Text="No changes yet" HorizontalTextAlignment="Center" TextColor="Gray" />
             </CollectionView.EmptyView>

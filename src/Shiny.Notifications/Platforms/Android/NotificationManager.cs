@@ -46,7 +46,7 @@ public partial class NotificationManager(
         else
         {
             // an immediate notification is never stored, but may still be showing
-            manager.NativeManager.Cancel(id);
+            manager.CancelDisplayed(id);
             manager.DeleteImage(id);
         }
     }
@@ -210,8 +210,8 @@ public partial class NotificationManager(
 
         if (android is { ScheduleDate: null, Geofence: null })
         {
-            var native = builder.Build();
-            manager.NativeManager.Notify(android.Id, native);
+            var native = builder.Build()!;
+            manager.Notify(android, native);
 
             // the bitmap now lives in the posted notification
             manager.DeleteImage(android.Id);
@@ -238,7 +238,7 @@ public partial class NotificationManager(
         if (notification.ScheduleDate != null || notification.RepeatInterval != null)
             manager.CancelAlarm(notification);
 
-        manager.NativeManager.Cancel(notification.Id);
+        manager.CancelDisplayed(notification.Id);
         manager.DeleteImage(notification.Id);
     }
 

@@ -46,7 +46,7 @@ public class StatusViewController() : ModuleViewController(
         this.Log($"tvOS          {UIDevice.CurrentDevice.SystemVersion}");
         this.Log($"AppData       {platform.AppData.FullName}");
         this.Log($"Cache         {platform.Cache.FullName}");
-        this.Log($"Connectivity  {connectivity.Access} / {connectivity.ConnectionTypes}");
+        this.Log($"Connectivity  {connectivity.Access} / {connectivity.ConnectionTypes}   metered: {connectivity.IsMetered}");
         this.Log($"Battery       {battery.Status} at {battery.Level:P0}   (mains powered - always Full on tvOS)");
     }
 }

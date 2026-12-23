@@ -8,6 +8,7 @@ public partial class HttpTransferDownloadViewModel(IHttpTransferManager transfer
     [ObservableProperty] string localFileName = string.Empty;
     [ObservableProperty] string httpMethod = string.Empty;
     [ObservableProperty] bool useMeteredConnection = true;
+    [ObservableProperty] bool userInitiated;
     [ObservableProperty] string headerKey = string.Empty;
     [ObservableProperty] string headerValue = string.Empty;
     [ObservableProperty] string status = string.Empty;
@@ -65,6 +66,9 @@ public partial class HttpTransferDownloadViewModel(IHttpTransferManager transfer
 
         if (!string.IsNullOrWhiteSpace(this.HttpMethod))
             request.HttpMethod = this.HttpMethod;
+
+        // iOS 26+: BGContinuedProcessingTask with system progress UI; Android 14+: user-initiated data transfer job
+        request.UserInitiated = this.UserInitiated;
 
         await transfers.Queue(request);
         this.Status = "Download queued";

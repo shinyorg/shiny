@@ -36,6 +36,11 @@ public static class HttpTransferServiceCollectionExtensions
         services.AddSingletonAsImplementedInterfaces<TDelegate>();
         AddCore(services);
 
+#if IOS || ANDROID
+        // HttpTransferRequest.UserInitiated runs the transfer as a Shiny.Jobs user-initiated job (iOS 26
+        // BGContinuedProcessingTask / Android 14 user-initiated data transfer job)
+        services.AddUserInitiatedJobs();
+#endif
         return services;
     }
     

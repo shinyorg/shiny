@@ -91,6 +91,25 @@ public class ConnectivityImpl : IConnectivity, IDisposable
     }
 
 
+    public bool IsMetered
+    {
+        get
+        {
+            var caps = this.GetActiveCapabilities();
+            if (caps == null)
+                return false;
+
+            if (caps.HasCapability(NetCapability.NotMetered))
+                return false;
+
+            // API 30+: a metered network the carrier has made free for now (e.g. unmetered 5G) drops NOT_METERED
+            // but gains TEMPORARILY_NOT_METERED
+            var temporarilyFree = OperatingSystem.IsAndroidVersionAtLeast(30) && caps.HasCapability(NetCapability.TemporarilyNotMetered);
+            return !temporarilyFree;
+        }
+    }
+
+
     public void Dispose() => this.StopListening();
 
 

@@ -185,7 +185,24 @@ public class PushManager(
             data["type"] = args.NotificationType.ToString();
 
             var push = new PushNotification(data, notification);
-            this.services
+            _ = this.Dispatch(push);
+        }
+        catch (Exception ex)
+        {
+            this.logger.LogError(ex, "Error handling push notification");
+        }
+    }
+
+
+    // an IPushMessageHandler that claims the push keeps it from the push delegates
+    async Task Dispatch(PushNotification push)
+    {
+        try
+        {
+            if (await this.services.TryClaim(push, this.logger).ConfigureAwait(false))
+                return;
+
+            await this.services
                 .RunDelegates<IPushDelegate>(
                     x => x.OnReceived(push),
                     this.logger

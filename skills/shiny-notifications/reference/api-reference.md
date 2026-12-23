@@ -32,6 +32,10 @@ public static IServiceCollection AddNotifications<TDelegate>(this IServiceCollec
 // iOS / Mac Catalyst only
 public static IServiceCollection AddNotifications(this IServiceCollection services, Type? delegateType = null, IosConfiguration? configuration = null);
 public static IServiceCollection AddNotifications<TDelegate>(this IServiceCollection services, IosConfiguration? configuration = null) where TDelegate : INotificationDelegate;
+
+// Android only - group summaries, MessagingStyle options
+public static IServiceCollection AddNotifications(this IServiceCollection services, AndroidConfiguration configuration);
+public static IServiceCollection AddNotifications<TDelegate>(this IServiceCollection services, AndroidConfiguration configuration) where TDelegate : INotificationDelegate;
 ```
 
 ---
@@ -118,13 +122,31 @@ public class Notification : IRepositoryEntity
     public IDictionary<string, string> Payload { get; set; }       // Custom key-value data
     public string? ImageUri { get; set; }                          // https URL, file:// URI or local path - stored at Send
     public int? BadgeCount { get; set; }                           // App icon badge (0 to clear)
-    public string? Thread { get; set; }                            // iOS: Thread, Android: Group
+    public string? Thread { get; set; }                            // iOS: Thread, Android: Group (+ automatic group summary)
 
     // Triggers (only one allowed per notification)
     public DateTimeOffset? ScheduleDate { get; set; }              // One-time scheduled
     public GeofenceTrigger? Geofence { get; set; }                 // Location-triggered
     public IntervalTrigger? RepeatInterval { get; set; }           // Repeating
+
+    // Communication (messaging) notifications - iOS/Mac Catalyst/macOS INSendMessageIntent, Android MessagingStyle
+    public NotificationPerson? Sender { get; set; }                // makes it a communication notification; Message = the message text
+    public string? ConversationId { get; set; }                    // default: Sender.Id; requires Sender
+    public string? ConversationTitle { get; set; }                 // group conversation name; requires Sender
+    public IReadOnlyList<NotificationPerson>? Recipients { get; set; } // group members; requires Sender
 }
+```
+
+### NotificationPerson
+
+```csharp
+public record NotificationPerson(
+    string Id,                                                     // your stable user id (iOS custom identifier, Android Person key)
+    string DisplayName,
+    string? AvatarUri = null,                                      // https URL, file:// URI or local path - read at Send (sender only)
+    string? Handle = null,                                         // email / phone the OS matches to contacts & Focus
+    NotificationPersonHandleType HandleType = NotificationPersonHandleType.Unknown // Unknown | EmailAddress | PhoneNumber
+);
 ```
 
 ### Channel
@@ -293,9 +315,24 @@ public class AndroidNotification : Notification
     public string? LargeIconResourceName { get; set; }
     public string? ColorResourceName { get; set; }
     public bool UseBigTextStyle { get; set; }
-    public Type? LaunchActivityType { get; set; }
-    public ActivityFlags LaunchActivityFlags { get; set; }         // Default: NewTask | ClearTask
+    public Type? LaunchActivityType { get; set; }                  // null = AndroidConfiguration.LaunchActivityType
+    public ActivityFlags? LaunchActivityFlags { get; set; }        // null = AndroidConfiguration.LaunchActivityFlags
     public string? Ticker { get; set; }
+}
+```
+
+#### AndroidConfiguration
+
+```csharp
+public record AndroidConfiguration
+{
+    public ActivityFlags LaunchActivityFlags { get; init; } = ActivityFlags.NewTask | ActivityFlags.ClearTask; // tap launch flags, app-wide
+    public Type? LaunchActivityType { get; init; }                             // null = package launcher activity
+    public bool AutoGroupSummary { get; init; } = true;                        // summary once 2+ on screen share a Thread
+    public string GroupSummaryTextFormat { get; init; } = "{0} new notifications"; // {0} = count - localize it
+    public int GroupSummaryMaxLines { get; init; } = 5;                        // InboxStyle lines, newest first
+    public string MessagingUserDisplayName { get; init; } = "You";             // MessagingStyle user (shown on replies)
+    public bool AppendRepliesToConversation { get; init; } = true;             // TextReply on a Sender notification joins the conversation
 }
 ```
 
@@ -365,6 +402,12 @@ public static class NotificationExtensions
 
     // Validates a notification (called internally before send)
     public static void AssertValid(this Notification notification);
+
+    // ConversationId, or Sender.Id; null without a Sender
+    public static string? GetConversationId(this Notification notification);
+
+    // Sender set and (ConversationTitle set or 2+ Recipients)
+    public static bool IsGroupConversation(this Notification notification);
 }
 ```
 

@@ -79,6 +79,9 @@ public class LiveActivityManager(
     /// <inheritdoc />
     public Task<LiveActivity> Start(LiveActivityRequest request, CancellationToken cancelToken = default)
     {
+        // ChannelId is validated but otherwise ignored - Android has no broadcast channels, so a channel maps to an
+        // FCM topic the app subscribes to and updates from its push delegate
+        request.Validate();
         this.AssertSupported();
         this.EnsureChannel();
 

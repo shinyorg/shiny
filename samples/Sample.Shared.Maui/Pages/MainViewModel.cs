@@ -42,7 +42,7 @@ public partial class MainViewModel(INavigator navigator) : ObservableObject
             Add(FeatureGroup.Peripherals, "🖨️ Native Print", "Print PDFs & HTML through CUPS", "nativeprint");
             Add(FeatureGroup.Peripherals, "🎮 Gamepad", "Live controller input, rumble & lights", "gamepad");
             Add(FeatureGroup.Ai, "🤖 AI Assistant", "Chat + Shiny AI tools via GitHub Copilot", "ai");
-            Add(FeatureGroup.Device, "🔋 Battery", "Observe battery level & state", "battery");
+            Add(FeatureGroup.Device, "🔋 Battery", "Battery level, state & thermal throttling", "battery");
             Add(FeatureGroup.Device, "🌐 Connectivity", "Observe network connectivity", "connectivity");
             Add(FeatureGroup.Device, "🎂 Age Signals", "Store-shared age range (Declared Age Range)", "agesignals");
             Add(FeatureGroup.Device, "👆 Biometrics", "Touch ID / Apple Watch verification", "biometrics");
@@ -91,7 +91,11 @@ public partial class MainViewModel(INavigator navigator) : ObservableObject
             Add(FeatureGroup.Location, "🔲 Geofencing", "Monitor geofence regions", "geofencing");
             Add(FeatureGroup.Location, "🗺️ Region Geofencing", "Unlimited GPS regions - states, cities, geocoder", "regiongeofencing");
             Add(FeatureGroup.Location, "🏃 Motion Activity", "Activity recognition (walk, drive, etc.)", "motionactivity");
+            Add(FeatureGroup.Location, "🏠 Visits", "Arrivals & departures at places you stay", "visits");
         }
+        // Location push: iOS (not Mac Catalyst - no location push extension there) & Android
+        if (OperatingSystem.IsAndroid() || (OperatingSystem.IsIOS() && !OperatingSystem.IsMacCatalyst()))
+            Add(FeatureGroup.Location, "📡 Location Push", "Answer a server's \"where are you?\" push", "locationpush");
         // Geocoding: native on iOS, Mac Catalyst & Android, OpenStreetMap Nominatim everywhere else
         Add(FeatureGroup.Location, "🗺️ Geocoding", "Turn coordinates into addresses", "geocoding");
 
@@ -126,7 +130,7 @@ public partial class MainViewModel(INavigator navigator) : ObservableObject
             Add(FeatureGroup.Ai, "🗣️ App Functions", "Orders app driven by Siri & Gemini", "appfunctions");
 
         // --- Device state & diagnostics ---
-        Add(FeatureGroup.Device, "🔋 Battery", "Observe battery level & state", "battery");
+        Add(FeatureGroup.Device, "🔋 Battery", "Battery level, state & thermal throttling", "battery");
         Add(FeatureGroup.Device, "🌐 Connectivity", "Observe network connectivity", "connectivity");
         // Android foldables, iPhone Duo (iOS 27.1+); reports "not supported" elsewhere
         if (OperatingSystem.IsAndroid() || (OperatingSystem.IsIOS() && !OperatingSystem.IsMacCatalyst()))

@@ -11,6 +11,7 @@ public sealed class FakeConnectivity : IConnectivity
 
     public ConnectionTypes ConnectionTypes { get; set; } = ConnectionTypes.Wifi;
     public NetworkAccess Access { get; set; } = NetworkAccess.Internet;
+    public bool IsMetered { get; set; }
 
     public void RaiseChanged() => this.Changed?.Invoke(this, EventArgs.Empty);
 }

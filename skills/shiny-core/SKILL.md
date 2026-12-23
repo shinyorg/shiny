@@ -96,6 +96,16 @@ triggers:
   - EnergySaverStatus
   - AddConnectivity
   - AddBattery
+  - thermal state
+  - thermal throttling
+  - IThermalMonitor
+  - ThermalState
+  - AddThermalMonitor
+  - metered network
+  - metered connection
+  - IsMetered
+  - expensive network
+  - IsUnmeteredInternetAvailable
   - IRepository
   - IRepositoryEntity
   - Shiny.Core
@@ -142,7 +152,8 @@ Shiny.Core is the foundational library for the Shiny ecosystem. It provides the 
 - The user needs Android, iOS, or macOS lifecycle hooks (`IAndroidLifecycle`, `IIosLifecycle`, `IMacLifecycle`)
 - The user needs startup tasks (`IShinyStartupTask`, `ShinyLifecycleTask`)
 - The user asks about `AccessState`, permission handling, or `PermissionException`
-- The user needs network connectivity monitoring (`IConnectivity`) or battery status (`IBattery`)
+- The user needs network connectivity monitoring (`IConnectivity`, including metered networks via `IsMetered`) or battery status (`IBattery`)
+- The user wants to back off work while the device is hot (`IThermalMonitor`, `ThermalState`)
 - The user needs an entity repository (`IRepository`, `IRepositoryEntity`) — provided by `Shiny.Extensions.Stores`
 - The user asks about remote configuration (`IRemoteConfigurationProvider`) or `Shiny.Extensions.Configuration`
 - The user needs observable collections (`INotifyReadOnlyCollection<T>`, `INotifyCollectionChanged<T>`, `BindingList<T>`)
@@ -337,7 +348,7 @@ public class MainActivity : Microsoft.UI.Xaml.ApplicationActivity
 
 - **Why the Android hook:** Uno calls `OnLaunched` only once an `ApplicationActivity` starts, and with the Skia renderer (the Uno template default) it does not even create the App until then. A host built only in `OnLaunched` never exists when Android starts the process for a job, push or geofence. `StartShiny<App>()` builds it in `Application.OnCreate`; `GetShinyBuilder` later returns the same builder, window and host.
 - **No Shiny base classes on Android:** `NativeApplication` / `ApplicationActivity` are different types (different assemblies) under the Skia and native renderers, so the app keeps its own subclasses and adds the one `StartShiny` line plus the four activity forwards. Without the permission forward every Shiny permission request hangs; without `OnCreate` / `OnNewIntent` notification taps never reach their delegate.
-- **Notification taps under the Skia renderer:** Uno Skia does not re-host its window in a recreated activity, and Shiny's default `AndroidNotification.LaunchActivityFlags` (`NewTask | ClearTask`) recreates it - a blank screen after the tap. Send an `AndroidNotification` with `LaunchActivityFlags = ActivityFlags.NewTask | ActivityFlags.ClearTop | ActivityFlags.SingleTop`.
+- **Notification taps under the Skia renderer:** Uno Skia does not re-host its window in a recreated activity, and Shiny's default launch flags (`NewTask | ClearTask`) recreate it - a blank screen after the tap. Register `AddNotifications<TDelegate>(new AndroidConfiguration { LaunchActivityFlags = ActivityFlags.NewTask | ActivityFlags.ClearTop | ActivityFlags.SingleTop })` in the Android head.
 - **The builder:** `GetShinyBuilder` returns Shiny's own `IApplicationBuilder` (same `CreateDefaultBuilder` + delegates as Uno's). `Build()` builds once; `App` / `Arguments` are filled in by `OnLaunched` (read launch args from `OnLaunched`'s `args`). `Configure((host, window) => ...)` throws when built from Android's `OnCreate` (no window yet) - resolve the scoped `Window` navigation registers instead. Uno's `ApplicationBuilder.OnCreate` dev-tooling hook does not fire.
 - **iOS:** no Shiny code - Uno calls `OnLaunched` from `didFinishLaunching` (background launches included). Uno's `Application` is the `UIApplicationDelegate`, so push methods are `[Export]`ed on `App` (under `#if __IOS__`) **only when the app uses push**.
 - **Desktop (Skia) / WebAssembly:** plain `net11.0` - `NetPlatform` and the plain .NET module implementations; Shiny's main thread is Uno's `DispatcherQueue` (also on the Windows head, via `WindowsPlatform`). `AddBattery()` registers nothing on macOS/Windows desktop - resolve `IBattery` optionally.
@@ -436,9 +447,11 @@ public class TwoPaneViewModel(IScreenPosture posture) : IDisposable
 ```
 10. **Use `IAppStartupInstaller`** (register with `services.AddAppStartupInstaller(o => ...)`) to put the app in the OS launch-at-login list: `HKCU\...\Run` on unpackaged Windows, `SMAppService` login items on macOS 13+ / Mac Catalyst 16+, and on Linux an XDG autostart entry or a systemd unit chosen by `AppStartupOptions.LinuxMode` (`XdgAutostart`, `SystemdGraphicalSession`, `SystemdUser`, `SystemdSystem` - the last needs root). Check `IsSupported` before showing a toggle; `Register()` returns the state the OS settled on (`Enabled`, `DisabledByUser`, `DisabledByPolicy`, `RequiresApproval` on macOS) - bind UI to that or a fresh `GetState()`, never cache it, and call `OpenSettings()` when the user has to finish in the OS. Android/iOS/tvOS report `NotSupported`. It replaces `Shiny.Extensions.MauiHosting`'s `IStartupService` / `AddStartupService` - never generate those.
 11. **Use `AccessState` enum** and `state.Assert()` extension method to validate permissions before proceeding with platform operations.
-12. **Use the `Changed` C# events on `IConnectivity` and `IBattery`** to react to network or battery state — these are no longer observable. Rx has been removed from `Shiny.Core` and `Shiny.Jobs`; only `Shiny.BluetoothLE` retains reactive streams. Subscribe with `+= handler` and unsubscribe in your `Dispose` / page-leave hook.
+12. **Use the `Changed` C# events on `IConnectivity`, `IBattery` and `IThermalMonitor`** to react to network or battery state — these are no longer observable. Rx has been removed from `Shiny.Core` and `Shiny.Jobs`; only `Shiny.BluetoothLE` retains reactive streams. Subscribe with `+= handler` and unsubscribe in your `Dispose` / page-leave hook.
 13. **Use `IRepository`** for entity persistence, with entities implementing `IRepositoryEntity` (must have an `Identifier` property). The default implementation is a filesystem JSON store registered by `services.AddDefaultRepository()` and used internally by Locations, Notifications, and HTTP Transfers.
-14. **For Blazor WASM**, call `host.Services.UseShinyStores()` immediately after `builder.Build()` so the static `Shiny.Stores` accessor captures the DI-resolved `LocalStorageKeyValueStore` (it needs `IJSRuntime`).
+14. **Metered vs constrained are separate questions.** `IConnectivity.IsMetered` means the connection costs money or data allowance (cellular, a hotspot, a Wi-Fi network the user marked metered, browser Data Saver); `NetworkAccess.ConstrainedInternet` means Low Data Mode or roaming. For "wait for a cheap connection" use `connectivity.IsUnmeteredInternetAvailable()` (or `IsInternetAvailable(InternetAccess.Unmetered)`), never `ConnectionTypes.HasFlag(ConnectionTypes.Wifi)` - Wi-Fi can be metered and Ethernet is not Wi-Fi. `IsMetered` is a default interface member, so an `IConnectivity` written before it existed still compiles and reports cellular as metered. The Shiny HttpClient transfer loop (`UseMeteredConnection`), Data Sync (`SyncEndpoint.UseMeteredConnection`) and unmetered jobs all key off it.
+15. **Use `IThermalMonitor`** (`services.AddThermalMonitor()`) to postpone optional work while the device is throttling: `monitor.IsThrottled()` is true at `ThermalState.Serious` and `Critical`. Apple reads `NSProcessInfo.ThermalState`, Android 10+ `PowerManager.CurrentThermalStatus`; Windows, Linux, the browser, plain .NET and Android < 10 report `ThermalState.Unknown` (never throttled) and never raise `Changed`. It is a separate interface rather than part of `IBattery`, and nothing registers it for you - call `AddThermalMonitor()` yourself.
+16. **For Blazor WASM**, call `host.Services.UseShinyStores()` immediately after `builder.Build()` so the static `Shiny.Stores` accessor captures the DI-resolved `LocalStorageKeyValueStore` (it needs `IJSRuntime`).
 
 ### Conventions
 

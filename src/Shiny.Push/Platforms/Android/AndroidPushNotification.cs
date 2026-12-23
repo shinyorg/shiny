@@ -5,7 +5,11 @@ using Android.App;
 using Android.Content;
 using Android.Graphics;
 using AndroidX.Core.App;
+using AndroidX.Core.Content;
+using AndroidX.Core.Content.PM;
+using AndroidX.Core.Graphics.Drawable;
 using Firebase.Messaging;
+using Person = AndroidX.Core.App.Person;
 
 namespace Shiny.Push;
 
@@ -131,11 +135,16 @@ public record AndroidPushNotification(
 
 
     /// <summary>
-    /// <see cref="CreateBuilder"/> plus the push image (when there is one) as a BigPictureStyle and large icon.
+    /// <see cref="CreateBuilder"/> plus, for a communication push (<see cref="PushNotification.Conversation"/>), a
+    /// MessagingStyle conversation (<see cref="TryApplyConversationAsync"/>) - otherwise the push image (when there is
+    /// one) as a BigPictureStyle and large icon.
     /// </summary>
     public async Task<NotificationCompat.Builder> CreateBuilderAsync(CancellationToken cancelToken = default)
     {
         var builder = this.CreateBuilder();
+        if (await this.TryApplyConversationAsync(builder, cancelToken: cancelToken).ConfigureAwait(false))
+            return builder;
+
         var bitmap = await this.LoadImageAsync(cancelToken).ConfigureAwait(false);
         if (bitmap != null)
         {
@@ -147,6 +156,116 @@ public record AndroidPushNotification(
             builder.SetStyle(style);
         }
         return builder;
+    }
+
+
+    /// <summary>
+    /// Shows a communication push (<see cref="PushNotification.Conversation"/>, from the shiny.sender.* /
+    /// shiny.conversation.* keys) as a conversation: a MessagingStyle message from the sender (with the avatar
+    /// downloaded from shiny.sender.image) filed under a long-lived conversation shortcut, so Android lists it in the
+    /// Conversations section. Returns false and leaves the builder alone when the push has no conversation or no text.
+    /// </summary>
+    /// <param name="builder">The notification being built, e.g. from <see cref="CreateBuilder"/>.</param>
+    /// <param name="message">The message text - defaults to the notification body.</param>
+    /// <param name="userDisplayName">The name MessagingStyle gives the device's user, shown next to replies they send.</param>
+    /// <param name="cancelToken">Cancels the avatar download.</param>
+    public async Task<bool> TryApplyConversationAsync(
+        NotificationCompat.Builder builder,
+        string? message = null,
+        string userDisplayName = "You",
+        CancellationToken cancelToken = default
+    )
+    {
+        var conversation = this.Conversation;
+        var text = message ?? this.Notification?.Message;
+        if (conversation == null || text.IsEmpty())
+            return false;
+
+        IconCompat? avatar = null;
+        if (conversation.Sender.ImageUri != null)
+        {
+            try
+            {
+                var bitmap = await PushImageLoader.TryLoad(conversation.Sender.ImageUri, cancelToken).ConfigureAwait(false);
+                if (bitmap != null)
+                    avatar = IconCompat.CreateWithBitmap(bitmap);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException || !cancelToken.IsCancellationRequested)
+            {
+                // no avatar - the conversation still shows
+            }
+        }
+
+        var sender = CreatePerson(conversation.Sender, avatar);
+        var userBuilder = new Person.Builder();
+        userBuilder.SetName(userDisplayName.IsEmpty() ? "You" : userDisplayName);
+
+        var style = new NotificationCompat.MessagingStyle(userBuilder.Build()!);
+        if (conversation.IsGroup)
+        {
+            style.SetGroupConversation(true);
+            style.SetConversationTitle(conversation.ConversationTitle);
+        }
+        style.AddMessage(text, Java.Lang.JavaSystem.CurrentTimeMillis(), sender);
+
+        builder.SetStyle(style);
+        builder.SetContentText(text);
+        builder.SetCategory(NotificationCompat.CategoryMessage);
+
+        if (this.TryPublishShortcut(conversation, sender, avatar))
+        {
+            builder.SetShortcutId(conversation.ConversationId);
+            builder.SetLocusId(new LocusIdCompat(conversation.ConversationId));
+        }
+        return true;
+    }
+
+
+    bool TryPublishShortcut(PushConversation conversation, Person sender, IconCompat? avatar)
+    {
+        try
+        {
+            var context = this.Platform.AppContext;
+            var launch = context.PackageManager?.GetLaunchIntentForPackage(context.PackageName!);
+            if (launch == null)
+                return false;
+
+            // a shortcut intent needs an action; the launch intent carries ACTION_MAIN
+            var shortcut = new ShortcutInfoCompat.Builder(context, conversation.ConversationId);
+            shortcut.SetShortLabel(conversation.ConversationTitle ?? conversation.Sender.DisplayName);
+            shortcut.SetLongLived(true);
+            shortcut.SetIsConversation();
+            shortcut.SetLocusId(new LocusIdCompat(conversation.ConversationId));
+            shortcut.SetPerson(sender);
+            shortcut.SetIntent(launch);
+            if (avatar != null)
+                shortcut.SetIcon(avatar);
+
+            ShortcutManagerCompat.PushDynamicShortcut(context, shortcut.Build()!);
+            return true;
+        }
+        catch (Exception)
+        {
+            // without the shortcut the message still shows, as an ordinary MessagingStyle notification
+            return false;
+        }
+    }
+
+
+    static Person CreatePerson(PushSender sender, IconCompat? avatar)
+    {
+        var builder = new Person.Builder();
+        builder.SetKey(sender.Id);
+        builder.SetName(sender.DisplayName);
+
+        var uri = PushConversation.GetHandleUri(sender.Handle);
+        if (uri != null)
+            builder.SetUri(uri);
+
+        if (avatar != null)
+            builder.SetIcon(avatar);
+
+        return builder.Build()!;
     }
 
 

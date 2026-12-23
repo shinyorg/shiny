@@ -1,0 +1,37 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+    <PropertyGroup>
+        <!--
+            iOS: a Swift CLLocationPushServiceExtension (built by buildTransitive/Shiny.Locations.Push.targets) answers
+            location pushes with no C# running. Android: a high-priority FCM data message claimed through Shiny.Push's
+            IPushMessageHandler. Everything else (including Blazor WebAssembly, where service workers have no
+            Geolocation API) gets the net11.0 build, whose Register throws PlatformNotSupportedException.
+        -->
+        <TargetFrameworks>$(BaseTargetFramework)</TargetFrameworks>
+        <TargetFrameworks>$(TargetFrameworks);$(AndroidTarget)</TargetFrameworks>
+        <TargetFrameworks>$(TargetFrameworks);$(IosTarget)</TargetFrameworks>
+
+        <Description>Shiny Location Push - your server asks "where is this device right now?" with a push, and the device answers with its location and no UI: a native location push service extension on iOS, a high-priority FCM data message on Android</Description>
+        <RootNamespace>Shiny.Locations</RootNamespace>
+        <PackageTags>$(PackageTags) location-push CLLocationPushServiceExtension find-my-device</PackageTags>
+    </PropertyGroup>
+
+    <ItemGroup>
+        <ProjectReference Include="..\Shiny.Gps\Shiny.Gps.csproj" />
+        <ProjectReference Include="..\Shiny.Push\Shiny.Push.csproj" />
+    </ItemGroup>
+
+    <ItemGroup Condition="$(TargetFramework.Contains('-android'))">
+        <PackageReference Include="Xamarin.GooglePlayServices.Location" />
+    </ItemGroup>
+
+    <!-- the iOS location push service extension build (ShinyLocationPushExtension=true) -->
+    <ItemGroup>
+        <None Include="buildTransitive\**" Pack="true" PackagePath="buildTransitive\" />
+    </ItemGroup>
+
+    <ItemGroup>
+        <InternalsVisibleTo Include="Shiny.Locations.Push.Tests" />
+    </ItemGroup>
+
+</Project>

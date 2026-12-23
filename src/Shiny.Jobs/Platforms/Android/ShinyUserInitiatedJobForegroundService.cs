@@ -1,0 +1,110 @@
+using System.Collections.Generic;
+using System.Linq;
+using Android.App;
+using Android.Content;
+using AndroidX.Core.App;
+
+namespace Shiny.Jobs;
+
+
+/// <summary>
+/// Keeps the app in the foreground while user-initiated jobs run on Android 13 and lower, where there are no
+/// user-initiated jobs. The notification shows the most recently updated job.
+/// </summary>
+/// <remarks>
+/// Declared without a <c>foregroundServiceType</c> - none is needed below Android 14, and it is never started on
+/// Android 14+ (user-initiated jobs run in <see cref="ShinyUserInitiatedJobService"/> there), so it adds no
+/// Google Play foreground-service declaration to the app.
+/// </remarks>
+[Android.App.Service(Enabled = true, Exported = false)]
+public class ShinyUserInitiatedJobForegroundService : ShinyAndroidForegroundService
+{
+    static readonly object sync = new();
+    static readonly List<UserInitiatedRun> runs = new();
+    static UserInitiatedRun? latest;
+    static ShinyUserInitiatedJobForegroundService? current;
+
+
+    internal static void Track(UserInitiatedRun run)
+    {
+        lock (sync)
+        {
+            runs.Add(run);
+            latest = run;
+        }
+    }
+
+
+    /// <returns>True when no run is left, so the service should stop.</returns>
+    internal static bool Untrack(UserInitiatedRun run)
+    {
+        lock (sync)
+        {
+            runs.Remove(run);
+            if (latest == run)
+                latest = runs.LastOrDefault();
+
+            return runs.Count == 0;
+        }
+    }
+
+
+    internal static void Render(UserInitiatedRun run, Notification notification)
+    {
+        ShinyUserInitiatedJobForegroundService? service;
+        lock (sync)
+        {
+            latest = run;
+            service = current;
+        }
+        if (service == null)
+            return;
+
+        notification.Flags |= NotificationFlags.ForegroundService;
+        NotificationManagerCompat
+            .From(service.Platform.AppContext)!
+            .Notify(service.NotificationId, notification);
+    }
+
+
+    protected override NotificationCompat.Builder CreateNotificationBuilder()
+    {
+        UserInitiatedRun? run;
+        lock (sync)
+            run = latest;
+
+        var builder = base.CreateNotificationBuilder();
+        if (run != null)
+        {
+            builder.SetContentTitle(run.Context.Title);
+            builder.SetContentText(run.Context.Subtitle);
+            builder.SetProgress(0, 0, true);
+        }
+        return builder;
+    }
+
+
+    protected override void OnStart(Intent? intent)
+    {
+        bool orphaned;
+        lock (sync)
+        {
+            current = this;
+            orphaned = runs.Count == 0;
+        }
+
+        // Android re-created the service after the process died - the jobs it was showing died with it
+        if (orphaned)
+            this.Stop();
+    }
+
+
+    protected override void OnStop()
+    {
+        lock (sync)
+        {
+            if (current == this)
+                current = null;
+        }
+    }
+}

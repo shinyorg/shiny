@@ -1,0 +1,256 @@
+<Project>
+  <!--
+    Shiny.Locations.Push location push service extension build (iOS apps only, opt-in with ShinyLocationPushExtension=true).
+
+    iOS answers a location query push (apns-push-type: location) from a CLLocationPushServiceExtension, never from the app.
+    Instead of an Xcode project, this builds one - the same pipeline as Shiny.Push's notification service extension and
+    Shiny.Mobile.CallDirectory's extension:
+    1. swiftc compiles ShinyLocationPushCore.swift + ShinyLocationPushService.swift (or your ShinyLocationPushExtensionSource
+       items in place of the service) into obj/.../shinylp/appex/ShinyLocationPush.appex. Swift only - no .NET runtime.
+    2. The app and the extension both get the app group (com.apple.security.application-groups): the app through the
+       SDK's CustomEntitlements, the extension through its own entitlements - compiled and signed on device, embedded in
+       the executable on the simulator, as Xcode does. The app writes config.json there at Register; the extension
+       appends answered queries to queue.jsonl, which the app collects on its next run.
+    3. The app also gets com.apple.developer.location.push. Apple grants it on request, for approved use cases only, and
+       your provisioning profile must carry it - until then device builds fail to sign with it. Location push also
+       needs aps-environment (the Push Notifications capability) in the app's Entitlements.plist.
+    4. On device builds the extension gets its own provisioning profile from the SDK's own signing tasks.
+    5. The bundle is handed to the SDK as an AdditionalAppExtensions item (copied into PlugIns/ and signed). The app group
+       is stamped into the extension's Info.plist, where both the extension and the C# manager read it.
+
+    Properties:
+      ShinyLocationPushExtension=true                     turn this on
+      ShinyLocationPushAppGroup                           required - the app group shared by the app and the extension
+      ShinyLocationPushExtensionBundleId                  extension bundle id (default: $(ApplicationId).LocationPush)
+      ShinyLocationPushExtensionCodesignProvision         provisioning profile name or UUID (default: best installed match)
+      ShinyLocationPushExtensionCodesignEntitlements      the extension's entitlements file, replacing the generated one (must list the app group)
+      ShinyLocationPushAddAppEntitlements=false           don't add the app group and com.apple.developer.location.push to the
+                                                          app's entitlements (they're in your Entitlements.plist)
+      ShinyLocationPushExtensionMinimumOSVersion          extension deployment target (default: SupportedOSPlatformVersion, at least 15.0)
+      ShinyLocationPushExtensionDisplayName               CFBundleDisplayName of the extension (default: Location Push)
+      ShinyLocationPushExtensionPrincipalClass            NSExtensionPrincipalClass (default: ShinyLocationPushService) - set it for your own Swift
+
+    Items:
+      ShinyLocationPushExtensionSource                    your own CLLocationPushServiceExtension Swift, replacing
+                                                          ShinyLocationPushService.swift (ShinyLocationPushCore.swift is still compiled in)
+  -->
+  <PropertyGroup>
+    <_ShinyLPPlatform>$([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)'))</_ShinyLPPlatform>
+    <_ShinyLPIsApp Condition="'$(_ShinyLPPlatform)' == 'ios' and '$(OutputType)' == 'Exe' and '$(ShinyLocationPushExtension)' == 'true'">true</_ShinyLPIsApp>
+    <!-- swiftc, PlistBuddy and the signing tasks need a Mac; a Windows build (Hot Restart, or one paired to a Mac) skips the extension -->
+    <_ShinyLPSkippedOffMac Condition="'$(_ShinyLPIsApp)' == 'true' and !$([MSBuild]::IsOSPlatform('OSX'))">true</_ShinyLPSkippedOffMac>
+    <_ShinyLPIsApp Condition="'$(_ShinyLPSkippedOffMac)' == 'true'"></_ShinyLPIsApp>
+    <ShinyLocationPushSwiftDir Condition="'$(ShinyLocationPushSwiftDir)' == ''">$(MSBuildThisFileDirectory)swift/</ShinyLocationPushSwiftDir>
+  </PropertyGroup>
+
+  <PropertyGroup Condition="'$(_ShinyLPIsApp)' == 'true'">
+    <ShinyLocationPushExtensionMinimumOSVersion Condition="'$(ShinyLocationPushExtensionMinimumOSVersion)' == '' and '$(SupportedOSPlatformVersion)' != '' and $([MSBuild]::VersionGreaterThanOrEquals('$(SupportedOSPlatformVersion)', '15.0'))">$(SupportedOSPlatformVersion)</ShinyLocationPushExtensionMinimumOSVersion>
+    <ShinyLocationPushExtensionMinimumOSVersion Condition="'$(ShinyLocationPushExtensionMinimumOSVersion)' == ''">15.0</ShinyLocationPushExtensionMinimumOSVersion>
+    <ShinyLocationPushExtensionDisplayName Condition="'$(ShinyLocationPushExtensionDisplayName)' == ''">Location Push</ShinyLocationPushExtensionDisplayName>
+    <ShinyLocationPushExtensionPrincipalClass Condition="'$(ShinyLocationPushExtensionPrincipalClass)' == ''">ShinyLocationPushService</ShinyLocationPushExtensionPrincipalClass>
+    <!-- also the executable name and the module name; the C# manager looks for PlugIns/ShinyLocationPush.appex -->
+    <_ShinyLPName>ShinyLocationPush</_ShinyLPName>
+  </PropertyGroup>
+
+  <!-- the app's half: the app group, and the location push entitlement Apple grants on request -->
+  <ItemGroup Condition="'$(_ShinyLPIsApp)' == 'true' and '$(ShinyLocationPushAddAppEntitlements)' != 'false' and '$(ShinyLocationPushAppGroup)' != ''">
+    <CustomEntitlements Include="com.apple.security.application-groups" Type="StringArray" Value="$(ShinyLocationPushAppGroup)" />
+    <CustomEntitlements Include="com.apple.developer.location.push" Type="Boolean" Value="true" />
+  </ItemGroup>
+
+  <Target Name="_ShinyLocationPushOffMac" BeforeTargets="Build" Condition="'$(_ShinyLPSkippedOffMac)' == 'true'">
+    <Warning Text="Shiny.Locations.Push: the location push service extension is only built on macOS; this build does not include it, so ILocationPushManager.Register fails." />
+  </Target>
+
+  <Target Name="_ShinyLocationPushValidate" BeforeTargets="Build" Condition="'$(_ShinyLPIsApp)' == 'true'">
+    <Error Condition="'$(ShinyLocationPushAppGroup)' == ''" Text="Shiny.Locations.Push: set &lt;ShinyLocationPushAppGroup&gt; (e.g. group.$(ApplicationId)). The app and the location push extension share their configuration and answered queries through it." />
+    <PropertyGroup>
+      <_ShinyLPAppEntitlementsPath Condition="'$(CodesignEntitlements)' != ''">$([MSBuild]::NormalizePath('$(MSBuildProjectDirectory)', '$(CodesignEntitlements)'))</_ShinyLPAppEntitlementsPath>
+      <_ShinyLPAppEntitlements Condition="'$(_ShinyLPAppEntitlementsPath)' != '' and Exists('$(_ShinyLPAppEntitlementsPath)')">$([System.IO.File]::ReadAllText('$(_ShinyLPAppEntitlementsPath)'))</_ShinyLPAppEntitlements>
+      <!-- entitlements added in the project file (CustomEntitlements) count too -->
+      <_ShinyLPAppEntitlements>$(_ShinyLPAppEntitlements);@(CustomEntitlements);@(CustomEntitlements->'%(Value)')</_ShinyLPAppEntitlements>
+    </PropertyGroup>
+    <Warning Condition="!$(_ShinyLPAppEntitlements.Contains('aps-environment'))" Text="Shiny.Locations.Push: the app's entitlements (Entitlements.plist / CustomEntitlements) have no aps-environment. Location push needs the Push Notifications capability - without it startMonitoringLocationPushes fails with MissingPushServerEnvironment." />
+    <Warning Condition="'$(ShinyLocationPushAddAppEntitlements)' == 'false' and !$(_ShinyLPAppEntitlements.Contains('com.apple.developer.location.push'))" Text="Shiny.Locations.Push: ShinyLocationPushAddAppEntitlements is false but the app's entitlements ($(CodesignEntitlements)) have no com.apple.developer.location.push - startMonitoringLocationPushes fails with MissingEntitlement." />
+    <Warning Condition="'$(ShinyLocationPushAddAppEntitlements)' == 'false' and !$(_ShinyLPAppEntitlements.Contains('$(ShinyLocationPushAppGroup)'))" Text="Shiny.Locations.Push: ShinyLocationPushAddAppEntitlements is false but the app's entitlements ($(CodesignEntitlements)) don't list the app group '$(ShinyLocationPushAppGroup)' - the app can't share configuration with the extension." />
+  </Target>
+
+  <!-- computed at build time: RuntimeIdentifier, IntermediateOutputPath and the app manifest are not final at evaluation -->
+  <Target Name="_ShinyLocationPushPaths" DependsOnTargets="_ReadAppManifest" Condition="'$(_ShinyLPIsApp)' == 'true'">
+    <PropertyGroup>
+      <_ShinyLPDir>$([System.IO.Path]::GetFullPath('$(MSBuildProjectDirectory)/$(IntermediateOutputPath)shinylp/'))</_ShinyLPDir>
+      <_ShinyLPAppex>$(_ShinyLPDir)appex/$(_ShinyLPName).appex/</_ShinyLPAppex>
+      <_ShinyLPExecutable>$(_ShinyLPAppex)$(_ShinyLPName)</_ShinyLPExecutable>
+      <_ShinyLPInfoPlist>$(_ShinyLPAppex)Info.plist</_ShinyLPInfoPlist>
+      <ShinyLocationPushExtensionBundleId Condition="'$(ShinyLocationPushExtensionBundleId)' == ''">$(_BundleIdentifier).LocationPush</ShinyLocationPushExtensionBundleId>
+      <_ShinyLPIsSimulator Condition="$(RuntimeIdentifier.StartsWith('iossimulator'))">true</_ShinyLPIsSimulator>
+      <_ShinyLPSdk Condition="'$(_ShinyLPIsSimulator)' == 'true'">iphonesimulator</_ShinyLPSdk>
+      <_ShinyLPSdk Condition="'$(_ShinyLPIsSimulator)' != 'true'">iphoneos</_ShinyLPSdk>
+      <_ShinyLPPlatformName Condition="'$(_ShinyLPIsSimulator)' == 'true'">iPhoneSimulator</_ShinyLPPlatformName>
+      <_ShinyLPPlatformName Condition="'$(_ShinyLPIsSimulator)' != 'true'">iPhoneOS</_ShinyLPPlatformName>
+      <_ShinyLPArch Condition="$(RuntimeIdentifier.EndsWith('x64'))">x86_64</_ShinyLPArch>
+      <_ShinyLPArch Condition="'$(_ShinyLPArch)' == ''">arm64</_ShinyLPArch>
+      <_ShinyLPTriple>$(_ShinyLPArch)-apple-ios$(ShinyLocationPushExtensionMinimumOSVersion)</_ShinyLPTriple>
+      <_ShinyLPTriple Condition="'$(_ShinyLPIsSimulator)' == 'true'">$(_ShinyLPTriple)-simulator</_ShinyLPTriple>
+      <!-- the extension must carry the app's versions or App Store validation rejects the upload -->
+      <_ShinyLPShortVersion>$(_CFBundleShortVersionString)</_ShinyLPShortVersion>
+      <_ShinyLPShortVersion Condition="'$(_ShinyLPShortVersion)' == ''">1.0</_ShinyLPShortVersion>
+      <_ShinyLPVersion>$(_CFBundleVersion)</_ShinyLPVersion>
+      <_ShinyLPVersion Condition="'$(_ShinyLPVersion)' == ''">1</_ShinyLPVersion>
+      <_ShinyLPEntitlements>$(ShinyLocationPushExtensionCodesignEntitlements)</_ShinyLPEntitlements>
+      <_ShinyLPEntitlements Condition="'$(_ShinyLPEntitlements)' == ''">$(_ShinyLPDir)Entitlements.plist</_ShinyLPEntitlements>
+    </PropertyGroup>
+    <ItemGroup>
+      <_ShinyLPSwift Include="$(ShinyLocationPushSwiftDir)ShinyLocationPushCore.swift" />
+      <_ShinyLPSwift Include="@(ShinyLocationPushExtensionSource->'%(FullPath)')" />
+      <_ShinyLPSwift Include="$(ShinyLocationPushSwiftDir)ShinyLocationPushService.swift" Condition="'@(ShinyLocationPushExtensionSource)' == ''" />
+    </ItemGroup>
+  </Target>
+
+  <!-- the extension's half of the app group -->
+  <Target Name="ShinyLocationPushEntitlementsFile"
+          DependsOnTargets="_ShinyLocationPushPaths"
+          Condition="'$(_ShinyLPIsApp)' == 'true' and '$(DesignTimeBuild)' != 'true' and '$(ShinyLocationPushExtensionCodesignEntitlements)' == ''">
+    <ItemGroup>
+      <_ShinyLPEntLine Include="&lt;?xml version=&quot;1.0&quot; encoding=&quot;UTF-8&quot;?&gt;" />
+      <_ShinyLPEntLine Include="&lt;!DOCTYPE plist PUBLIC &quot;-//Apple//DTD PLIST 1.0//EN&quot; &quot;http://www.apple.com/DTDs/PropertyList-1.0.dtd&quot;&gt;" />
+      <_ShinyLPEntLine Include="&lt;plist version=&quot;1.0&quot;&gt;&lt;dict&gt;" />
+      <_ShinyLPEntLine Include="&lt;key&gt;com.apple.security.application-groups&lt;/key&gt;&lt;array&gt;&lt;string&gt;$(ShinyLocationPushAppGroup)&lt;/string&gt;&lt;/array&gt;" />
+      <_ShinyLPEntLine Include="&lt;/dict&gt;&lt;/plist&gt;" />
+    </ItemGroup>
+    <MakeDir Directories="$(_ShinyLPDir)" />
+    <WriteLinesToFile File="$(_ShinyLPEntitlements)" Lines="@(_ShinyLPEntLine)" Overwrite="true" WriteOnlyWhenDifferent="true" />
+  </Target>
+
+  <!--
+    The simulator has no provisioning: Xcode embeds the entitlements in the executable (__TEXT,__entitlements as XML
+    and __TEXT,__ents_der as DER) and that is what the simulator enforces app groups from.
+  -->
+  <Target Name="_ShinyLocationPushSimulatorEntitlements"
+          DependsOnTargets="ShinyLocationPushEntitlementsFile"
+          Condition="'$(_ShinyLPIsApp)' == 'true' and '$(DesignTimeBuild)' != 'true' and '$(_ShinyLPIsSimulator)' == 'true'">
+    <Exec Command="derq query -f xml -i &quot;$(_ShinyLPEntitlements)&quot; -o &quot;$(_ShinyLPDir)Entitlements.der&quot; --raw" StandardOutputImportance="low" />
+    <PropertyGroup>
+      <_ShinyLPEmbedEntitlements>-Xlinker -sectcreate -Xlinker __TEXT -Xlinker __entitlements -Xlinker &quot;$(_ShinyLPEntitlements)&quot; -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __ents_der -Xlinker &quot;$(_ShinyLPDir)Entitlements.der&quot;</_ShinyLPEmbedEntitlements>
+    </PropertyGroup>
+  </Target>
+
+  <Target Name="ShinyLocationPushCompile"
+          DependsOnTargets="_ShinyLocationPushPaths;ShinyLocationPushEntitlementsFile;_ShinyLocationPushSimulatorEntitlements"
+          Condition="'$(_ShinyLPIsApp)' == 'true' and '$(DesignTimeBuild)' != 'true'"
+          Inputs="@(_ShinyLPSwift);$(MSBuildThisFileFullPath);$(_ShinyLPEntitlements)"
+          Outputs="$(_ShinyLPExecutable)">
+    <Exec Command="xcrun --sdk $(_ShinyLPSdk) --show-sdk-path" ConsoleToMSBuild="true" StandardOutputImportance="low">
+      <Output TaskParameter="ConsoleOutput" PropertyName="_ShinyLPSdkPath" />
+    </Exec>
+    <MakeDir Directories="$(_ShinyLPAppex)" />
+    <!-- -e _NSExtensionMain: the extension point's main instantiates NSExtensionPrincipalClass, not a Swift @main -->
+    <Exec Command="xcrun --sdk $(_ShinyLPSdk) swiftc -parse-as-library -swift-version 5 -O -application-extension -module-name $(_ShinyLPName) -target $(_ShinyLPTriple) -sdk &quot;$(_ShinyLPSdkPath)&quot; @(_ShinyLPSwift->'&quot;%(Identity)&quot;', ' ') -Xlinker -e -Xlinker _NSExtensionMain -Xlinker -dead_strip -Xlinker -rpath -Xlinker /usr/lib/swift -Xlinker -rpath -Xlinker @executable_path/Frameworks -Xlinker -rpath -Xlinker @executable_path/../../Frameworks $(_ShinyLPEmbedEntitlements) -o &quot;$(_ShinyLPExecutable)&quot;" />
+  </Target>
+
+  <Target Name="ShinyLocationPushInfoPlist"
+          DependsOnTargets="_ShinyLocationPushPaths;_WriteAppManifest"
+          Condition="'$(_ShinyLPIsApp)' == 'true' and '$(DesignTimeBuild)' != 'true'">
+    <ItemGroup>
+      <_ShinyLPPlistLine Include="&lt;?xml version=&quot;1.0&quot; encoding=&quot;UTF-8&quot;?&gt;" />
+      <_ShinyLPPlistLine Include="&lt;!DOCTYPE plist PUBLIC &quot;-//Apple//DTD PLIST 1.0//EN&quot; &quot;http://www.apple.com/DTDs/PropertyList-1.0.dtd&quot;&gt;" />
+      <_ShinyLPPlistLine Include="&lt;plist version=&quot;1.0&quot;&gt;&lt;dict&gt;" />
+      <_ShinyLPPlistLine Include="&lt;key&gt;CFBundleDevelopmentRegion&lt;/key&gt;&lt;string&gt;en&lt;/string&gt;" />
+      <_ShinyLPPlistLine Include="&lt;key&gt;CFBundleDisplayName&lt;/key&gt;&lt;string&gt;$(ShinyLocationPushExtensionDisplayName)&lt;/string&gt;" />
+      <_ShinyLPPlistLine Include="&lt;key&gt;CFBundleExecutable&lt;/key&gt;&lt;string&gt;$(_ShinyLPName)&lt;/string&gt;" />
+      <_ShinyLPPlistLine Include="&lt;key&gt;CFBundleIdentifier&lt;/key&gt;&lt;string&gt;$(ShinyLocationPushExtensionBundleId)&lt;/string&gt;" />
+      <_ShinyLPPlistLine Include="&lt;key&gt;CFBundleInfoDictionaryVersion&lt;/key&gt;&lt;string&gt;6.0&lt;/string&gt;" />
+      <_ShinyLPPlistLine Include="&lt;key&gt;CFBundleName&lt;/key&gt;&lt;string&gt;$(_ShinyLPName)&lt;/string&gt;" />
+      <_ShinyLPPlistLine Include="&lt;key&gt;CFBundlePackageType&lt;/key&gt;&lt;string&gt;XPC!&lt;/string&gt;" />
+      <_ShinyLPPlistLine Include="&lt;key&gt;CFBundleShortVersionString&lt;/key&gt;&lt;string&gt;$(_ShinyLPShortVersion)&lt;/string&gt;" />
+      <_ShinyLPPlistLine Include="&lt;key&gt;CFBundleVersion&lt;/key&gt;&lt;string&gt;$(_ShinyLPVersion)&lt;/string&gt;" />
+      <_ShinyLPPlistLine Include="&lt;key&gt;CFBundleSupportedPlatforms&lt;/key&gt;&lt;array&gt;&lt;string&gt;$(_ShinyLPPlatformName)&lt;/string&gt;&lt;/array&gt;" />
+      <_ShinyLPPlistLine Include="&lt;key&gt;MinimumOSVersion&lt;/key&gt;&lt;string&gt;$(ShinyLocationPushExtensionMinimumOSVersion)&lt;/string&gt;" />
+      <_ShinyLPPlistLine Include="&lt;key&gt;UIDeviceFamily&lt;/key&gt;&lt;array&gt;&lt;integer&gt;1&lt;/integer&gt;&lt;integer&gt;2&lt;/integer&gt;&lt;/array&gt;" />
+      <_ShinyLPPlistLine Include="&lt;key&gt;ShinyLocationPushAppGroup&lt;/key&gt;&lt;string&gt;$(ShinyLocationPushAppGroup)&lt;/string&gt;" />
+      <_ShinyLPPlistLine Include="&lt;key&gt;NSExtension&lt;/key&gt;&lt;dict&gt;&lt;key&gt;NSExtensionPointIdentifier&lt;/key&gt;&lt;string&gt;com.apple.location.push.service&lt;/string&gt;&lt;key&gt;NSExtensionPrincipalClass&lt;/key&gt;&lt;string&gt;$(ShinyLocationPushExtensionPrincipalClass)&lt;/string&gt;&lt;/dict&gt;" />
+      <_ShinyLPPlistLine Include="&lt;/dict&gt;&lt;/plist&gt;" />
+      <!-- the SDK already stamped these build-environment keys into the app's manifest; the extension gets the same values.
+           The Exec below uses backticks: MSBuild would read a shell $( ) as a property. -->
+      <_ShinyLPDTKey Include="DTCompiler;DTPlatformBuild;DTPlatformName;DTPlatformVersion;DTSDKBuild;DTSDKName;DTXcode;DTXcodeBuild;BuildMachineOSBuild" />
+      <_ShinyLPUsageKey Include="NSLocationWhenInUseUsageDescription;NSLocationAlwaysAndWhenInUseUsageDescription" />
+    </ItemGroup>
+    <MakeDir Directories="$(_ShinyLPAppex)" />
+    <!-- assembled in a scratch file and copied only when it differs, so an unchanged build doesn't re-copy and re-sign the extension -->
+    <WriteLinesToFile File="$(_ShinyLPDir)Info.plist" Lines="@(_ShinyLPPlistLine)" Overwrite="true" />
+    <Exec Command="v=`/usr/libexec/PlistBuddy -c 'Print :%(_ShinyLPDTKey.Identity)' &quot;$(_AppBundleManifestPath)&quot; 2>/dev/null` &amp;&amp; /usr/libexec/PlistBuddy -c &quot;Add :%(_ShinyLPDTKey.Identity) string $v&quot; &quot;$(_ShinyLPDir)Info.plist&quot; || true" StandardOutputImportance="low" />
+    <Exec Command="cmp -s &quot;$(_ShinyLPDir)Info.plist&quot; &quot;$(_ShinyLPInfoPlist)&quot; || cp &quot;$(_ShinyLPDir)Info.plist&quot; &quot;$(_ShinyLPInfoPlist)&quot;" StandardOutputImportance="low" />
+
+    <!-- queries are only answered with Always authorization, which iOS only offers when both usage strings are present -->
+    <Exec Command="/usr/libexec/PlistBuddy -c 'Print :%(_ShinyLPUsageKey.Identity)' &quot;$(_AppBundleManifestPath)&quot; >/dev/null 2>&amp;1 || echo %(_ShinyLPUsageKey.Identity)" ConsoleToMSBuild="true" StandardOutputImportance="low">
+      <Output TaskParameter="ConsoleOutput" ItemName="_ShinyLPMissingUsageKey" />
+    </Exec>
+    <Warning Condition="'@(_ShinyLPMissingUsageKey)' != ''" Text="Shiny.Locations.Push: the app's Info.plist is missing @(_ShinyLPMissingUsageKey, ', '). Location queries are answered only with Always location authorization, which iOS can't grant without both usage strings - every query would be answered denied." />
+  </Target>
+
+  <!-- device builds: its own provisioning profile (with the App Groups capability) and compiled entitlements -->
+  <Target Name="ShinyLocationPushSigning"
+          DependsOnTargets="_ShinyLocationPushPaths;ShinyLocationPushEntitlementsFile;_DetectSigningIdentity;_DetectSdkLocations;_EmbedProvisionProfile"
+          Condition="'$(_ShinyLPIsApp)' == 'true' and '$(DesignTimeBuild)' != 'true' and '$(_ShinyLPIsSimulator)' != 'true' and '$(EnableCodeSigning)' != 'false'">
+    <DetectSigningIdentity
+      SessionId="$(BuildSessionId)"
+      AppBundleName="$(_ShinyLPName)"
+      BundleIdentifier="$(ShinyLocationPushExtensionBundleId)"
+      CodesignEntitlements="$(_ShinyLPEntitlements)"
+      CodesignRequireProvisioningProfile="true"
+      Keychain="$(CodesignKeychain)"
+      SdkIsSimulator="false"
+      SdkPlatform="$(_SdkPlatform)"
+      ProvisioningProfile="$(ShinyLocationPushExtensionCodesignProvision)"
+      SdkDevPath="$(_SdkDevPath)"
+      SigningKey="$(_CodeSigningKey)"
+      TargetFrameworkMoniker="$(_ComputedTargetFrameworkMoniker)"
+      ContinueOnError="true">
+      <Output TaskParameter="DetectedProvisioningProfile" PropertyName="_ShinyLPProvisioningProfile" />
+    </DetectSigningIdentity>
+
+    <Error Condition="'$(_ShinyLPProvisioningProfile)' == ''"
+           Text="Shiny.Locations.Push: no provisioning profile found for the location push extension ('$(ShinyLocationPushExtensionBundleId)'). Create one for that bundle id with the App Groups capability and '$(ShinyLocationPushAppGroup)', or name it with &lt;ShinyLocationPushExtensionCodesignProvision&gt;. To use another bundle id, set &lt;ShinyLocationPushExtensionBundleId&gt;." />
+
+    <EmbedProvisionProfile
+      SessionId="$(BuildSessionId)"
+      AppBundleDir="$(_ShinyLPAppex)"
+      ProvisioningProfile="$(_ShinyLPProvisioningProfile)"
+      TargetFrameworkMoniker="$(_ComputedTargetFrameworkMoniker)"
+      EmbeddedProvisionProfilePath="$(_ShinyLPAppex)embedded.mobileprovision" />
+
+    <CompileEntitlements
+      SessionId="$(BuildSessionId)"
+      AppBundleDir="$(_ShinyLPAppex)"
+      BundleIdentifier="$(ShinyLocationPushExtensionBundleId)"
+      Entitlements="$(_ShinyLPEntitlements)"
+      CompiledEntitlements="$(_ShinyLPDir)$(_ShinyLPName).xcent"
+      ProvisioningProfile="$(_ShinyLPProvisioningProfile)"
+      SdkDevPath="$(_SdkDevPath)"
+      SdkIsSimulator="false"
+      SdkPlatform="$(_SdkPlatform)"
+      SdkVersion="$(_SdkVersion)"
+      TargetFrameworkMoniker="$(_ComputedTargetFrameworkMoniker)"
+      Debug="$(_BundlerDebug)"
+      ValidateEntitlements="$(ValidateEntitlements)">
+      <Output TaskParameter="EntitlementsInSignature" PropertyName="_ShinyLPSignedEntitlements" />
+    </CompileEntitlements>
+
+    <Message Importance="normal" Text="Shiny.Locations.Push: signing $(ShinyLocationPushExtensionBundleId) with provisioning profile $(_ShinyLPProvisioningProfile)" />
+  </Target>
+
+  <!-- the SDK copies AdditionalAppExtensions into PlugIns/ and adds them to its codesign list in _ExtendAppExtensionReferences -->
+  <Target Name="ShinyLocationPushExtension"
+          BeforeTargets="_ExtendAppExtensionReferences"
+          DependsOnTargets="ShinyLocationPushCompile;ShinyLocationPushInfoPlist;ShinyLocationPushSigning"
+          Condition="'$(_ShinyLPIsApp)' == 'true' and '$(DesignTimeBuild)' != 'true'">
+    <ItemGroup>
+      <AdditionalAppExtensions Include="$(_ShinyLPDir)">
+        <Name>$(_ShinyLPName)</Name>
+        <BuildOutput>appex</BuildOutput>
+        <CodesignEntitlements>$(_ShinyLPSignedEntitlements)</CodesignEntitlements>
+        <CodesignWarnIfNoEntitlements>false</CodesignWarnIfNoEntitlements>
+      </AdditionalAppExtensions>
+    </ItemGroup>
+  </Target>
+</Project>

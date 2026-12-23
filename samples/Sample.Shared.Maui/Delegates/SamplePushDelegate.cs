@@ -41,12 +41,25 @@ public class SamplePushDelegate(
         );
     }
 
+    // A communication (chat) push carries the sender as flat payload keys (PushConversation.*Key) - APNs custom keys
+    // next to aps (with "mutable-content": 1 so the iOS extension runs; ShinyPushCommunication in Sample.Maui.csproj),
+    // or FCM data keys:
+    //
+    //   { "aps": { "alert": { "title": "Ada", "body": "Lunch at noon?" }, "mutable-content": 1 },
+    //     "shiny.sender.id": "user-42", "shiny.sender.name": "Ada Lovelace",
+    //     "shiny.sender.image": "https://example.com/ada.png", "shiny.sender.handle": "ada@example.com",
+    //     "shiny.conversation.id": "team-chat", "shiny.conversation.title": "Team" }
+    //
+    // On Android, AndroidPushNotification.SendDefaultAsync(id) shows it as a MessagingStyle conversation.
     static Dictionary<string, string?> BuildMetadata(PushNotification notification)
     {
         var dict = new Dictionary<string, string?>
         {
             ["Title"] = notification.Notification?.Title,
-            ["Message"] = notification.Notification?.Message
+            ["Message"] = notification.Notification?.Message,
+            ["Conversation"] = notification.Conversation is { } c
+                ? $"{c.Sender.DisplayName} in {c.ConversationTitle ?? c.ConversationId}"
+                : null
         };
         if (notification.Data is { Count: > 0 })
         {

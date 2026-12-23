@@ -71,4 +71,17 @@ public static class DeviceMonitoringExtensions
         return services;
     }
 #endif
+
+
+    /// <summary>
+    /// Registers <see cref="IThermalMonitor"/> - <c>NSProcessInfo.thermalState</c> on Apple platforms and
+    /// <c>PowerManager</c> thermal status on Android 10+. Every other platform gets a monitor that always reports
+    /// <see cref="ThermalState.Unknown"/>, so code can depend on it everywhere.
+    /// An <see cref="IThermalMonitor"/> registered before this call wins.
+    /// </summary>
+    public static IServiceCollection AddThermalMonitor(this IServiceCollection services)
+    {
+        services.TryAddSingleton<IThermalMonitor, ThermalMonitorImpl>();
+        return services;
+    }
 }

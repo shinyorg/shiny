@@ -32,6 +32,8 @@ public static class ShinyRegistrations
         s.AddBattery();
         s.AddConnectivity();
 #endif
+        // Thermal state: real readings on Apple and Android 10+, an always-Unknown monitor elsewhere (safe to register everywhere)
+        s.AddThermalMonitor();
 
 #if IOS || ANDROID
         // Live Activities: ActivityKit on iOS (the widget extension is built by Sample.Maui - see
@@ -110,6 +112,16 @@ public static class ShinyRegistrations
         s.AddGps<SampleGpsDelegate>();
         s.AddGeofencing<SampleGeofenceDelegate>();
         s.AddMotionActivity<SampleMotionActivityDelegate>();
+        // Visits: CoreLocation visit monitoring on iOS / Mac Catalyst, dwell detection over batched GPS on Android
+        s.AddVisits<SampleVisitDelegate>();
+#endif
+
+#if IOS || ANDROID
+        // Location push: the server asks "where are you?" with a push and the device answers with no UI. Registered
+        // after AddGps and AddPush, which it reuses. iOS answers from a Swift extension that Sample.Maui only builds
+        // with -p:ShinyLocationPushSample=true (it needs Apple's location push entitlement); without it Register
+        // explains what is missing. Android rides on the FCM registration of AddPush above.
+        s.AddLocationPush<SampleLocationPushDelegate>();
 #endif
 
         // reverse geocoding: MapKit/CoreLocation on iOS & Mac Catalyst, android.location.Geocoder on Android,

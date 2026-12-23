@@ -36,6 +36,7 @@
         <Project Path="tests/Shiny.GameCenter.Tests/Shiny.GameCenter.Tests.csproj" />
         <Project Path="tests/Shiny.Geofencing.Regions.Tests/Shiny.Geofencing.Regions.Tests.csproj" />
         <Project Path="tests/Shiny.Locations.Tests/Shiny.Locations.Tests.csproj" />
+        <Project Path="tests/Shiny.Locations.Push.Tests/Shiny.Locations.Push.Tests.csproj" />
         <Project Path="tests/Shiny.Notifications.Tests/Shiny.Notifications.Tests.csproj" />
         <Project Path="tests/Shiny.Push.Tests/Shiny.Push.Tests.csproj" />
         <Project Path="tests/Shiny.Jobs.Tests/Shiny.Jobs.Tests.csproj" />
@@ -114,6 +115,7 @@
     <Project Path="src\Shiny.Geofencing.Regions.DocumentDb\Shiny.Geofencing.Regions.DocumentDb.csproj" />
     <Project Path="src\Shiny.Locations\Shiny.Locations.csproj" />
     <Project Path="src\Shiny.Locations.Extensions.AI\Shiny.Locations.Extensions.AI.csproj" />
+    <Project Path="src\Shiny.Locations.Push\Shiny.Locations.Push.csproj" />
     <Project Path="src\Shiny.Mobile.LiveActivities\Shiny.Mobile.LiveActivities.csproj" />
     <Project Path="src\Shiny.iOS.LiveActivities.Binding\Shiny.iOS.LiveActivities.Binding.csproj" />
     <Project Path="src\Shiny.Mobile.InAppPurchases\Shiny.Mobile.InAppPurchases.csproj" />

@@ -1,0 +1,49 @@
+<Project>
+  <!--
+    Shiny.Notifications communication notifications (iOS, Mac Catalyst and macOS apps, opt-in with
+    ShinyNotificationsCommunication=true).
+
+    A notification with a Sender is turned into a communication notification by donating an INSendMessageIntent and
+    updating the content from it. iOS only accepts that update when the app has:
+    1. the com.apple.developer.usernotifications.communication entitlement - added here through the SDK's
+       CustomEntitlements (your provisioning profile must include the Communication Notifications capability), and
+    2. INSendMessageIntent in NSUserActivityTypes in the app's Info.plist - checked here, with a warning when missing:
+         <key>NSUserActivityTypes</key>
+         <array><string>INSendMessageIntent</string></array>
+    Without them the notification is still delivered, as an ordinary one (a warning is logged at runtime).
+
+    Properties:
+      ShinyNotificationsCommunication=true                  turn this on
+      ShinyNotificationsCommunicationEntitlement=false      don't add the entitlement (it's in your Entitlements.plist)
+  -->
+  <PropertyGroup>
+    <_ShinyNotificationsPlatform>$([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)'))</_ShinyNotificationsPlatform>
+    <_ShinyNotificationsCommunication Condition="('$(_ShinyNotificationsPlatform)' == 'ios' or '$(_ShinyNotificationsPlatform)' == 'maccatalyst' or '$(_ShinyNotificationsPlatform)' == 'macos') and '$(OutputType)' == 'Exe' and '$(ShinyNotificationsCommunication)' == 'true'">true</_ShinyNotificationsCommunication>
+  </PropertyGroup>
+
+  <!--
+    Added in a target, not statically, so Shiny.Push's ShinyPushCommunication can add the same entitlement without a
+    duplicate. It runs before the SDK picks a provisioning profile (which matches on entitlements) and compiles them.
+  -->
+  <Target Name="_ShinyNotificationsCommunicationEntitlement"
+          BeforeTargets="_DetectSigningIdentity;_CompileEntitlements"
+          Condition="'$(_ShinyNotificationsCommunication)' == 'true' and '$(ShinyNotificationsCommunicationEntitlement)' != 'false'">
+    <ItemGroup>
+      <CustomEntitlements Condition="'@(CustomEntitlements->AnyHaveMetadataValue('Identity','com.apple.developer.usernotifications.communication'))' != 'true'" Include="com.apple.developer.usernotifications.communication" Type="Boolean" Value="true" />
+    </ItemGroup>
+  </Target>
+
+  <!-- reads the Info.plist the SDK compiled (partial plists merged), so it sees what ships -->
+  <Target Name="_ShinyNotificationsCommunicationCheck"
+          AfterTargets="_WriteAppManifest"
+          Condition="'$(_ShinyNotificationsCommunication)' == 'true' and '$(DesignTimeBuild)' != 'true' and '$(_ShinyCommunicationActivityChecked)' != 'true' and $([MSBuild]::IsOSPlatform('OSX'))">
+    <Exec Command="/usr/libexec/PlistBuddy -c 'Print :NSUserActivityTypes' &quot;$(_AppBundleManifestPath)&quot; 2>/dev/null | grep -q '^ *INSendMessageIntent$'" IgnoreExitCode="true" StandardOutputImportance="low">
+      <Output TaskParameter="ExitCode" PropertyName="_ShinyNotificationsActivityExit" />
+    </Exec>
+    <Warning Condition="'$(_ShinyNotificationsActivityExit)' != '0'" Text="Shiny.Notifications: ShinyNotificationsCommunication is on, but the app's Info.plist has no INSendMessageIntent in NSUserActivityTypes - iOS will show notifications with a Sender as ordinary notifications. Add &lt;key&gt;NSUserActivityTypes&lt;/key&gt;&lt;array&gt;&lt;string&gt;INSendMessageIntent&lt;/string&gt;&lt;/array&gt; to Info.plist." />
+    <!-- Shiny.Push runs the same check for ShinyPushCommunication - one warning is enough -->
+    <PropertyGroup>
+      <_ShinyCommunicationActivityChecked>true</_ShinyCommunicationActivityChecked>
+    </PropertyGroup>
+  </Target>
+</Project>

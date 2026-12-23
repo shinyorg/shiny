@@ -20,6 +20,7 @@
     <tbody>
         <tr><th>Access</th><td>@access</td></tr>
         <tr><th>Connection types</th><td>@types</td></tr>
+        <tr><th>Metered</th><td>@metered <small class="text-muted">(Data Saver on, or a cellular connection)</small></td></tr>
         <tr><th>Last change</th><td>@(lastChange?.ToString("HH:mm:ss") ?? "—")</td></tr>
     </tbody>
 </table>
@@ -27,6 +28,7 @@
 @code {
     NetworkAccess access;
     ConnectionTypes types;
+    bool metered;
     DateTime? lastChange;
 
     protected override void OnInitialized()
@@ -41,6 +43,7 @@
         {
             access = ConnectivityService.Access;
             types = ConnectivityService.ConnectionTypes;
+            metered = ConnectivityService.IsMetered;
             lastChange = DateTime.Now;
             StateHasChanged();
         });
@@ -50,6 +53,7 @@
     {
         access = ConnectivityService.Access;
         types = ConnectivityService.ConnectionTypes;
+        metered = ConnectivityService.IsMetered;
     }
 
     public void Dispose() => ConnectivityService.Changed -= OnChanged;

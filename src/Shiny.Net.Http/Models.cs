@@ -52,6 +52,19 @@ public record HttpTransferRequest(
     /// </summary>
     public long? TusChunkSize { get; set; }
 
+    /// <summary>
+    /// Marks a transfer the user explicitly started and is waiting on. Off by default.
+    /// <para>
+    /// iOS 26+ wraps the transfer in a <c>BGContinuedProcessingTask</c>, so the system shows its own progress UI
+    /// and keeps the app running until the transfer finishes. Android 14+ moves the bytes in a user-initiated data
+    /// transfer job with its own progress notification, instead of the shared foreground service. The transfer must
+    /// be queued while the app is in the foreground for either to accept it; otherwise (and on every other
+    /// platform) it runs as a regular transfer. Needs Shiny.Jobs' setup - <c>com.shiny.userjob.*</c> in
+    /// <c>BGTaskSchedulerPermittedIdentifiers</c> on iOS.
+    /// </para>
+    /// </summary>
+    public bool UserInitiated { get; set; }
+
     //public void SetAuthHeader(string authType, string authValue)
     //    this.Headers.Add("Authentication", $"{authType} {authValue}");
 

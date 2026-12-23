@@ -56,7 +56,14 @@ public sealed class FakeTransferManager : IHttpTransferManager
     public Task<IList<HttpTransfer>> GetTransfers() => Task.FromResult<IList<HttpTransfer>>(this.transfers);
 
     public Task<HttpTransfer> Queue(HttpTransferRequest request) => throw new NotSupportedException();
-    public Task Cancel(string identifier) => Task.CompletedTask;
+    /// <summary>Called with each identifier passed to <see cref="Cancel"/>.</summary>
+    public Action<string>? OnCancel { get; set; }
+
+    public Task Cancel(string identifier)
+    {
+        this.OnCancel?.Invoke(identifier);
+        return Task.CompletedTask;
+    }
     public Task Pause(string identifier) => Task.CompletedTask;
     public Task Resume(string identifier) => Task.CompletedTask;
     public Task CancelAll() => Task.CompletedTask;

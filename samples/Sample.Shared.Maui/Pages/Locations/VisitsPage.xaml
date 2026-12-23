@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<ContentPage xmlns="http://schemas.microsoft.com/dotnet/2021/maui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2009/xaml"
+             xmlns:vm="clr-namespace:Sample.Shared.Maui.Pages.Locations"
+             xmlns:svc="clr-namespace:Sample.Shared.Maui.Services"
+             x:Class="Sample.Shared.Maui.Pages.Locations.VisitsPage"
+             x:DataType="vm:VisitsViewModel"
+             Title="Visits">
+    <Grid Padding="16" RowSpacing="12" RowDefinitions="Auto,Auto,Auto,Auto,*">
+        <Label Grid.Row="0" Text="{Binding PlatformNote}" TextColor="Gray" />
+        <Button Grid.Row="1" Text="{Binding ToggleText}" Command="{Binding ToggleCommand}" />
+        <Label Grid.Row="2" Text="{Binding Status}" />
+
+        <Grid Grid.Row="3" ColumnDefinitions="*,Auto">
+            <Label Grid.Column="0" Text="Recent Visits" FontAttributes="Bold" VerticalOptions="Center" />
+            <Button Grid.Column="1" Text="Refresh" Command="{Binding LoadCommand}" />
+        </Grid>
+
+        <CollectionView Grid.Row="4" ItemsSource="{Binding Visits}">
+            <CollectionView.EmptyView>
+                <Label Text="No visits yet - start monitoring, then go somewhere and stay a while" HorizontalTextAlignment="Center" TextColor="Gray" />
+            </CollectionView.EmptyView>
+            <CollectionView.ItemTemplate>
+                <DataTemplate x:DataType="svc:EventRecord">
+                    <Grid Padding="8,6" ColumnDefinitions="Auto,*" ColumnSpacing="8">
+                        <Label Grid.Column="0" Text="{Binding Timestamp, StringFormat='{0:MMM d HH:mm}'}" TextColor="Gray" />
+                        <Label Grid.Column="1" Text="{Binding Description}" />
+                    </Grid>
+                </DataTemplate>
+            </CollectionView.ItemTemplate>
+        </CollectionView>
+    </Grid>
+</ContentPage>

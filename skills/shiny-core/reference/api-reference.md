@@ -704,6 +704,12 @@ public interface IConnectivity
     event EventHandler? Changed;
     ConnectionTypes ConnectionTypes { get; }
     NetworkAccess Access { get; }
+
+    // Costs money / data allowance: Android !NOT_METERED, Apple NWPath.IsExpensive, Windows ConnectionCost
+    // (fixed/variable/roaming/over limit), browser saveData or cellular, Linux a WWAN interface. False when offline.
+    // Separate from NetworkAccess.ConstrainedInternet (Low Data Mode / roaming). Default interface member:
+    // an older implementation without it treats cellular as metered.
+    bool IsMetered => this.ConnectionTypes.HasFlag(ConnectionTypes.Cellular);
 }
 ```
 
@@ -747,8 +753,8 @@ namespace Shiny.Net;
 public enum InternetAccess
 {
     None = 0,
-    Any = 1,
-    Unmetered = 2
+    Any = 1,        // any internet, constrained or metered included
+    Unmetered = 2   // not constrained and not IsMetered
 }
 ```
 
@@ -760,6 +766,8 @@ namespace Shiny;
 public static class ConnectivityExtensions
 {
     public static bool IsInternetAvailable(this IConnectivity connectivity, bool allowConstrained = true);
+    public static bool IsInternetAvailable(this IConnectivity connectivity, InternetAccess access);
+    public static bool IsUnmeteredInternetAvailable(this IConnectivity connectivity); // !constrained && !IsMetered
 }
 ```
 
@@ -811,6 +819,40 @@ public enum EnergySaverStatus
 }
 ```
 
+### IThermalMonitor
+
+```csharp
+namespace Shiny.Power;
+
+// services.AddThermalMonitor() - registered on every platform; Unknown where unsupported
+public interface IThermalMonitor
+{
+    event EventHandler? Changed;   // platform listener runs only while subscribed
+    ThermalState State { get; }
+}
+
+public enum ThermalState
+{
+    Unknown,   // Windows, Linux, browser, plain .NET, Android < 29
+    Nominal,   // Android NONE
+    Fair,      // Android LIGHT
+    Serious,   // Android MODERATE / SEVERE
+    Critical   // Android CRITICAL / EMERGENCY / SHUTDOWN
+}
+```
+
+### Thermal Extension Methods
+
+```csharp
+namespace Shiny;
+
+public static class ThermalMonitorExtensions
+{
+    public static bool IsThrottled(this IThermalMonitor monitor);  // Serious or Critical
+    public static bool IsThrottled(this ThermalState state);
+}
+```
+
 ### Battery Extension Methods
 
 ```csharp
@@ -831,6 +873,7 @@ public static class DeviceMonitoringExtensions
 {
     public static IServiceCollection AddConnectivity(this IServiceCollection services);
     public static IServiceCollection AddBattery(this IServiceCollection services);
+    public static IServiceCollection AddThermalMonitor(this IServiceCollection services);
 }
 ```
 

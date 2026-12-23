@@ -54,9 +54,34 @@ public class ShinyActivityBridge: NSObject {
         relevanceScore: NSNumber?,
         requestPushToken: Bool
     ) throws -> String {
+        return try self.start(
+            attributes: attributesJson,
+            contentState: contentStateJson,
+            staleDate: staleDate,
+            relevanceScore: relevanceScore,
+            requestPushToken: requestPushToken,
+            channelId: nil
+        )
+    }
+
+
+    /// Starts an activity, optionally subscribed to an APNs broadcast channel (iOS 18+) instead of a
+    /// per-activity push token. A channel and a token are mutually exclusive.
+    @objc(startWithAttributes:contentState:staleDate:relevanceScore:requestPushToken:channelId:error:)
+    public static func start(
+        attributes attributesJson: String,
+        contentState contentStateJson: String,
+        staleDate: NSNumber?,
+        relevanceScore: NSNumber?,
+        requestPushToken: Bool,
+        channelId: String?
+    ) throws -> String {
         #if canImport(ActivityKit)
         guard #available(iOS 16.2, *) else {
             throw self.error("Live Activities require iOS 16.2 or later")
+        }
+        if channelId != nil && requestPushToken {
+            throw self.error("A live activity cannot use a broadcast channel and its own push token")
         }
         guard ActivityAuthorizationInfo().areActivitiesEnabled else {
             throw self.error("Live Activities are disabled for this app in Settings")
@@ -71,10 +96,18 @@ public class ShinyActivityBridge: NSObject {
             relevanceScore: relevanceScore?.doubleValue ?? 0
         )
 
+        var pushType: PushType? = requestPushToken ? .token : nil
+        if let channelId = channelId {
+            guard #available(iOS 18.0, *) else {
+                throw self.error("Live Activity broadcast channels require iOS 18 or later")
+            }
+            pushType = .channel(channelId)
+        }
+
         let activity = try Activity.request(
             attributes: attributes,
             content: content,
-            pushType: requestPushToken ? .token : nil
+            pushType: pushType
         )
 
         self.observe(activity)

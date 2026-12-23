@@ -13,6 +13,9 @@
             <Label Text="Token:" FontAttributes="Bold" />
             <Label Text="{Binding Token}" FontSize="12" LineBreakMode="CharacterWrap" />
             <Button Text="Copy Token" Command="{Binding CopyTokenCommand}" />
+            <Label Text="Communication (chat) push payload" FontAttributes="Bold" Margin="0,12,0,0" />
+            <Label FontSize="12" FontFamily="Courier" Text="{}{ &quot;aps&quot;: { &quot;alert&quot;: { &quot;title&quot;: &quot;Ada&quot;, &quot;body&quot;: &quot;Lunch at noon?&quot; }, &quot;mutable-content&quot;: 1 },&#10;  &quot;shiny.sender.id&quot;: &quot;user-42&quot;,&#10;  &quot;shiny.sender.name&quot;: &quot;Ada Lovelace&quot;,&#10;  &quot;shiny.sender.image&quot;: &quot;https://example.com/ada.png&quot;,&#10;  &quot;shiny.conversation.id&quot;: &quot;team-chat&quot;,&#10;  &quot;shiny.conversation.title&quot;: &quot;Team&quot; }" />
+            <Label FontSize="12" Text="iOS: the notification service extension shows the sender's avatar when ShinyPushCommunication is on (see Sample.Maui.csproj). Android (FCM data keys): AndroidPushNotification.SendDefaultAsync shows a MessagingStyle conversation." />
         </VerticalStackLayout>
     </ScrollView>
 </ContentPage>

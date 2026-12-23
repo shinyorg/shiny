@@ -96,6 +96,22 @@ triggers:
   - NorthAmericaData
   - GeoRegion
   - GeoCity
+  - batched location
+  - batched GPS
+  - max update delay
+  - MaxBatchDelay
+  - setMaxUpdateDelayMillis
+  - visits
+  - visit monitoring
+  - significant places
+  - CLVisit
+  - startMonitoringVisits
+  - IVisitManager
+  - IVisitDelegate
+  - LocationVisit
+  - VisitOptions
+  - AddVisits
+  - arrival departure
 ---
 
 # Shiny Locations
@@ -117,6 +133,8 @@ Use this skill when the user needs to:
 - Detect stationary vs. in-motion state
 - Recognize motion activity (walking, running, cycling, automotive, stationary)
 - Implement motion activity delegates for background activity processing
+- Batch background GPS readings to save battery (`GpsRequest.MaxBatchDelay`, Android)
+- Detect visits / significant places - arrival at and departure from places the user stays (`IVisitManager`)
 
 ## Library Overview
 
@@ -269,6 +287,47 @@ services.AddMotionActivity<MyMotionActivityDelegate>();
 
 > **Platform support:** Motion activity is supported on iOS (CMMotionActivityManager) and Android (Google Play Services Activity Recognition). On Android, Google Play Services must be available — the registration silently no-ops if unavailable. Other platforms (macOS, Windows, Linux, Blazor) are no-ops.
 
+### Visits Registration (significant places)
+
+Visits report **arrival at** and **departure from** places the user stays at (home, work, a café) - no regions to
+define. They live in `Shiny.Gps`:
+
+```csharp
+services.AddVisits<MyVisitDelegate>();
+// Android only - tune Shiny's own detector (ignored on Apple, which uses the OS visit service)
+services.AddVisits<MyVisitDelegate>(new VisitOptions
+{
+    DwellRadiusMeters = 100,                  // default 100
+    DwellTime = TimeSpan.FromMinutes(5),      // default 5 minutes
+    SampleInterval = TimeSpan.FromMinutes(1), // default 1 minute
+    MaxBatchDelay = TimeSpan.FromMinutes(5)   // default 5 minutes, TimeSpan.Zero = no batching
+});
+
+public class MyVisitDelegate : IVisitDelegate
+{
+    public Task OnVisit(LocationVisit visit)
+    {
+        // visit.IsDeparture == false -> arrival (Departure is null)
+        // visit.IsDeparture == true  -> departure (Arrival may be null on iOS when it never saw the arrival)
+        return Task.CompletedTask;
+    }
+}
+
+// starting it (IsStarted is persisted - check it, Start() is a no-op when already started)
+var access = await visitManager.RequestAccess();   // iOS: always; Android: fine + background
+if (access == AccessState.Available && !visitManager.IsStarted)
+    await visitManager.Start();
+```
+
+> **Platforms:** iOS / Mac Catalyst / macOS use CoreLocation `startMonitoringVisits` (needs *always* access -
+> `Start()` throws `InvalidOperationException` otherwise; iOS relaunches the app in the background to deliver a visit
+> and may report it minutes late). Android has no visit API: Shiny runs a balanced-power, batched location request
+> delivered through a PendingIntent (survives process death, re-registered after reboot / app update) and detects
+> visits itself - arrival once readings stay within `DwellRadiusMeters` for `DwellTime` (reported with the time of the
+> first reading there), departure once a reading is outside the radius by more than its own accuracy (reported with the
+> time of the last reading inside). Windows, Linux, Blazor and plain .NET: `RequestAccess()` returns
+> `AccessState.NotSupported` and `Start()` throws `PlatformNotSupportedException`.
+
 ## Code Generation Instructions
 
 When generating code for Shiny.Locations:
@@ -278,6 +337,7 @@ When generating code for Shiny.Locations:
    - `GpsRequest.Foreground` for foreground-only use (equivalent to `new GpsRequest(GpsBackgroundMode.None)`)
    - `new GpsRequest(GpsBackgroundMode.Standard)` for standard background (iOS: significant location changes; Android: 3-4 updates/hour)
    - `GpsRequest.Realtime(true)` for background realtime with precise accuracy (iOS/Android: updates every 1 second)
+   - Add `with { MaxBatchDelay = TimeSpan.FromMinutes(10) }` (an init property, not a constructor parameter) to let **Android** batch readings for low-power trip logging. Every reading still reaches `IGpsDelegate.OnReading`, one at a time, oldest first - just later. It is ignored on iOS / Mac Catalyst / macOS (no batching API), Windows, Linux and Blazor; never claim it batches there. Batching only happens when the delay is at least twice the interval (`AndroidGpsRequest.IntervalMillis`).
 3. **Inject `IGpsManager` or `IGeofenceManager`** via constructor injection. Never instantiate managers directly.
 4. **Implement `IGpsDelegate`** for background GPS processing, or subclass the abstract `GpsDelegate` base class for built-in filtering by distance/time and stationary detection. The `GpsDelegate` supports minimum filters (`MinimumDistance`, `MinimumTime`) that use AND logic when both are set, and maximum filters (`MaximumDistance`, `MaximumTime`) that use OR logic and always override minimums when crossed.
 5. **Implement `IGeofenceDelegate`** for geofence enter/exit events.

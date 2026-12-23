@@ -44,6 +44,22 @@ triggers:
   - ImageUri
   - SendDefaultAsync
   - BigPictureStyle
+  - communication notification
+  - communication push
+  - messaging push
+  - chat push
+  - INSendMessageIntent
+  - MessagingStyle
+  - conversation
+  - PushConversation
+  - PushSender
+  - shiny.sender.id
+  - ShinyPushCommunication
+  - TryApplyConversationAsync
+  - IPushMessageHandler
+  - TryHandle
+  - claim push
+  - intercept push
 ---
 
 # Shiny Push Notifications
@@ -213,6 +229,64 @@ public override async Task OnReceived(PushNotification push)
 
 `LoadImageAsync()` returns the scaled `Bitmap` for a builder of your own; `FirebaseConfig.ImageKeys` changes the data
 keys. A failed image download never throws - the notification goes out without it.
+
+### Communication (messaging) pushes
+
+A push carrying `shiny.sender.id` + `shiny.sender.name` (constants on `PushConversation`) is a chat message. Optional:
+`shiny.sender.image` (https avatar), `shiny.sender.handle` (email/phone - matched to contacts & Focus),
+`shiny.conversation.id` (default: the sender id), `shiny.conversation.title` (group conversation). Flat top-level keys -
+APNs custom keys next to `aps`, FCM `data` keys. `PushNotification.Conversation` parses them on every platform.
+
+**iOS**: the stock extension builds an incoming `INSendMessageIntent`, donates it and updates the content (sender avatar,
+Focus allow-lists), keeping any image attachment. Needs `mutable-content: 1`, the extension, and the entitlement:
+
+```xml
+<ShinyPushServiceExtension>true</ShinyPushServiceExtension>
+<ShinyPushCommunication>true</ShinyPushCommunication>   <!-- app entitlement + extension NSUserActivityTypes -->
+```
+
+plus `NSUserActivityTypes` = [`INSendMessageIntent`] in the **app's** Info.plist (the build warns when missing) and a
+provisioning profile with the Communication Notifications capability. Without the entitlement iOS refuses the update and
+the push shows as an ordinary notification.
+
+```json
+{ "aps": { "alert": { "title": "Ada", "body": "Lunch at noon?" }, "mutable-content": 1 },
+  "shiny.sender.id": "user-42", "shiny.sender.name": "Ada Lovelace",
+  "shiny.sender.image": "https://cdn.example.com/u/42.png",
+  "shiny.conversation.id": "team-chat", "shiny.conversation.title": "Team" }
+```
+
+**Android**: `CreateBuilderAsync()` / `SendDefaultAsync(id)` show it as a `MessagingStyle` conversation with a long-lived
+conversation shortcut (Conversations section) instead of a big picture. `TryApplyConversationAsync(builder, message,
+userDisplayName)` applies it to a builder of your own (e.g. a data message you display yourself). FCM's own background
+display of a *notification message* can't be styled - send a data message and show it to get the conversation look.
+
+### Module hook: claiming pushes (`IPushMessageHandler`)
+
+A library or module that rides on push messages registers an `IPushMessageHandler` in DI. Every handler sees each
+incoming **data** push before `IPushDelegate.OnReceived`, in registration order; the first to return `true` claims it and
+`OnReceived` is skipped. Shiny.Locations.Push uses it for location queries (`shinyLocationQueryId`).
+
+```csharp
+public class MyCallSignalling : IPushMessageHandler
+{
+    public async Task<bool> TryHandle(PushNotification push)
+    {
+        if (!push.Data.ContainsKey("myCallId"))
+            return false;          // not ours - quick
+        await this.Ring(push.Data); // await the work: Android's FCM service waits for it
+        return true;
+    }
+}
+
+services.AddSingleton<IPushMessageHandler, MyCallSignalling>();
+```
+
+- Runs for Android FCM messages that reach the app, Apple silent/background pushes (`OnDidReceive`), and Windows raw
+  notifications - not for taps (`OnEntry`) or foreground alert presentation on Apple.
+- Android: `ShinyFirebaseService` waits up to `IPushMessageHandler.AndroidHandlerBudget` (19 s) for the handlers, so the
+  process stays alive while they work. A handler that throws counts as "not claimed".
+- App code normally uses `IPushDelegate`; reach for this only when building a module.
 
 ## Code Generation Instructions and Conventions
 

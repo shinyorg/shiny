@@ -55,6 +55,14 @@ triggers:
   - upload progress notification
   - download progress notification
   - lock screen transfer progress
+  - UserInitiated
+  - user-initiated transfer
+  - user initiated upload
+  - user-initiated data transfer
+  - UIDT
+  - BGContinuedProcessingTask
+  - continued processing task
+  - system progress UI
 ---
 
 # Shiny HTTP Transfers
@@ -208,7 +216,7 @@ When generating code that uses Shiny HTTP Transfers, follow these conventions:
   ```
 - Use a unique `Identifier` for each `HttpTransferRequest` so individual transfers can be tracked and cancelled.
 - For uploads, ensure the `LocalFilePath` points to an existing file before queuing.
-- Set `UseMeteredConnection = false` to restrict large transfers to Wi-Fi only.
+- Set `UseMeteredConnection = false` to restrict large transfers to unmetered connections. Apple hands this to `NSURLSession` (`allowsExpensiveNetworkAccess`); the HttpClient loop (Android, Windows, Linux, macOS) waits while `IConnectivity.IsMetered` is true (`PausedByCostedNetwork`) - so a metered Wi-Fi hotspot waits and Ethernet does not.
 - Choose the correct `TransferType`: `UploadMultipart` for form-based uploads, `UploadRaw` for streaming the file body directly, `Download` for downloads.
 
 ### Monitoring Progress
@@ -232,6 +240,33 @@ When generating code that uses Shiny HTTP Transfers, follow these conventions:
 - Use `AwsS3UploadRequest` for AWS S3 uploads -- call `.WithBucket(bucket, region)`, configure auth via `.WithPresignedUrl()` or `.WithCredentials(accessKeyId, secretAccessKey)`, optionally set `.WithObjectKey()`, `.WithContentType()`, `.WithStorageClass()`, then call `.Build()` to get an `HttpTransferRequest`. Uses AWS Signature V4 signing with `UNSIGNED-PAYLOAD` -- no AWS SDK required.
 - Use `TusUploadRequest` for **resumable uploads** to a tus server -- `.WithEndpoint(creationUri)`, optionally `.WithMetadata(key, value)`, `.WithBearerToken(token)` / `.WithHeader(...)`, `.WithChunkSize(bytes)`, then `.Build()`. Queue it like any transfer; no extra registration. Pauses, network drops and app restarts resume from the server's `Upload-Offset` (a dropped connection reports `PausedByNoNetwork`, not an error). Don't set `HttpContent` on a tus request (it throws) -- send values as metadata. Not supported on Blazor WASM. On iOS each chunk is a background upload task copied to a temp file, so recommend `WithChunkSize` for very large files. Prefer tus over `UploadRaw`/`UploadMultipart` whenever the server supports it and files are large or connections unreliable.
 - Use `AppleHttpTransferRequest` (inherits `HttpTransferRequest`) when Apple-specific options are needed (e.g., `AllowsConstrainedNetworkAccess`, `AllowsCellularAccess`, `AssumesHttp3Capable`).
+
+### User-Initiated Transfers (iOS 26 / Android 14)
+
+For a transfer the **user started and is watching** (a video upload from a share button, a big download they asked for), set `UserInitiated = true`:
+
+```csharp
+var request = new HttpTransferRequest(
+    "upload-" + Guid.NewGuid(),
+    "https://api.example.com/videos",
+    TransferType.UploadMultipart,
+    videoPath
+) { UserInitiated = true };
+
+await transferManager.Queue(request);   // from the foreground - a UI action
+```
+
+| Platform | What happens |
+|---|---|
+| iOS 26+ (with `com.shiny.userjob.*` in `BGTaskSchedulerPermittedIdentifiers`) | The background `NSURLSession` transfer runs as usual, wrapped in a `BGContinuedProcessingTask`: the system shows its own progress UI (fed from the transfer's progress) and keeps the app running until the transfer ends |
+| Android 14+ | A user-initiated data transfer job (`RUN_USER_INITIATED_JOBS`, added by Shiny.Jobs) moves the bytes with its own progress notification, instead of the shared `dataSync` foreground service |
+| Everything else, or queued from the background, or the OS refuses | A regular transfer - nothing to handle |
+
+- It is built on **Shiny.Jobs user-initiated jobs** (`Shiny.Net.Http` references `Shiny.Jobs`; `AddHttpTransfers` registers the job manager on iOS/Android). One iOS launch handler serves both - add **only** `com.shiny.userjob.*` to Info.plist.
+- Title/subtitle use the same wording as `AddTransferProgress()` (file name, direction, percent, bytes, speed, ETA) and honor a registered `ITransferProgressDelegate` for localization.
+- A user-initiated transfer is **left off** the Live Activity / foreground-service notification (`TransferProgressManager` skips it) while the OS shows it; those surfaces stay the default for regular transfers. Use `UserInitiated` for one transfer the user is waiting on, and `AddTransferProgress()` for batches and background sync.
+- A failed transfer fails the job (system UI shows failure); `IHttpTransferDelegate.OnError` still runs. If the **user stops** it from the system UI (iOS 26+ continued task expiration, Android Task Manager) the **transfer is cancelled** (`IHttpTransferManager.Cancel` - the delegate gets the cancellation as usual). Any other OS stop (pre-iOS 26 background time running out, Android quota/constraints) does **not** cancel it: on iOS the background session carries on, on Android it goes back to the foreground service (or the next app start when Android refuses a foreground service from the background).
+- The flag is persisted with the transfer, but a transfer restored after a process restart runs the regular way.
 
 ### Foreground (Non-Background) Transfers
 
@@ -266,6 +301,8 @@ one update a second, aggregates a batch, and starts/updates/retires the surface.
 | Android 8-15 | The foreground-service notification with a determinate bar |
 | iOS/iPadOS 16.2+ | A Live Activity on the Lock Screen and in the Dynamic Island |
 | Elsewhere (macOS, Mac Catalyst, tvOS, Windows, Linux, Blazor) | No renderer; the manager no-ops |
+
+Transfers queued with `UserInitiated = true` that the OS accepted (iOS 26+, Android 14+) are skipped here - the system progress UI shows them instead (see User-Initiated Transfers).
 
 Both renderers ship **inside `Shiny.Net.Http`** - there is no second package and no second registration
 call. On iOS the package pulls `Shiny.Mobile.LiveActivities` for you (that reference is on the `-ios` target
@@ -318,7 +355,7 @@ FormatDuration/FormatPercent` are public statics, reusable in ordinary in-app pr
 2. **Validate before queuing** -- Call `request.AssertValid()` to check the request is well-formed before calling `Queue()`.
 3. **Observe on the main thread** -- When binding `HttpTransferMonitor` to UI, pass a `SynchronizationContext` to `Start()` so collection mutations marshal to the UI thread.
 4. **Clean up the monitor** -- `HttpTransferMonitor` implements `IDisposable`. Dispose it when the page or view model is torn down.
-5. **Handle metered connections** -- Set `UseMeteredConnection = false` for large files so the system waits for an unmetered (Wi-Fi) connection.
+5. **Handle metered connections** -- Set `UseMeteredConnection = false` for large files so the system waits for an unmetered connection (`IConnectivity.IsMetered` false - not simply Wi-Fi).
 6. **Unique identifiers** -- Always provide meaningful, unique identifiers for transfers so they can be individually tracked, cancelled, and retried.
 
 ## Reference Files

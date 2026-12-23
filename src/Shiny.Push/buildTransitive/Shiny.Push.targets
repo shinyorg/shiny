@@ -29,6 +29,16 @@
       ShinyPushServiceExtensionInfoPlist                 a plist whose keys are merged into the extension's Info.plist, e.g.
                                                          NSAppTransportSecurity exceptions for an http image host
 
+      ShinyPushCommunication=true                        communication notifications: a push carrying shiny.sender.id and
+                                                         shiny.sender.name (plus optional shiny.sender.image, shiny.sender.handle,
+                                                         shiny.conversation.id, shiny.conversation.title) is shown with the
+                                                         sender's avatar and can break through Focus. Adds the
+                                                         com.apple.developer.usernotifications.communication entitlement to the
+                                                         app (your provisioning profile needs the capability), INSendMessageIntent
+                                                         to the extension's NSUserActivityTypes, and warns when the app's
+                                                         Info.plist lacks it in NSUserActivityTypes
+      ShinyPushCommunicationEntitlement=false            don't add the entitlement to the app (it's in your Entitlements.plist)
+
     Items:
       ShinyPushServiceExtensionSource                    your own UNNotificationServiceExtension Swift, replacing the stock one
   -->
@@ -123,6 +133,7 @@
       <_ShinyPushPlistLine Include="&lt;key&gt;UIDeviceFamily&lt;/key&gt;&lt;array&gt;&lt;integer&gt;1&lt;/integer&gt;&lt;integer&gt;2&lt;/integer&gt;&lt;/array&gt;" />
       <_ShinyPushPlistLine Include="&lt;key&gt;ShinyPushImageKeys&lt;/key&gt;&lt;array&gt;$(_ShinyPushImageKeysXml)&lt;/array&gt;" />
       <_ShinyPushPlistLine Include="&lt;key&gt;ShinyPushImageMaxBytes&lt;/key&gt;&lt;integer&gt;$(ShinyPushImageMaxBytes)&lt;/integer&gt;" />
+      <_ShinyPushPlistLine Condition="'$(ShinyPushCommunication)' == 'true'" Include="&lt;key&gt;NSUserActivityTypes&lt;/key&gt;&lt;array&gt;&lt;string&gt;INSendMessageIntent&lt;/string&gt;&lt;/array&gt;" />
       <_ShinyPushPlistLine Include="&lt;key&gt;NSExtension&lt;/key&gt;&lt;dict&gt;&lt;key&gt;NSExtensionPointIdentifier&lt;/key&gt;&lt;string&gt;com.apple.usernotifications.service&lt;/string&gt;&lt;key&gt;NSExtensionPrincipalClass&lt;/key&gt;&lt;string&gt;$(ShinyPushServiceExtensionPrincipalClass)&lt;/string&gt;&lt;/dict&gt;" />
       <_ShinyPushPlistLine Include="&lt;/dict&gt;&lt;/plist&gt;" />
       <!-- the SDK already stamped these build-environment keys into the app's manifest; the extension gets the same values.
@@ -206,6 +217,32 @@
              Text="Shiny.Push: the notification service extension's provisioning profile is $(_ShinyPushProfileKind) but the app's is $(_ShinyPushAppProfileKind). App Store, TestFlight and Ad Hoc installs reject mixed profiles - name a profile of the same kind ($(_ShinyPushAppProfileKind)) that covers '$(ShinyPushServiceExtensionBundleId)' with &lt;ShinyPushServiceExtensionCodesignProvision&gt;." />
 
     <Message Importance="normal" Text="Shiny.Push: signing $(ShinyPushServiceExtensionBundleId) with provisioning profile $(_ShinyPushProvisioningProfile) ($(_ShinyPushProfileKind))" />
+  </Target>
+
+  <!--
+    Communication notifications (ShinyPushCommunication=true): the entitlement goes on the app. Added in a target so
+    Shiny.Notifications' ShinyNotificationsCommunication can add the same one without a duplicate; it runs before the
+    SDK picks a provisioning profile (which matches on entitlements) and compiles them.
+  -->
+  <Target Name="_ShinyPushCommunicationEntitlement"
+          BeforeTargets="_DetectSigningIdentity;_CompileEntitlements"
+          Condition="'$(_ShinyPushIsApp)' == 'true' and '$(ShinyPushCommunication)' == 'true' and '$(ShinyPushCommunicationEntitlement)' != 'false'">
+    <ItemGroup>
+      <CustomEntitlements Condition="'@(CustomEntitlements->AnyHaveMetadataValue('Identity','com.apple.developer.usernotifications.communication'))' != 'true'" Include="com.apple.developer.usernotifications.communication" Type="Boolean" Value="true" />
+    </ItemGroup>
+  </Target>
+
+  <Target Name="_ShinyPushCommunicationCheck"
+          AfterTargets="_WriteAppManifest"
+          Condition="'$(_ShinyPushIsApp)' == 'true' and '$(ShinyPushCommunication)' == 'true' and '$(DesignTimeBuild)' != 'true' and '$(_ShinyCommunicationActivityChecked)' != 'true'">
+    <Exec Command="/usr/libexec/PlistBuddy -c 'Print :NSUserActivityTypes' &quot;$(_AppBundleManifestPath)&quot; 2>/dev/null | grep -q '^ *INSendMessageIntent$'" IgnoreExitCode="true" StandardOutputImportance="low">
+      <Output TaskParameter="ExitCode" PropertyName="_ShinyPushActivityExit" />
+    </Exec>
+    <Warning Condition="'$(_ShinyPushActivityExit)' != '0'" Text="Shiny.Push: ShinyPushCommunication is on, but the app's Info.plist has no INSendMessageIntent in NSUserActivityTypes - iOS will show communication pushes as ordinary notifications. Add &lt;key&gt;NSUserActivityTypes&lt;/key&gt;&lt;array&gt;&lt;string&gt;INSendMessageIntent&lt;/string&gt;&lt;/array&gt; to Info.plist." />
+    <!-- Shiny.Notifications runs the same check for ShinyNotificationsCommunication - one warning is enough -->
+    <PropertyGroup>
+      <_ShinyCommunicationActivityChecked>true</_ShinyCommunicationActivityChecked>
+    </PropertyGroup>
   </Target>
 
   <!-- the SDK copies AdditionalAppExtensions into PlugIns/ and adds them to its codesign list in _ExtendAppExtensionReferences -->

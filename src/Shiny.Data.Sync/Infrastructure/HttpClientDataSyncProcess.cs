@@ -103,7 +103,7 @@ public class HttpClientDataSyncProcess(
             return;
         }
 
-        var unmetered = connectivity.ConnectionTypes.HasFlag(ConnectionTypes.Wifi);
+        var unmetered = !connectivity.IsMetered;
         var groups = new Dictionary<string, List<SyncOperation>>();
         foreach (var op in ops)
         {

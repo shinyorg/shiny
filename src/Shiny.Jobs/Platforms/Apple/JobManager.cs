@@ -20,10 +20,25 @@ public class JobManager(
 
     public void Start()
     {
+#if IOS
+        // one wildcard launch handler shared by every user-initiated job (Shiny.Net.Http's user-initiated
+        // transfers included) - registered before the simulator check, BGContinuedProcessingTask is not a
+        // scheduled task and is worth trying there
+        AppleUserInitiatedJobs.TryRegister(this.Log);
+#endif
+
 #if IOS || TVOS
         if (ObjCRuntime.Runtime.Arch == ObjCRuntime.Arch.SIMULATOR)
             return;
 #endif
+
+        // the job manager is also registered just for user-initiated jobs (AddUserInitiatedJobs, Shiny.Net.Http) -
+        // with no scheduled job, an Info.plist without the category identifiers is not a setup error
+        if (this.GetJobs().Count == 0 && !AppleUserInitiatedJobs.IsPermittedInInfoPlist(GetCategoryId(false, false)))
+        {
+            this.Log.LogDebug("No scheduled jobs and no background job identifiers in Info.plist - skipping background job registration");
+            return;
+        }
 
         try
         {
@@ -41,6 +56,26 @@ public class JobManager(
             this.Log.LogCritical(new Exception(EX_MSG, ex), "Background tasks are not setup properly");
         }
     }
+
+
+    /// <summary>
+    /// True on iOS 26+ once the <c>com.shiny.userjob.*</c> launch handler is registered - that needs the entry in
+    /// <c>BGTaskSchedulerPermittedIdentifiers</c>. Mac Catalyst and tvOS have no continued processing task.
+    /// </summary>
+    public override bool IsUserInitiatedSupported
+#if IOS
+        => AppleUserInitiatedJobs.IsRegistered;
+#else
+        => false;
+#endif
+
+
+    protected override Task RunUserInitiatedOnPlatform(
+        UserInitiatedJobRequest request,
+        Func<IUserInitiatedJobContext, CancellationToken, Task> run,
+        CancellationToken cancelToken
+    )
+        => AppleUserInitiatedJobs.Run(request, run, this.Log, cancelToken);
 
 
     public override Task<AccessState> RequestAccess()

@@ -51,6 +51,33 @@ public class LocationServicesGpsManager : AbstractGpsManager
             SpeedRequired = true
         };
 
+        // batching (GpsRequest.MaxBatchDelay) needs the Android 12 LocationRequest overload; the platform
+        // delivers a batch to ILocationListener.onLocationChanged(List), whose default implementation hands
+        // each location, oldest first, to ShinyLocationCallback.OnLocationChanged(Location)
+        if (
+            request.MaxBatchDelay is { } maxDelay &&
+            maxDelay > TimeSpan.Zero &&
+            OperatingSystem.IsAndroidVersionAtLeast(31)
+        )
+        {
+            // the platform's own fused provider (Android 12+) when the device has one
+            var provider = this.client.HasProvider(LocationManager.FusedProvider)
+                ? LocationManager.FusedProvider
+                : LocationManager.GpsProvider;
+            var nativeRequest = new LocationRequest.Builder(1000)
+                .SetMinUpdateDistanceMeters((float)request.DistanceFilterMeters)
+                .SetMaxUpdateDelayMillis((long)maxDelay.TotalMilliseconds)
+                .Build();
+
+            this.client.RequestLocationUpdates(
+                provider,
+                nativeRequest,
+                this.Platform.AppContext.MainExecutor!,
+                this.Callback
+            );
+            return Task.CompletedTask;
+        }
+
         this.client.RequestLocationUpdates(
             1000,
             (float)request.DistanceFilterMeters,

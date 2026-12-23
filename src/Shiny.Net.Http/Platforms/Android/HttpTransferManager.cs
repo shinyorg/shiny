@@ -13,7 +13,8 @@ namespace Shiny.Net.Http;
 public class HttpTransferManager(
     AndroidPlatform platform,
     ILogger<HttpClientHttpTransferManager> logger,
-    IRepository repository
+    IRepository repository,
+    IServiceProvider services
 ) : IHttpTransferManager, IShinyStartupTask, IDisposable
 {
     bool subscribed;
@@ -96,8 +97,24 @@ public class HttpTransferManager(
             HttpTransferState.Pending,
             DateTimeOffset.UtcNow
         );
-        repository.Insert(transfer);
-        this.TryStartService();
+
+        // claimed before it is persisted, so a running foreground-service loop never picks it up as well
+        var jobId = UserInitiatedTransfers.TryClaim(services, request, logger);
+        try
+        {
+            repository.Insert(transfer);
+        }
+        catch
+        {
+            if (jobId != null)
+                UserInitiatedTransfers.Release(request.Identifier, jobId);
+            throw;
+        }
+
+        if (jobId == null)
+            this.TryStartService();
+        else
+            UserInitiatedTransfers.Start(services, transfer, jobId, logger, _ => this.TryStartServiceAfterJob());
 
         return transfer;
     }
@@ -172,6 +189,21 @@ public class HttpTransferManager(
 
     public event EventHandler<int>? CountChanged;
     public event EventHandler<HttpTransferResult>? UpdateReceived;
+
+
+    // the user-initiated job ended (or was refused) with the transfer still queued - carry on in the foreground
+    // service. Android refuses that from the background, in which case the next app start picks it up.
+    void TryStartServiceAfterJob()
+    {
+        try
+        {
+            this.TryStartService();
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "Could not start the transfer foreground service - remaining transfers resume on the next app start");
+        }
+    }
 
 
     void TryStartService()

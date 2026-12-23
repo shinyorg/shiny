@@ -67,7 +67,7 @@ public partial class MainViewModel : ObservableObject
 
 
     void UpdateConnectivity()
-        => this.Connectivity = $"{this.connectivity.Access} ({this.connectivity.ConnectionTypes})";
+        => this.Connectivity = $"{this.connectivity.Access} ({this.connectivity.ConnectionTypes}){(this.connectivity.IsMetered ? ", metered" : "")}";
 
     void UpdateBattery()
         => this.Battery = this.battery == null
@@ -94,26 +94,12 @@ public partial class MainViewModel : ObservableObject
 
             if (access == AccessState.Available)
             {
-#if ANDROID
-                await notifications.Send(new AndroidNotification
-                {
-                    Title = "Hello from Shiny",
-                    Message = "Tap me - the tap is delivered to SampleNotificationDelegate",
-
-                    // Uno's Skia renderer does not re-host its window in a recreated activity, so a tap must bring the
-                    // running MainActivity forward (OnNewIntent) rather than clear the task and start a new one -
-                    // Shiny's default (NewTask | ClearTask) leaves a blank screen
-                    LaunchActivityFlags = Android.Content.ActivityFlags.NewTask
-                        | Android.Content.ActivityFlags.ClearTop
-                        | Android.Content.ActivityFlags.SingleTop
-                });
-#else
+                // the launch flags Uno's Skia renderer needs are set once, in ShinyStartup (AndroidConfiguration)
                 await notifications.Send(new Shiny.Notifications.Notification
                 {
                     Title = "Hello from Shiny",
                     Message = "Tap me - the tap is delivered to SampleNotificationDelegate"
                 });
-#endif
             }
         }
         catch (Exception ex)

@@ -11,7 +11,8 @@ TrimTest[] tests =
     .. PushTests.All,
     .. HttpTransferTests.All,
     .. PrinterTests.All,
-    .. ScreenRecorderTests.All
+    .. ScreenRecorderTests.All,
+    .. CoreConnectivityTests.All
 ];
 
 var filter = args.FirstOrDefault();

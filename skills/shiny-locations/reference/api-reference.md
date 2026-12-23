@@ -185,11 +185,16 @@ namespace Shiny.Locations;
 
 public record GpsRequest(
     GpsBackgroundMode BackgroundMode = GpsBackgroundMode.None,
-    bool RequestPreciseAccuracy = false
+    bool RequestPreciseAccuracy = false,
+    bool AutoRestart = true
 )
 {
+    // Android only: let the OS batch readings up to this long (null = deliver immediately).
+    // Every reading still reaches IGpsDelegate.OnReading in order. Ignored on every other platform.
+    TimeSpan? MaxBatchDelay { get; init; }
+
     static GpsRequest Foreground { get; }   // => new(GpsBackgroundMode.None, false)
-    static GpsRequest Background { get; }   // => new(GpsBackgroundMode.None, false)
+    static GpsRequest Background { get; }   // => new(GpsBackgroundMode.Standard, false)
     static GpsRequest Realtime(bool requestPreciseAccuracy); // => new(GpsBackgroundMode.Realtime, ...)
 }
 ```
@@ -379,6 +384,51 @@ public interface IGpsDelegate
 {
     /// Fired when the GPS reading has changed
     Task OnReading(GpsReading reading);
+}
+```
+
+### LocationVisit
+
+```csharp
+namespace Shiny.Locations;
+
+public record LocationVisit(
+    Position Position,
+    double HorizontalAccuracy,      // meters
+    DateTimeOffset? Arrival,        // null when unknown (iOS departure whose arrival it never saw)
+    DateTimeOffset? Departure       // null while the visit is in progress (an arrival)
+)
+{
+    bool IsDeparture { get; }       // Departure != null
+}
+```
+
+### IVisitManager / IVisitDelegate / VisitOptions
+
+```csharp
+namespace Shiny.Locations;
+
+public interface IVisitManager
+{
+    bool IsStarted { get; }               // persisted across restarts
+    Task<AccessState> RequestAccess();    // iOS: always; Android: fine + background; elsewhere NotSupported
+    Task Start();                         // no-op when started; throws without access / PlatformNotSupportedException
+    Task Stop();                          // a visit in progress gets no departure
+}
+
+public interface IVisitDelegate
+{
+    Task OnVisit(LocationVisit visit);    // arrival, then departure
+}
+
+// Android detector settings - ignored on Apple (OS visit service)
+public class VisitOptions
+{
+    double DwellRadiusMeters { get; set; } = 100;
+    TimeSpan DwellTime { get; set; } = TimeSpan.FromMinutes(5);
+    double MaxAccuracyMeters { get; set; } = 250;          // less accurate readings are ignored
+    TimeSpan SampleInterval { get; set; } = TimeSpan.FromMinutes(1);
+    TimeSpan MaxBatchDelay { get; set; } = TimeSpan.FromMinutes(5);
 }
 ```
 
@@ -623,7 +673,18 @@ services.AddMotionActivity<MyMotionActivityDelegate>();
 services.AddMotionActivity(typeof(MyMotionActivityDelegate));
 ```
 
-**Platform notes:**
+### Visits Registration
+
+```csharp
+services.AddVisits<MyVisitDelegate>();
+services.AddVisits<MyVisitDelegate>(new VisitOptions { DwellRadiusMeters = 150 });
+```
+
+- **iOS / Mac Catalyst / macOS:** CoreLocation `startMonitoringVisits`; needs *always* access (`NSLocationAlwaysAndWhenInUseUsageDescription`). No background mode needed; iOS relaunches the app to deliver a visit.
+- **Android:** managed dwell detector over a balanced-power, batched location request delivered via PendingIntent. Needs `ACCESS_FINE_LOCATION` + `ACCESS_BACKGROUND_LOCATION`; uses Google Play services when present, the platform `LocationManager` otherwise.
+- **Other platforms:** an `IVisitManager` that returns `AccessState.NotSupported`.
+
+**Motion activity platform notes:**
 - **iOS / Mac Catalyst:** Uses `CMMotionActivityManager`. Requires `NSMotionUsageDescription` in `Info.plist`.
 - **Android:** Uses Google Play Services Activity Recognition API. Requires `com.google.android.gms.permission.ACTIVITY_RECOGNITION`. Registration silently no-ops if Google Play Services is unavailable.
 - **Other platforms (macOS AppKit, Windows, Linux, Blazor):** Registration is a no-op.

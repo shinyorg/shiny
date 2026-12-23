@@ -1,3 +1,5 @@
+using System;
+
 namespace Shiny.Locations;
 
 
@@ -34,6 +36,28 @@ public record GpsRequest(
     bool AutoRestart = true
 )
 {
+    /// <summary>
+    /// Lets the OS hold readings back and hand them over in batches, up to this long after the first one was
+    /// taken, so the device can stay asleep between deliveries (low-power trip logging). Every reading is still
+    /// delivered to <see cref="IGpsDelegate.OnReading"/>, one at a time, in the order it was taken - only later.
+    /// <c>null</c> (the default) delivers each reading as soon as it arrives.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <b>Android only.</b> Google Play services' fused provider batches through
+    /// <c>LocationRequest.Builder.setMaxUpdateDelayMillis</c>; without Google Play services the platform
+    /// <c>LocationManager</c> batches on Android 12 (API 31) and later. Batching only happens when the delay is
+    /// at least twice the request's interval, and some devices have no batching hardware, in which case
+    /// readings arrive as usual.
+    /// </para>
+    /// <para>
+    /// iOS, Mac Catalyst, macOS, Windows, Linux and the browser have no batching API (Apple's deferred-updates
+    /// API was removed), so the value is ignored there and readings are delivered as they arrive.
+    /// </para>
+    /// </remarks>
+    public TimeSpan? MaxBatchDelay { get; init; }
+
+
     /// <summary>
     /// A foreground-only GPS request with default accuracy.
     /// </summary>

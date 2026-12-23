@@ -19,6 +19,12 @@ export function isConnected() {
     return navigator.onLine;
 }
 
+// Data Saver on, or a cellular connection. Browsers without the Network Information API (Firefox, Safari) answer false.
+export function isMetered() {
+    if (!conn) return false;
+    return conn.saveData === true || conn.type === 'cellular';
+}
+
 export function getEffectiveType() {
     if (!conn || !conn.effectiveType) return 'unknown';
     return conn.effectiveType;

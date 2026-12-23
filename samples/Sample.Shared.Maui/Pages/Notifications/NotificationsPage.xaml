@@ -61,6 +61,18 @@
             <shiny:TableSection>
                 <shiny:ButtonCell Title="Send Notification" Command="{Binding SendCommand}" />
             </shiny:TableSection>
+
+            <shiny:TableSection Title="Conversation (communication notification)" FooterText="Sends two messages from the sender. Android: a MessagingStyle conversation with history, in the Conversations section. iOS: sender avatar once ShinyNotificationsCommunication is on.">
+                <shiny:EntryCell Title="Sender" ValueText="{Binding SenderName, Mode=TwoWay}" Placeholder="Required" />
+                <shiny:SwitchCell Title="Sender Avatar" On="{Binding SenderAvatar, Mode=TwoWay}" />
+                <shiny:EntryCell Title="Conversation Id" ValueText="{Binding ConversationId, Mode=TwoWay}" Placeholder="Defaults to the sender" />
+                <shiny:EntryCell Title="Group Title" ValueText="{Binding ConversationTitle, Mode=TwoWay}" Placeholder="Optional - group chat" />
+                <shiny:ButtonCell Title="Send Conversation" Command="{Binding SendConversationCommand}" />
+            </shiny:TableSection>
+
+            <shiny:TableSection Title="Grouping" FooterText="Android posts a group summary once two notifications share a thread.">
+                <shiny:ButtonCell Title="Send 3 in One Thread" Command="{Binding SendThreadCommand}" />
+            </shiny:TableSection>
         </shiny:TableRoot>
     </shiny:TableView>
 </ContentPage>
