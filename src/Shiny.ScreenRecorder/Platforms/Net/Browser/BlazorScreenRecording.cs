@@ -61,6 +61,15 @@ class BlazorScreenRecording : AbstractScreenRecording
                 ? new ScreenRecorderPermissionException("The browser refused screen capture - the user cancelled the picker, the page is not on HTTPS, or Start was not called from a user gesture", ex)
                 : new ScreenRecorderException($"The browser could not start screen capture - {ex.Message}", ex);
         }
+        catch (OperationCanceledException)
+        {
+            // the JS start keeps going after .NET stops waiting - with the picker still up, the user
+            // would pick a screen and leave the browser capturing behind a session nobody holds, and
+            // every later start would fail as "already in progress"
+            await this.AbortStart().ConfigureAwait(false);
+            this.selfRef.Dispose();
+            throw;
+        }
         catch
         {
             this.selfRef.Dispose();
@@ -72,6 +81,20 @@ class BlazorScreenRecording : AbstractScreenRecording
         this.mimeType = result.MimeType;
 
         this.BeginClock();
+    }
+
+
+    async Task AbortStart()
+    {
+        try
+        {
+            await this.module.InvokeVoidAsync("abortStart", CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            // best effort - the page or circuit may already be gone, and the cancellation is what the caller hears
+            this.Logger.CancelFailed(ex);
+        }
     }
 
 

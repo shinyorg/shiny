@@ -100,3 +100,32 @@ public class CalendarHelperTests
     public void Rrule_EndBefore(string rrule, bool allDay, string expected)
         => Assert.Equal(expected, RecurrenceRules.EndBefore(rrule, new DateTimeOffset(2026, 7, 7, 9, 0, 0, TimeSpan.Zero), allDay));
 }
+
+
+public class DateWindowsTests
+{
+    [Fact]
+    public void AShortRangeIsOneWindow()
+    {
+        var from = new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
+        var windows = DateWindows.Split(from, from.AddYears(1), DateWindows.EventKitMaxSpan).ToList();
+
+        Assert.Equal([(from, from.AddYears(1))], windows);
+    }
+
+
+    [Fact]
+    public void ALongRangeIsCoveredByContiguousWindowsWithinTheLimit()
+    {
+        var from = new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
+        var to = from.AddYears(10);
+        var windows = DateWindows.Split(from, to, DateWindows.EventKitMaxSpan).ToList();
+
+        Assert.Equal(3, windows.Count);
+        Assert.Equal(from, windows[0].From);
+        Assert.Equal(to, windows[^1].To);
+        Assert.All(windows, w => Assert.True(w.To - w.From <= DateWindows.EventKitMaxSpan));
+        for (var i = 1; i < windows.Count; i++)
+            Assert.Equal(windows[i - 1].To, windows[i].From);
+    }
+}

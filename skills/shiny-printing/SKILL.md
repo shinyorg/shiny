@@ -402,6 +402,10 @@ public class DocumentPrinter(IPrintService print, IPrintDocumentRenderer rendere
   (`PdfPageOptions.Letter` preset; `Orientation = Landscape` turns the page). Android also honours a CSS
   `@page { margin }` in the document, which wins over `Margin` there; iOS uses `Margin` only.
 - Windows PDFs print through the registered PDF handler's shell verb; a machine with no PDF app fails.
+- Blazor can only print a document from the page's own origin: `PrintJob.HtmlUrl` to another site returns
+  `PrintStatus.Failed` (fetch the page and print it as `PrintJob.Html` or a PDF instead). A browser that blocks
+  printing returns `Failed` with the browser's error rather than a `Submitted` that never showed a dialog.
+- iOS / Mac Catalyst: a second `Print` while a print sheet is already showing returns `Failed` straight away.
 - `PrintOrientation`, `PrintDuplex`, `PrintColorMode`, `Copies` go in `PrintOptions`. On Android only
   `Orientation` is applied - it sets the dialog's starting paper (the locale's Letter / A4, turned); the user
   chooses the rest in the dialog.

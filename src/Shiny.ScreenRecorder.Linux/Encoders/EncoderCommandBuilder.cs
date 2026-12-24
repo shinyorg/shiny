@@ -26,6 +26,9 @@ internal sealed record EncoderCommand(string FileName, IReadOnlyList<string> Arg
 /// </remarks>
 internal static class EncoderCommandBuilder
 {
+    // the upper bound of the stepped size ranges when nothing narrower was asked for
+    const int MaxDimension = 16384;
+
     /// <summary>
     /// A GStreamer pipeline reading the portal's PipeWire node.
     /// </summary>
@@ -38,7 +41,10 @@ internal static class EncoderCommandBuilder
     /// hostage indefinitely.</para>
     /// <para>With <paramref name="fixedSize"/> false (the portal gave no size for the stream) the caps leave the
     /// width and height to PipeWire, so the capture keeps its own size and aspect ratio rather than being
-    /// stretched to a guess.</para>
+    /// stretched to a guess. They are still bounded by stepped ranges - even sizes only, because x264enc
+    /// rejects an odd I420 frame (a window capture often is one), and no wider than
+    /// <paramref name="maxWidth"/> - so <c>videoscale</c> rounds and scales the source down, keeping its
+    /// aspect ratio at square pixels.</para>
     /// </remarks>
     public static EncoderCommand GStreamer(
         uint nodeId,
@@ -46,7 +52,8 @@ internal static class EncoderCommandBuilder
         string outputPath,
         string? monitorSource,
         bool includeMicrophone,
-        bool fixedSize = true
+        bool fixedSize = true,
+        int? maxWidth = null
     )
     {
         var args = new List<string> { "-e" };
@@ -62,7 +69,7 @@ internal static class EncoderCommandBuilder
         // writes High 4:4:4, which browsers and QuickTime refuse to play (the ffmpeg path's yuv420p)
         args.Add(fixedSize
             ? $"video/x-raw,format=I420,width={dimensions.Width},height={dimensions.Height},framerate={dimensions.FrameRate}/1"
-            : $"video/x-raw,format=I420,framerate={dimensions.FrameRate}/1");
+            : $"video/x-raw,format=I420,width=(int)[2,{EvenBound(maxWidth).ToString(CultureInfo.InvariantCulture)},2],height=(int)[2,{MaxDimension.ToString(CultureInfo.InvariantCulture)},2],pixel-aspect-ratio=(fraction)1/1,framerate={dimensions.FrameRate}/1");
         args.Add("!");
 
         // x264enc takes kbit/s, not bit/s - passing bits produces a file hundreds of times larger
@@ -84,6 +91,14 @@ internal static class EncoderCommandBuilder
         AddGStreamerAudio(args, monitorSource, includeMicrophone);
 
         return new EncoderCommand("gst-launch-1.0", args);
+    }
+
+
+    // a stepped GStreamer range needs both ends to be multiples of the step
+    static int EvenBound(int? maxWidth)
+    {
+        var bound = maxWidth is > 1 ? Math.Min(maxWidth.Value, MaxDimension) : MaxDimension;
+        return bound - (bound % 2);
     }
 
 

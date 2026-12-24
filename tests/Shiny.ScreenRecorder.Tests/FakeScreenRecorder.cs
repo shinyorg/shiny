@@ -77,14 +77,21 @@ internal sealed class FakeScreenRecording(
     public Exception? StopFailure { get; set; }
 
 
-    protected override Task<ScreenRecordingResult> OnStop(CancellationToken ct)
+    /// <summary>Set to hold the stop open, the way an encoder still writing the MP4 index would.</summary>
+    public TaskCompletionSource? StopGate { get; set; }
+
+
+    protected override async Task<ScreenRecordingResult> OnStop(CancellationToken ct)
     {
         this.StopCount++;
+
+        if (this.StopGate != null)
+            await this.StopGate.Task.ConfigureAwait(false);
 
         if (this.StopFailure != null)
             throw this.StopFailure;
 
-        return Task.FromResult(new ScreenRecordingResult
+        return new ScreenRecordingResult
         {
             FilePath = outputPath,
             Duration = this.Elapsed,
@@ -92,7 +99,7 @@ internal sealed class FakeScreenRecording(
             Width = 1920,
             Height = 1080,
             MimeType = "video/mp4"
-        });
+        };
     }
 
 

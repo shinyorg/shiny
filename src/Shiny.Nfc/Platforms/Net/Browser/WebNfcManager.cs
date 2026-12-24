@@ -94,6 +94,25 @@ class WebNfcManager(IJSRuntime js, ILogger<WebNfcManager> logger) : AbstractNfcM
             }
             throw new NfcException($"Web NFC could not start: {ex.Message}", ex);
         }
+        catch
+        {
+            // a cancelled token leaves ndef.scan running in the page with the session's handlers attached:
+            // stop it, or a later tap reaches an orphaned session and the reference is never released
+            try
+            {
+                await m.InvokeVoidAsync("stop", CancellationToken.None).ConfigureAwait(false);
+            }
+            catch (JSException)
+            {
+                // best effort - the start's own failure is what the caller hears
+            }
+            catch (JSDisconnectedException)
+            {
+                // the page is going away - nothing left to stop
+            }
+            session.Reference.Dispose();
+            throw;
+        }
         return session;
     }
 

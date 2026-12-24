@@ -255,11 +255,15 @@ contact.GivenName = "Jane";
 await contactStore.Update(contact);
 ```
 
-`Update` replaces the fields this model covers. On Android, data it does not model (group
-memberships, IM/SIP addresses, other apps' rows) is left alone, a `null` `Photo` leaves the existing
-photo in place (bulk reads only load `Thumbnail`), and the display name is rebuilt from the name parts
-when any are set. A contact that aggregates several raw contacts (e.g. Google + local) is written to its
-first raw contact, and the covered fields of the others are removed so values are not duplicated.
+`Update` replaces the fields this model covers, and writes each value back to the stored entry it was read
+from, changing only what the model holds - so what the model does not carry survives an update: on Android
+phonetic names, PO box / neighbourhood, organization office / job description, the default number or email
+and types outside the enums (work mobile, domestic partner, ...); on Apple an address's sub-locality / ISO
+country code and exact phone labels (main, iPhone). Data it does not model at all (group memberships, IM/SIP
+addresses, other apps' rows) is left alone, a `null` `Photo` leaves the existing photo in place (bulk reads only
+load `Thumbnail`), and the display name is rebuilt from the name parts when any are set. On Android a contact
+that aggregates several raw contacts (e.g. Google + WhatsApp + local) keeps each value in the raw contact it
+came from; new values go to a local or Google raw contact rather than another app's.
 
 ### Delete a Contact
 

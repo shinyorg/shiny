@@ -61,17 +61,23 @@ public sealed class AndroidPrintService(AndroidPlatform platform) : IPrintServic
 
         activity.RunOnUiThread(() =>
         {
+            if (cancellationToken.IsCancellationRequested)
+            {
+                tcs.TrySetResult(PrintResult.Cancelled());
+                return;
+            }
+
             try
             {
                 switch (kind)
                 {
                     case PrintContentKind.Html:
                         var html = job.ReadHtml();
-                        PrintWebView(activity, manager, jobName, attributes, tcs, wv => wv.LoadDataWithBaseURL(null, html, "text/html", "UTF-8", null));
+                        PrintWebView(activity, manager, jobName, attributes, tcs, wv => wv.LoadDataWithBaseURL(null, html, "text/html", "UTF-8", null), cancellationToken);
                         break;
 
                     case PrintContentKind.HtmlUrl:
-                        PrintWebView(activity, manager, jobName, attributes, tcs, wv => wv.LoadUrl(job.Uri!.AbsoluteUri));
+                        PrintWebView(activity, manager, jobName, attributes, tcs, wv => wv.LoadUrl(job.Uri!.AbsoluteUri), cancellationToken);
                         break;
 
                     case PrintContentKind.Pdf:
@@ -161,6 +167,9 @@ public sealed class AndroidPrintService(AndroidPlatform platform) : IPrintServic
             {
                 loading.Remove(webView);
                 try { System.IO.File.Delete(path); } catch { }
+
+                // the PDF is written and nothing else holds the view - release its renderer now rather than at GC
+                platform.InvokeOnMainThread(webView.Destroy);
             }
         }
     }
@@ -217,14 +226,30 @@ public sealed class AndroidPrintService(AndroidPlatform platform) : IPrintServic
     static int ToMils(float points) => (int)Math.Round(points * 1000f / 72f);
 
 
-    static void PrintWebView(Android.App.Activity activity, PrintManager manager, string jobName, PrintAttributes? attributes, TaskCompletionSource<PrintResult> tcs, Action<WebView> load)
+    static void PrintWebView(Android.App.Activity activity, PrintManager manager, string jobName, PrintAttributes? attributes, TaskCompletionSource<PrintResult> tcs, Action<WebView> load, CancellationToken cancellationToken)
     {
         // WebView must finish loading before it can produce a print adapter
         var webView = new WebView(activity);
         loading.Add(webView);
+
+        // cancelling only means something until the page is loaded and handed to the print dialog (which then
+        // owns the view through its adapter); the loading set is only touched on the UI thread
+        var cancel = cancellationToken.Register(() => activity.RunOnUiThread(() =>
+        {
+            if (!loading.Remove(webView))
+                return;
+
+            webView.StopLoading();
+            webView.Destroy();
+            tcs.TrySetResult(PrintResult.Cancelled());
+        }));
+        _ = tcs.Task.ContinueWith(_ => cancel.Dispose(), TaskScheduler.Default);
+
         webView.SetWebViewClient(new LoadedWebViewClient(() =>
         {
-            loading.Remove(webView);
+            if (!loading.Remove(webView))
+                return;
+
             try
             {
                 var adapter = webView.CreatePrintDocumentAdapter(jobName);

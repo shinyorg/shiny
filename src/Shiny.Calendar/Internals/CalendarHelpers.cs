@@ -146,3 +146,29 @@ static class RecurrenceRules
         return String.Join(";", parts.Append("UNTIL=" + until));
     }
 }
+
+/// <summary>Splits a date range into consecutive windows no longer than a platform's query limit.</summary>
+static class DateWindows
+{
+    /// <summary>
+    /// EventKit's <c>predicateForEventsWithStartDate:endDate:calendars:</c> silently shortens any range over four years
+    /// to its first four, so longer ranges are queried in windows of this size.
+    /// </summary>
+    public static readonly TimeSpan EventKitMaxSpan = TimeSpan.FromDays(365 * 4);
+
+
+    public static IEnumerable<(DateTimeOffset From, DateTimeOffset To)> Split(DateTimeOffset from, DateTimeOffset to, TimeSpan maxSpan)
+    {
+        if (maxSpan <= TimeSpan.Zero)
+            throw new ArgumentOutOfRangeException(nameof(maxSpan));
+
+        var start = from;
+        do
+        {
+            var end = to - start > maxSpan ? start + maxSpan : to;
+            yield return (start, end);
+            start = end;
+        }
+        while (start < to);
+    }
+}

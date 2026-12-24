@@ -81,11 +81,35 @@ public class BlazorGamepadManager : AbstractGamepadManager, IAsyncDisposable
         if (!this.probe.Supported)
             throw new GamepadException("This browser does not implement the Gamepad API");
 
-        this.reference = DotNetObjectReference.Create(this);
+        this.reference ??= DotNetObjectReference.Create(this);
 
-        var existingJson = await module
-            .InvokeAsync<JsonElement>("start", ct, this.reference)
-            .ConfigureAwait(false);
+        JsonElement existingJson;
+        try
+        {
+            existingJson = await module
+                .InvokeAsync<JsonElement>("start", ct, this.reference)
+                .ConfigureAwait(false);
+        }
+        catch
+        {
+            // a failed or cancelled start leaves the manager unstarted (the next call retries), so the
+            // browser loop it may have armed is stopped and the reference released rather than leaked
+            try
+            {
+                await module.InvokeVoidAsync("stop", CancellationToken.None).ConfigureAwait(false);
+            }
+            catch (JSException)
+            {
+                // best effort - the start's own failure is what the caller hears
+            }
+            catch (JSDisconnectedException)
+            {
+                // the circuit or the page is already gone
+            }
+            this.reference.Dispose();
+            this.reference = null;
+            throw;
+        }
 
         var existing = existingJson.Deserialize(BlazorGamepadJsonContext.Default.BlazorGamepadInfoArray) ?? [];
 

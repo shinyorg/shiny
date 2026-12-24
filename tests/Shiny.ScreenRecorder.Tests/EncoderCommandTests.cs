@@ -181,8 +181,17 @@ public class EncoderCommandTests
     {
         var command = EncoderCommandBuilder.GStreamer(1, Dimensions, "/tmp/out.mp4", null, false, fixedSize: false);
 
-        Assert.Contains("video/x-raw,format=I420,framerate=30/1", command.Arguments);
-        Assert.DoesNotContain(command.Arguments, a => a.Contains("width="));
+        // no fixed size, but only even sizes - x264enc rejects an odd I420 frame
+        Assert.Contains("video/x-raw,format=I420,width=(int)[2,16384,2],height=(int)[2,16384,2],pixel-aspect-ratio=(fraction)1/1,framerate=30/1", command.Arguments);
+    }
+
+
+    [Fact]
+    public void GStreamerWithoutAPortalSizeStillHonoursMaxWidth()
+    {
+        var command = EncoderCommandBuilder.GStreamer(1, Dimensions, "/tmp/out.mp4", null, false, fixedSize: false, maxWidth: 1280);
+
+        Assert.Contains(command.Arguments, a => a.Contains("width=(int)[2,1280,2]"));
     }
 
 

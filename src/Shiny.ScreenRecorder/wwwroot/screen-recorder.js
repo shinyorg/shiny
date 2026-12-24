@@ -10,6 +10,9 @@ let blob = null;
 let mimeType = '';
 let dimensions = { width: 0, height: 0 };
 let dotNetRef = null;
+// the start in flight, while the picker (or the microphone prompt) is up. .NET can give up on it
+// (a cancelled token) - abortStart marks it so the stream the user then picks is stopped at once
+let pendingStart = null;
 
 // Safari and recent Chrome produce fragmented MP4; Firefox does not and needs WebM. The order is
 // preference order, and the result reports which one was actually used - an upload endpoint
@@ -45,29 +48,59 @@ export function probe() {
 }
 
 export async function start(objRef, options) {
-    if (recorder) throw new Error('A recording is already in progress');
+    if (recorder || pendingStart) throw new Error('A recording is already in progress');
 
-    dotNetRef = objRef;
-    chunks = [];
-    blob = null;
-
-    const video = { frameRate: options.frameRate || 30 };
-    if (options.maxWidth) video.width = { max: options.maxWidth };
-
-    displayStream = await navigator.mediaDevices.getDisplayMedia({
-        video: video,
-        audio: !!options.includeSystemAudio
-    });
-
-    // everything after the picker can still fail (microphone denied, no MediaRecorder for the
-    // chosen type) - the screen share must not be left running, with the browser's sharing bar up,
-    // behind a session .NET never received
+    const attempt = { aborted: false };
+    pendingStart = attempt;
     try {
-        return await beginRecording(options);
-    } catch (e) {
-        await cleanup();
-        throw e;
+        dotNetRef = objRef;
+        chunks = [];
+        blob = null;
+
+        const video = { frameRate: options.frameRate || 30 };
+        if (options.maxWidth) video.width = { max: options.maxWidth };
+
+        const stream = await navigator.mediaDevices.getDisplayMedia({
+            video: video,
+            audio: !!options.includeSystemAudio
+        });
+
+        if (attempt.aborted) {
+            stream.getTracks().forEach(t => t.stop());
+            throw new Error('The start was cancelled');
+        }
+        displayStream = stream;
+
+        // everything after the picker can still fail (microphone denied, no MediaRecorder for the
+        // chosen type) or be abandoned by .NET - the screen share must not be left running, with the
+        // browser's sharing bar up, behind a session .NET never received
+        try {
+            const result = await beginRecording(options);
+            if (attempt.aborted) throw new Error('The start was cancelled');
+            return result;
+        } catch (e) {
+            if (recorder && recorder.state !== 'inactive') {
+                recorder.onstop = null;
+                recorder.stop();
+            }
+            chunks = [];
+            await cleanup();
+            throw e;
+        }
+    } finally {
+        if (pendingStart === attempt) pendingStart = null;
     }
+}
+
+// .NET stopped waiting for start (its token was cancelled). A start still in flight is marked so it
+// tears itself down once the picker returns; one that already finished is cancelled outright
+export async function abortStart() {
+    if (pendingStart) {
+        pendingStart.aborted = true;
+        dotNetRef = null;
+        return;
+    }
+    await cancel();
 }
 
 async function beginRecording(options) {

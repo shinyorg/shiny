@@ -28,6 +28,7 @@ public abstract class AbstractScreenRecording : IScreenRecording
 
     ScreenRecordingResult? result;
     Exception? stopFailure;
+    Task<ScreenRecordingResult>? stopTask;
     bool finished;
 
 
@@ -204,6 +205,11 @@ public abstract class AbstractScreenRecording : IScreenRecording
                     this.StateTransition?.Invoke(this, ScreenRecorderState.Idle);
                 }
             }
+            else
+            {
+                // a stop still finalising would otherwise keep writing to the file deleted below
+                await this.WaitForPendingStop(ct).ConfigureAwait(false);
+            }
 
             this.DeleteOutput();
             this.result = null;
@@ -227,6 +233,10 @@ public abstract class AbstractScreenRecording : IScreenRecording
         {
             if (this.finished)
             {
+                // an earlier Stop whose caller gave up waiting is still finalising the file - wait
+                // for it rather than report a recording that is about to exist as missing
+                await this.WaitForPendingStop(ct).ConfigureAwait(false);
+
                 if (this.result != null)
                     return this.result;
 
@@ -242,28 +252,55 @@ public abstract class AbstractScreenRecording : IScreenRecording
             await this.watchdogCancel.CancelAsync().ConfigureAwait(false);
             this.StateTransition?.Invoke(this, ScreenRecorderState.Stopping);
 
-            try
-            {
-                this.result = await this.OnStop(ct).ConfigureAwait(false);
-                this.logger.RecordingStopped(this.result.Duration, this.result.ByteSize);
-                return this.result;
-            }
-            catch (Exception ex)
-            {
-                // the session is over and nothing usable came out of it; a partial file left behind
-                // would be an unplayable MP4 nobody owns (DisposeAsync skips a finished session)
-                this.stopFailure = ex;
-                this.DeleteOutput();
-                throw;
-            }
-            finally
-            {
-                this.StateTransition?.Invoke(this, ScreenRecorderState.Idle);
-            }
+            // the caller's token only bounds how long they wait: once the session is marked finished
+            // the stop has to run to the end, or a recording that was a moment from being finalised
+            // (the MP4 index being written) would be thrown away and nothing could ever stop it again
+            this.stopTask = this.RunStop();
+            return await this.stopTask.WaitAsync(ct).ConfigureAwait(false);
         }
         finally
         {
             this.sync.Release();
+        }
+    }
+
+
+    async Task<ScreenRecordingResult> RunStop()
+    {
+        try
+        {
+            var final = await this.OnStop(CancellationToken.None).ConfigureAwait(false);
+            this.result = final;
+            this.logger.RecordingStopped(final.Duration, final.ByteSize);
+            return final;
+        }
+        catch (Exception ex)
+        {
+            // the session is over and nothing usable came out of it; a partial file left behind
+            // would be an unplayable MP4 nobody owns (DisposeAsync skips a finished session)
+            this.stopFailure = ex;
+            this.DeleteOutput();
+            throw;
+        }
+        finally
+        {
+            this.StateTransition?.Invoke(this, ScreenRecorderState.Idle);
+        }
+    }
+
+
+    async Task WaitForPendingStop(CancellationToken ct)
+    {
+        if (this.stopTask is not { IsCompleted: false } pending)
+            return;
+
+        try
+        {
+            await pending.WaitAsync(ct).ConfigureAwait(false);
+        }
+        catch (Exception) when (!ct.IsCancellationRequested)
+        {
+            // the outcome is read from result / stopFailure by the caller
         }
     }
 

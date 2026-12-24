@@ -48,6 +48,12 @@ class WindowsScreenRecording : AbstractScreenRecording
     TimeSpan lastTimestamp = TimeSpan.Zero;
     bool ended;
 
+    // Windows.Graphics.Capture only delivers a frame when the screen changes, so the newest one is
+    // held and written once more at the stop time - otherwise a static screen's recording would end
+    // at its last change, shorter than Elapsed
+    Direct3D11CaptureFrame? lastFrame;
+    bool tailWritten;
+
 
     public WindowsScreenRecording(
         ScreenRecordingRequest request,
@@ -72,13 +78,13 @@ class WindowsScreenRecording : AbstractScreenRecording
     {
         this.device = Direct3DInterop.CreateDevice();
 
-        // two buffers is enough for a pull-driven consumer and keeps the pool's memory down on a
-        // large display; the free-threaded pool is required because FrameArrived must not need a
+        // three buffers: one is always held as the frame repeated at the stop, which leaves two for
+        // a pull-driven consumer and keeps the pool's memory down on a large display; the free-threaded pool is required because FrameArrived must not need a
         // DispatcherQueue - there may not be one on the calling thread
         this.framePool = Direct3D11CaptureFramePool.CreateFreeThreaded(
             this.device,
             DirectXPixelFormat.B8G8R8A8UIntNormalized,
-            2,
+            3,
             this.item.Size
         );
 
@@ -162,48 +168,72 @@ class WindowsScreenRecording : AbstractScreenRecording
 
     void OnFrameArrived(Direct3D11CaptureFramePool sender, object args)
     {
-        using var frame = sender.TryGetNextFrame();
+        var frame = sender.TryGetNextFrame();
         if (frame == null)
             return;
 
-        MediaStreamSourceSampleRequest? request;
-        MediaStreamSourceSampleRequestDeferral? deferral;
-        TimeSpan timestamp;
+        MediaStreamSourceSampleRequest? request = null;
+        MediaStreamSourceSampleRequestDeferral? deferral = null;
+        IDirect3DSurface? surface = null;
+        TimeSpan timestamp = TimeSpan.Zero;
+        Direct3D11CaptureFrame? replaced;
 
         lock (this.gate)
         {
             if (this.ended)
+            {
+                frame.Dispose();
                 return;
+            }
+
+            // the newest frame is what the screen shows now, whether or not it is encoded
+            replaced = this.lastFrame;
+            this.lastFrame = frame;
 
             var raw = frame.SystemRelativeTime.Ticks;
             if (this.startTicks < 0)
                 this.startTicks = raw;
 
             // paused frames are dropped here, and the span is taken out of every later timestamp
-            // once the first frame after resume arrives - see PauseTimeline
-            if (!this.timeline.TryMap(raw, out var mapped))
-                return;
+            // once the first frame after resume arrives - see PauseTimeline. A frame that arrives
+            // with nothing waiting for it is dropped rather than queued - the encoder is behind and
+            // buffering would only make it further behind
+            if (this.timeline.TryMap(raw, out var mapped) && this.pendingRequest != null)
+            {
+                this.timeline.Commit(raw, mapped);
+                timestamp = TimeSpan.FromTicks(Math.Max(0, mapped - this.startTicks));
+                this.lastTimestamp = timestamp;
 
-            // nothing is waiting for a frame, so this one is dropped rather than queued - the
-            // encoder is behind and buffering would only make it further behind
-            if (this.pendingRequest == null)
-                return;
-
-            this.timeline.Commit(raw, mapped);
-            timestamp = TimeSpan.FromTicks(Math.Max(0, mapped - this.startTicks));
-            this.lastTimestamp = timestamp;
-
-            request = this.pendingRequest;
-            deferral = this.pendingDeferral;
-            this.pendingRequest = null;
-            this.pendingDeferral = null;
+                request = this.pendingRequest;
+                deferral = this.pendingDeferral;
+                this.pendingRequest = null;
+                this.pendingDeferral = null;
+                surface = frame.Surface;
+            }
         }
 
+        // the sample takes its own reference on the surface, so disposing the frame it came from
+        // is safe and is what returns the buffer to the pool
+        replaced?.Dispose();
+
+        if (request != null)
+            this.Deliver(request, deferral, surface, timestamp);
+    }
+
+
+    void Deliver(
+        MediaStreamSourceSampleRequest request,
+        MediaStreamSourceSampleRequestDeferral? deferral,
+        IDirect3DSurface? surface,
+        TimeSpan timestamp
+    )
+    {
         try
         {
-            // the sample takes its own reference on the surface, so disposing the frame afterwards
-            // is safe and is what returns the buffer to the pool
-            request.Sample = MediaStreamSample.CreateFromDirect3D11Surface(frame.Surface, timestamp);
+            // a null sample is how a MediaStreamSource signals end of stream
+            request.Sample = surface == null
+                ? null
+                : MediaStreamSample.CreateFromDirect3D11Surface(surface, timestamp);
         }
         catch (Exception ex)
         {
@@ -217,21 +247,39 @@ class WindowsScreenRecording : AbstractScreenRecording
     }
 
 
+    // called under the gate once the stream has ended: the held frame, stamped at the stop time, the
+    // first time the transcoder asks; null (end of stream) after that or when there is nothing to repeat
+    IDirect3DSurface? TakeTail(out TimeSpan timestamp)
+    {
+        timestamp = this.Elapsed;
+        if (this.tailWritten || this.lastFrame == null || this.startTicks < 0 || timestamp <= this.lastTimestamp)
+            return null;
+
+        this.tailWritten = true;
+        this.lastTimestamp = timestamp;
+        return this.lastFrame.Surface;
+    }
+
+
     void OnSampleRequested(MediaStreamSource sender, MediaStreamSourceSampleRequestedEventArgs args)
     {
+        IDirect3DSurface? tail;
+        TimeSpan timestamp;
+
         lock (this.gate)
         {
-            if (this.ended)
+            if (!this.ended)
             {
-                // a null sample is how a MediaStreamSource signals end of stream, which is what
-                // lets the transcoder finalise the file
-                args.Request.Sample = null;
+                this.pendingRequest = args.Request;
+                this.pendingDeferral = args.Request.GetDeferral();
                 return;
             }
 
-            this.pendingRequest = args.Request;
-            this.pendingDeferral = args.Request.GetDeferral();
+            tail = this.TakeTail(out timestamp);
         }
+
+        // after the repeated last frame, a null sample is what lets the transcoder finalise the file
+        this.Deliver(args.Request, null, tail, timestamp);
     }
 
 
@@ -314,6 +362,9 @@ class WindowsScreenRecording : AbstractScreenRecording
         MediaStreamSourceSampleRequest? request;
         MediaStreamSourceSampleRequestDeferral? deferral;
 
+        IDirect3DSurface? tail = null;
+        TimeSpan timestamp = TimeSpan.Zero;
+
         lock (this.gate)
         {
             this.ended = true;
@@ -321,13 +372,15 @@ class WindowsScreenRecording : AbstractScreenRecording
             deferral = this.pendingDeferral;
             this.pendingRequest = null;
             this.pendingDeferral = null;
+
+            if (request != null)
+                tail = this.TakeTail(out timestamp);
         }
 
-        // a request parked when the stop arrived must be released, or the transcoder waits forever
+        // a request parked when the stop arrived must be released, or the transcoder waits forever -
+        // with the last frame repeated at the stop time, then end of stream on the next request
         if (request != null)
-            request.Sample = null;
-
-        deferral?.Complete();
+            this.Deliver(request, deferral, tail, timestamp);
 
         try
         {
@@ -343,6 +396,12 @@ class WindowsScreenRecording : AbstractScreenRecording
 
     void Teardown()
     {
+        lock (this.gate)
+        {
+            this.lastFrame?.Dispose();
+            this.lastFrame = null;
+        }
+
         if (this.framePool != null)
         {
             this.framePool.FrameArrived -= this.OnFrameArrived;

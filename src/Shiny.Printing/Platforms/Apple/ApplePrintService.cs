@@ -59,11 +59,15 @@ public sealed class ApplePrintService : IPrintService
                         tcs.TrySetResult(completed ? PrintResult.Completed() : PrintResult.Cancelled());
                 }
 
+                // UIKit never calls the completion when it refuses to start (a sheet already showing, content it
+                // cannot print), so a false here has to complete the task or the caller waits forever
                 var silentPrinter = ResolveSilentPrinter(job.Options);
-                if (silentPrinter != null)
-                    controller.PrintToPrinter(silentPrinter, Completion);
-                else
-                    controller.Present(true, Completion);
+                var started = silentPrinter != null
+                    ? controller.PrintToPrinter(silentPrinter, Completion)
+                    : controller.Present(true, Completion);
+
+                if (!started)
+                    tcs.TrySetResult(PrintResult.Failed("The print sheet could not be shown - another print is already in progress or the content is not printable"));
             }
             catch (OperationCanceledException)
             {

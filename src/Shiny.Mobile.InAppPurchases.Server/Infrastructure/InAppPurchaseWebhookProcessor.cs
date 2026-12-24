@@ -203,7 +203,9 @@ sealed class InAppPurchaseWebhookProcessor(
             }
         }
 
-        await deduplicator.MarkProcessedAsync(purchaseEvent.Platform, purchaseEvent.NotificationId, ct);
+        // every handler has committed - the mark must be recorded even if the store drops the connection now,
+        // or its retry runs every handler again
+        await deduplicator.MarkProcessedAsync(purchaseEvent.Platform, purchaseEvent.NotificationId, CancellationToken.None);
         logger.LogInformation(
             "Processed {Platform} {RawType} notification {NotificationId} for product {ProductId}",
             purchaseEvent.Platform,
