@@ -518,10 +518,7 @@ sealed class MulticastSocketSet(MulticastEndpoint endpoint, ILogger logger) : ID
         List<V4Membership> v4;
         List<int> v6;
         lock (this.joinLock)
-        {
-            v4 = this.joinedV4.Where(x => onlyInterface == null || x.InterfaceIndex == onlyInterface).ToList();
-            v6 = this.joinedV6.Where(x => onlyInterface == null || x == onlyInterface).ToList();
-        }
+            (v4, v6) = SelectInterfaces(this.joinedV4, this.joinedV6, onlyInterface);
 
         if (!await this.TryEnterSend(ct).ConfigureAwait(false))
             return;
@@ -552,6 +549,28 @@ sealed class MulticastSocketSet(MulticastEndpoint endpoint, ILogger logger) : ID
         {
             this.sendLock.Release();
         }
+    }
+
+
+    /// <summary>
+    /// The memberships to send on: every one, or only those on <paramref name="onlyInterface"/>. An
+    /// interface we have not joined (one that just came up and is not rejoined yet, a loopback index
+    /// the platform tagged a datagram with, one filtered out as unusable) falls back to every
+    /// interface - an answer on too many links beats no answer at all.
+    /// </summary>
+    internal static (List<V4Membership> V4, List<int> V6) SelectInterfaces(
+        IReadOnlyList<V4Membership> joinedV4,
+        IReadOnlyList<int> joinedV6,
+        int? onlyInterface
+    )
+    {
+        var v4 = joinedV4.Where(x => onlyInterface == null || x.InterfaceIndex == onlyInterface).ToList();
+        var v6 = joinedV6.Where(x => onlyInterface == null || x == onlyInterface).ToList();
+
+        if (onlyInterface != null && v4.Count == 0 && v6.Count == 0)
+            return (joinedV4.ToList(), joinedV6.ToList());
+
+        return (v4, v6);
     }
 
 

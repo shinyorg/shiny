@@ -52,12 +52,22 @@ sealed class MdnsBrowseSession(
     /// <summary>The most addresses kept for one host - real hosts have a handful.</summary>
     internal const int MaxAddressesPerHost = 32;
 
+    /// <summary>
+    /// The most hosts whose addresses are kept while no cached SRV points at them - an address
+    /// announcement that arrived before the SRV, or a host whose SRV just went away. Each is only
+    /// held for <see cref="MdnsBrowseConfig.ResolveTimeout"/>.
+    /// </summary>
+    internal const int MaxPendingHosts = 32;
+
     readonly Lock sync = new();
     readonly Dictionary<DnsName, InstanceState> instances = new();
     readonly Dictionary<DnsName, CachedRecord<SrvRecord>> srvRecords = new();
     readonly Dictionary<DnsName, CachedRecord<TxtRecord>> txtRecords = new();
     readonly TimeProvider clock = timeProvider ?? TimeProvider.System;
     readonly Dictionary<DnsName, Dictionary<IPAddress, DateTimeOffset>> addressRecords = new();
+
+    // hosts in addressRecords that no cached SRV targets, and when they are dropped unless one does
+    readonly Dictionary<DnsName, DateTimeOffset> pendingHosts = new();
 
     readonly DnsName typeName = DnsName.ForServiceType(serviceType.Application, serviceType.Protocol, serviceType.Domain);
     readonly Channel<MdnsBrowseResult> channel = Channel.CreateUnbounded<MdnsBrowseResult>(
@@ -239,7 +249,8 @@ sealed class MdnsBrowseSession(
                 touched.Add(txt.Name);
                 break;
 
-            // only the hosts our instances' SRV records point at - not every A/AAAA on the link
+            // the hosts our instances' SRV records point at - and, briefly and in small numbers, hosts
+            // no SRV points at yet, since some responders send the addresses in an earlier packet
             case AddressRecord address:
                 var owners = this.srvRecords
                     .Where(x => x.Value.Record.Target.Equals(address.Name))
@@ -250,6 +261,15 @@ sealed class MdnsBrowseSession(
                 {
                     this.ApplyAddress(address, now);
                     touched.UnionWith(owners);
+                }
+                else if (this.addressRecords.ContainsKey(address.Name))
+                {
+                    this.ApplyAddress(address, now);
+                }
+                else if (!address.IsGoodbye && this.pendingHosts.Count < MaxPendingHosts)
+                {
+                    this.pendingHosts[address.Name] = now + config.ResolveTimeout;
+                    this.ApplyAddress(address, now);
                 }
                 break;
         }
@@ -265,8 +285,16 @@ sealed class MdnsBrowseSession(
     {
         if (ptr.IsGoodbye)
         {
-            if (this.instances.Remove(ptr.Target, out var removed) && removed.Emitted)
-                this.Enqueue(new MdnsBrowseResult(MdnsBrowseStatus.Lost, this.BuildMinimal(removed)));
+            if (this.instances.Remove(ptr.Target, out var removed))
+            {
+                // the same clean-up as a PTR that aged out - left behind, the SRV/TXT would outlive the
+                // instance for their whole TTL, and come back as its details if it returns PTR-only
+                this.srvRecords.Remove(ptr.Target);
+                this.txtRecords.Remove(ptr.Target);
+
+                if (removed.Emitted)
+                    this.Enqueue(new MdnsBrowseResult(MdnsBrowseStatus.Lost, this.BuildMinimal(removed)));
+            }
 
             return;
         }
@@ -362,6 +390,8 @@ sealed class MdnsBrowseSession(
                 touched.Add(state.FullName);
             }
 
+            this.SweepUnownedHosts(now);
+
             // time alone can only move an instance that is still waiting on its resolve deadline or
             // on a hold - the rest only change when a packet or an expiry touches them
             var candidates = this.instances.Values
@@ -369,6 +399,47 @@ sealed class MdnsBrowseSession(
                 .ToList();
 
             this.Emit(now, candidates);
+        }
+    }
+
+
+    /// <summary>
+    /// Addresses only stay cached while an SRV points at their host. A host nobody points at (its
+    /// addresses came first, or its SRV went away) is kept for one resolve window, a bounded number
+    /// at a time, then dropped. Callers must hold <see cref="sync"/>.
+    /// </summary>
+    void SweepUnownedHosts(DateTimeOffset now)
+    {
+        var targets = this.srvRecords.Values.Select(x => x.Record.Target).ToHashSet();
+
+        // adopted by an SRV, or its addresses all expired
+        var settled = this.pendingHosts.Keys
+            .Where(x => targets.Contains(x) || !this.addressRecords.ContainsKey(x))
+            .ToList();
+
+        foreach (var host in settled)
+            this.pendingHosts.Remove(host);
+
+        var unowned = this.addressRecords.Keys.Where(x => !targets.Contains(x)).ToList();
+        foreach (var host in unowned)
+        {
+            if (this.pendingHosts.TryGetValue(host, out var dropAt))
+            {
+                if (dropAt <= now)
+                {
+                    this.pendingHosts.Remove(host);
+                    this.addressRecords.Remove(host);
+                }
+            }
+            else if (this.pendingHosts.Count < MaxPendingHosts)
+            {
+                // its SRV just went away - a returning SRV for the same host finds the addresses still here
+                this.pendingHosts[host] = now + config.ResolveTimeout;
+            }
+            else
+            {
+                this.addressRecords.Remove(host);
+            }
         }
     }
 

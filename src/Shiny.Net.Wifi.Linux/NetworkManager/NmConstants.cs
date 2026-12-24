@@ -24,6 +24,15 @@ internal static class NmConstants
     /// <summary>NM_DEVICE_STATE_ACTIVATED</summary>
     public const uint DeviceStateActivated = 100;
 
+    /// <summary>NM_ACTIVE_CONNECTION_STATE_ACTIVATED</summary>
+    public const uint ActiveConnectionActivated = 2;
+
+    /// <summary>NM_ACTIVE_CONNECTION_STATE_DEACTIVATING</summary>
+    public const uint ActiveConnectionDeactivating = 3;
+
+    /// <summary>NM_ACTIVE_CONNECTION_STATE_DEACTIVATED</summary>
+    public const uint ActiveConnectionDeactivated = 4;
+
     /// <summary>The "no object" object path NetworkManager uses in place of null.</summary>
     public const string NullPath = "/";
 }

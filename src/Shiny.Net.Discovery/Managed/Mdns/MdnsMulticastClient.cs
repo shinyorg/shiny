@@ -92,6 +92,17 @@ sealed class MdnsMulticastClient : IDisposable
     }
 
 
+    /// <summary>True while any publication still advertises the host name's address records.</summary>
+    public bool HasHostRecordUsers
+    {
+        get
+        {
+            lock (this.hostLock)
+                return this.hostRecordUsers > 0;
+        }
+    }
+
+
     /// <inheritdoc cref="MulticastSocketSet.Acquire"/>
     public IDisposable Acquire() => this.sockets.Acquire();
 

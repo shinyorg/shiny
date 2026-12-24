@@ -416,7 +416,10 @@ if (wifi.Capabilities.HasFlag(WifiCapabilities.HotspotClients))
   throws - it has no client list and blocked the ARP table apps used to read in Android 10.
 - **Android's hotspot is local-only**: clients reach the device but get no internet. Windows shares
   the machine's existing internet connection, and fails if there is none to share. Linux runs
-  NetworkManager AP mode with DHCP and NAT.
+  NetworkManager AP mode with DHCP and NAT. On Linux `Start` returns only once NetworkManager reports
+  the access point activated (up to 30 s), and throws `WifiException` when it fails to come up - an
+  adapter without AP mode, a driver or polkit failure. An access point NetworkManager tears down
+  later ends the session: `IsRunning` turns false and `IWifiHotspot.Changed` fires with null.
 - **Raising a hotspot usually takes the radio out of station mode**, dropping the device off any
   network it was joined to.
 

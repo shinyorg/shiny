@@ -85,6 +85,37 @@ public class ManagedPublicationTests : IDisposable
 
 
     [Fact]
+    public void ALegacyQueryFromOffLinkIsIgnored()
+    {
+        static bool OnLink(IPAddress x) => x.Equals(Lan);
+        var offLink = IPAddress.Parse("203.0.113.9");
+
+        Assert.True(ManagedPublication.AcceptsQueryFrom(new IPEndPoint(Lan, 54321), OnLink));
+        Assert.False(ManagedPublication.AcceptsQueryFrom(new IPEndPoint(offLink, 54321), OnLink));
+
+        // from 5353 the answer is multicast, which never leaves the link
+        Assert.True(ManagedPublication.AcceptsQueryFrom(new IPEndPoint(offLink, 5353), OnLink));
+    }
+
+
+    [Fact]
+    public void TheHostRecordsAreInUseWhileAnyPublicationHoldsThem()
+    {
+        var first = this.Create("One");
+        Assert.False(this.client.HasHostRecordUsers);
+        first.MarkClaimed();
+        Assert.True(this.client.HasHostRecordUsers);
+
+        // released, then another publication claims the host before the goodbye is built
+        this.client.ReleaseHostRecordUser();
+        this.Create("Two").MarkClaimed();
+
+        var goodbye = first.BuildGoodbye(!this.client.HasHostRecordUsers, [Lan])!;
+        Assert.DoesNotContain(goodbye.Answers, x => x is AddressRecord);
+    }
+
+
+    [Fact]
     public void ALegacyAnswerIsAConventionalDnsAnswer()
     {
         var query = DnsMessage.CreateQuery(0x1234);

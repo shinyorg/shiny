@@ -3,6 +3,7 @@ using System.Net.Sockets;
 using Microsoft.Extensions.Logging;
 using Shiny.Net.Discovery.Internals;
 using Shiny.Net.Discovery.Managed.Dns;
+using Shiny.Net.Discovery.Managed.Multicast;
 // .NET 11 added System.Net.PtrRecord/SrvRecord/TxtRecord/AddressRecord - these names mean the mDNS wire records
 using AddressRecord = Shiny.Net.Discovery.Managed.Dns.AddressRecord;
 using PtrRecord = Shiny.Net.Discovery.Managed.Dns.PtrRecord;
@@ -250,6 +251,15 @@ sealed class ManagedPublication : IMdnsPublication
         if (!wantsType && !wantsInstance && !wantsHost)
             return;
 
+        // RFC 6762 section 11 - a legacy query is answered unicast, so answering one from off-link
+        // (the socket takes plain unicast on 5353 from anywhere, with any source it claims) would make
+        // this responder a reflector and leak its names and addresses off the link
+        if (!AcceptsQueryFrom(from, LocalNetworkGuard.IsOnLocalNetwork))
+        {
+            this.logger.LogDebug("Ignoring a legacy mDNS query from {From}, which is not on a local network", from);
+            return;
+        }
+
         // The QU (unicast response) bit is deliberately ignored. Probes set it, but every mDNS
         // socket on the machine binds 5353 with SO_REUSEPORT, and the kernel hands a unicast
         // datagram for a reused port to exactly one of those sockets - which may not be the
@@ -303,6 +313,15 @@ sealed class ManagedPublication : IMdnsPublication
 
     /// <summary>A querier on a port other than 5353 is a legacy resolver that needs a unicast answer.</summary>
     internal static bool IsLegacyQuery(IPEndPoint from) => from.Port != MdnsConstants.Port;
+
+
+    /// <summary>
+    /// False for a legacy (unicast-answered) query from a source that is not on one of our links -
+    /// the same check SSDP and WS-Discovery make before answering unicast. A query from 5353 is
+    /// answered by multicast, which never leaves the link, so it is always accepted.
+    /// </summary>
+    internal static bool AcceptsQueryFrom(IPEndPoint from, Func<IPAddress, bool> isOnLocalNetwork)
+        => !IsLegacyQuery(from) || isOnLocalNetwork(from.Address);
 
 
     /// <summary>
@@ -439,9 +458,12 @@ sealed class ManagedPublication : IMdnsPublication
         {
             if (this.claimed)
             {
-                // decided once, so both copies of the goodbye agree
-                var lastHostUser = this.client.ReleaseHostRecordUser();
-                DnsMessage Goodbye(int index) => this.BuildGoodbye(lastHostUser, this.client.GetInterfaceAddresses(index))!;
+                this.client.ReleaseHostRecordUser();
+
+                // asked again as each goodbye is built (under the send lock): a publication that claimed
+                // the host's records after we let go announces them, and our goodbye must not withdraw
+                // them after that announcement went out
+                DnsMessage Goodbye(int index) => this.BuildGoodbye(!this.client.HasHostRecordUsers, this.client.GetInterfaceAddresses(index))!;
 
                 // RFC 6762 section 10.1 - a goodbye is sent twice
                 await this.client.SendPerInterface(Goodbye, null, CancellationToken.None).ConfigureAwait(false);
