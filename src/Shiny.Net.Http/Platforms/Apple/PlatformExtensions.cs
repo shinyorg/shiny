@@ -2,6 +2,8 @@
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Security.Cryptography;
+using System.Text;
 using Foundation;
 
 namespace Shiny.Net.Http;
@@ -131,13 +133,18 @@ static class PlatformExtensions
     //};
 
 
+    /// <summary>
+    /// The temporary body file of an upload (a multipart body, a tus chunk) - one per transfer, in the app's cache
+    /// folder. Named after the transfer identifier rather than the source file: two transfers of the same file must
+    /// not share it, and the source file's folder may be read-only. Deterministic, so the file can be found again
+    /// to delete it.
+    /// </summary>
     public static string GetUploadTempFilePath(this IPlatform platform, HttpTransferRequest request)
-        => GetUploadTempFilePath(platform, request.LocalFilePath);
-
-
-    static string GetUploadTempFilePath(IPlatform platform, string fileName)
     {
-        var tempPath = Path.Combine(platform.Cache.FullName, fileName + ".tmp");
-        return tempPath;
+        var dir = Path.Combine(platform.Cache.FullName, "shiny-transfers");
+        Directory.CreateDirectory(dir);
+
+        var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(request.Identifier)));
+        return Path.Combine(dir, hash + ".upload.tmp");
     }
 }

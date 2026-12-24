@@ -31,13 +31,12 @@ public class ShinyUserInitiatedJobService : JobService
     /// <inheritdoc />
     public override bool OnStopJob(JobParameters? @params)
     {
-        if (@params != null && AndroidUserInitiatedJobs.Runs.TryGetValue(@params.JobId, out var run))
-        {
-            var reason = System.OperatingSystem.IsAndroidVersionAtLeast(31) ? (int)@params.StopReason : 0;
-            run.Stop(reason);
-        }
+        if (@params == null || !AndroidUserInitiatedJobs.Runs.TryGetValue(@params.JobId, out var run))
+            return false;
 
-        // never rescheduled - the caller awaiting the run gets the cancellation instead
-        return false;
+        // rescheduled only when a job that needs a network lost it - the run keeps going and is picked back up in
+        // OnStartJob; any other stop cancels it and the caller awaiting the run gets the cancellation
+        var reason = System.OperatingSystem.IsAndroidVersionAtLeast(31) ? (int)@params.StopReason : 0;
+        return run.Stop(reason);
     }
 }

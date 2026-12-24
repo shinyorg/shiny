@@ -206,6 +206,10 @@ static class AppleUserInitiatedJobs
         finally
         {
             pending.TryRemove(new(identifier, entry));
+
+            // a refused submission never launches, so Launch never disposes it - left registered, a later cancel of
+            // the caller's token would withdraw a retry submitted under the same identifier
+            entry.ReleaseCaller();
         }
     }
 
@@ -266,12 +270,17 @@ static class AppleUserInitiatedJobs
             this.logger = logger;
             this.callerToken = callerToken;
 
-            // cancelled before iOS launched it (a queued request) - withdraw it
+            // cancelled before iOS launched it (a queued request) - withdraw it, but only while this run is still
+            // the one submitted under the identifier
             this.callerRegistration = callerToken.Register(() =>
             {
-                if (Volatile.Read(ref this.launched) == 0)
+                var identifier = IdentifierPrefix + request.Identifier;
+                if (Volatile.Read(ref this.launched) == 0 &&
+                    !this.completion.Task.IsCompleted &&
+                    pending.TryGetValue(identifier, out var current) &&
+                    ReferenceEquals(current, this))
                 {
-                    BGTaskScheduler.Shared.Cancel(IdentifierPrefix + request.Identifier);
+                    BGTaskScheduler.Shared.Cancel(identifier);
                     this.completion.TrySetCanceled(callerToken);
                 }
             });
@@ -279,6 +288,10 @@ static class AppleUserInitiatedJobs
 
 
         public Task Completion => this.completion.Task;
+
+
+        /// <summary>Stops watching the caller's token - once the run is over or its submission was refused.</summary>
+        public void ReleaseCaller() => this.callerRegistration.Dispose();
 
 
         [System.Runtime.Versioning.SupportedOSPlatform("ios26.0")]
@@ -303,12 +316,22 @@ static class AppleUserInitiatedJobs
             var context = new ContinuedProcessingContext(this.request, task);
             task.ExpirationHandler = () =>
             {
-                // the user stopped it from the system UI, or iOS needs the resources back - iOS doesn't say which,
-                // and with progress flowing it is almost always the user
-                this.logger.LogInformation("User-initiated job '{Identifier}' expired", this.request.Identifier);
+                // The user stopped it from the system UI, or iOS took it back - iOS doesn't say which. iOS also
+                // expires a task whose progress stops moving (a paused transfer, a download with no length), so
+                // the stop counts as the user's only when progress advanced within UserStopProgressWindow: the
+                // system doesn't end a task that is visibly progressing except under heavy resource pressure. When
+                // unsure it is NOT a user stop, so the job keeps its work for later rather than abandoning it.
+                var byUser = context.HasProgressedWithin(UserInitiatedJobContext.UserStopProgressWindow);
+                this.logger.LogInformation(
+                    "User-initiated job '{Identifier}' expired - {Reason}",
+                    this.request.Identifier,
+                    byUser ? "progress was advancing, treated as stopped by the user" : "no recent progress, treated as the system ending it"
+                );
                 if (Volatile.Read(ref completed) == 0)
                 {
-                    context.MarkStoppedByUser();
+                    if (byUser)
+                        context.MarkStoppedByUser();
+
                     try
                     {
                         cancelSrc.Cancel();

@@ -78,9 +78,7 @@ sealed class AndroidUserInitiatedJobs(AndroidPlatform platform, ILogger logger)
 
         try
         {
-            var info = this.BuildJobInfo(jobId, request);
-            if (scheduler.Schedule(info) != JobScheduler.ResultSuccess)
-                throw new InvalidOperationException($"Android refused user-initiated job '{request.Identifier}' - it must be started while the app is visible");
+            this.Schedule(scheduler, jobId, request);
 
             logger.LogDebug("Scheduled user-initiated job '{Identifier}' ({JobId})", request.Identifier, jobId);
             using var withdraw = cancelToken.Register(() =>
@@ -94,14 +92,47 @@ sealed class AndroidUserInitiatedJobs(AndroidPlatform platform, ILogger logger)
             });
             await entry.Completion.ConfigureAwait(false);
         }
+        finally
+        {
+            Runs.TryRemove(jobId, out _);
+
+            // finished while JobScheduler held it for a reschedule (it was stopped for lost connectivity) - nothing
+            // will take it when it restarts, so withdraw it
+            if (entry.IsSuspended)
+                TryCancel(scheduler, jobId);
+
+            entry.ReleaseIfNotStarted();
+        }
+    }
+
+
+    void Schedule(JobScheduler scheduler, int jobId, UserInitiatedJobRequest request)
+    {
+        int result;
+        try
+        {
+            result = scheduler.Schedule(this.BuildJobInfo(jobId, request));
+        }
         catch (Java.Lang.Exception ex)
         {
             // IllegalArgumentException / IllegalStateException from JobScheduler: a refused submission
             throw new InvalidOperationException($"Android refused user-initiated job '{request.Identifier}': {ex.Message}", ex);
         }
-        finally
+
+        if (result != JobScheduler.ResultSuccess)
+            throw new InvalidOperationException($"Android refused user-initiated job '{request.Identifier}' - it must be started while the app is visible");
+    }
+
+
+    void TryCancel(JobScheduler scheduler, int jobId)
+    {
+        try
         {
-            Runs.TryRemove(jobId, out _);
+            scheduler.Cancel(jobId);
+        }
+        catch (Exception ex)
+        {
+            logger.LogDebug(ex, "Could not withdraw user-initiated job {JobId}", jobId);
         }
     }
 
@@ -150,16 +181,15 @@ sealed class AndroidUserInitiatedJobs(AndroidPlatform platform, ILogger logger)
         Runs[jobId] = entry;
         try
         {
-            ShinyUserInitiatedJobForegroundService.Track(entry);
-            platform.StartService(typeof(ShinyUserInitiatedJobForegroundService), false);
+            ShinyUserInitiatedJobForegroundService.TrackAndStart(entry, platform);
             entry.StartInForegroundService();
             await entry.Completion.ConfigureAwait(false);
         }
         finally
         {
             Runs.TryRemove(jobId, out _);
-            if (ShinyUserInitiatedJobForegroundService.Untrack(entry))
-                platform.StopService(typeof(ShinyUserInitiatedJobForegroundService));
+            ShinyUserInitiatedJobForegroundService.UntrackAndStop(entry, platform);
+            entry.ReleaseIfNotStarted();
         }
     }
 }
@@ -176,6 +206,11 @@ sealed class UserInitiatedRun
     readonly ILogger logger;
     readonly CancellationTokenSource cancelSrc;
     readonly TaskCompletionSource completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    readonly object jobSync = new();
+    JobService? jobService;
+    JobParameters? jobParameters;
+    bool suspended;
+    bool finished;
     int started;
 
 
@@ -213,21 +248,101 @@ sealed class UserInitiatedRun
     public void SetCanceled() => this.completion.TrySetCanceled();
 
 
-    /// <summary>JobScheduler started the job - post the notification at once (Android requires it within seconds), then run.</summary>
+    /// <summary>True while JobScheduler holds the job for a reschedule - stopped for lost connectivity, the run still going.</summary>
+    public bool IsSuspended
+    {
+        get
+        {
+            lock (this.jobSync)
+                return this.suspended;
+        }
+    }
+
+
+    /// <summary>
+    /// Disposes the run's cancellation source when the run never started (refused, withdrawn, or a failed
+    /// foreground-service start) - a started run disposes it itself. Also stops a late start.
+    /// </summary>
+    public void ReleaseIfNotStarted()
+    {
+        if (Interlocked.Exchange(ref this.started, 1) == 0)
+            this.cancelSrc.Dispose();
+    }
+
+
+    /// <summary>
+    /// JobScheduler started the job - post the notification at once (Android requires it within seconds), then run.
+    /// A job it restarts after a connectivity stop picks the run that is still going back up.
+    /// </summary>
     public bool StartInJobService(JobService service, JobParameters parameters)
     {
-        if (Interlocked.Exchange(ref this.started, 1) == 1 || this.completion.Task.IsCompleted)
+        if (this.completion.Task.IsCompleted)
             return false;
 
+        if (Interlocked.Exchange(ref this.started, 1) == 1)
+        {
+            lock (this.jobSync)
+            {
+                if (!this.suspended || this.finished)
+                    return false;
+
+                this.suspended = false;
+                this.AttachJob(service, parameters);
+            }
+            this.logger.LogInformation("User-initiated job '{Identifier}' was restarted by Android", this.Request.Identifier);
+            this.PostCurrent();
+            return true;
+        }
+
+        lock (this.jobSync)
+            this.AttachJob(service, parameters);
+
+        this.PostCurrent();
+        this.Execute(this.OnJobServiceRunFinished);
+        return true;
+    }
+
+
+    // callers hold jobSync
+    void AttachJob(JobService service, JobParameters parameters)
+    {
+        this.jobService = service;
+        this.jobParameters = parameters;
         this.Post = notification =>
         {
             if (OperatingSystem.IsAndroidVersionAtLeast(34))
                 service.SetNotification(parameters, this.NotificationId, notification, JobEndNotificationPolicy.Remove);
         };
-        this.Post(this.BuildNotification(ongoing: true));
+    }
 
-        this.Execute(() => service.JobFinished(parameters, false));
-        return true;
+
+    void PostCurrent()
+    {
+        try
+        {
+            this.Post?.Invoke(this.BuildNotification(ongoing: true));
+        }
+        catch (Exception ex)
+        {
+            this.logger.LogDebug(ex, "Failed to post the notification of user-initiated job '{Identifier}'", this.Request.Identifier);
+        }
+    }
+
+
+    void OnJobServiceRunFinished()
+    {
+        JobService? service;
+        JobParameters? parameters;
+        lock (this.jobSync)
+        {
+            this.finished = true;
+            service = this.suspended ? null : this.jobService;
+            parameters = this.jobParameters;
+        }
+
+        // while suspended JobScheduler isn't running the job - the caller withdraws the pending reschedule
+        if (service != null && parameters != null)
+            service.JobFinished(parameters, false);
     }
 
 
@@ -241,11 +356,33 @@ sealed class UserInitiatedRun
     }
 
 
-    /// <summary>JobScheduler stopped the job (user stop from Task Manager, constraints lost, quota) - cancel the work.</summary>
-    public void Stop(int stopReason)
+    /// <summary>
+    /// JobScheduler stopped the job (user stop from Task Manager, constraints lost, quota). A job that needs a network
+    /// and lost it is kept running and rescheduled - JobScheduler starts it again once the network is back, and the
+    /// work (a transfer waits out the outage itself) carries on. Any other stop cancels the work.
+    /// </summary>
+    /// <returns>True to have JobScheduler reschedule the job (the onStopJob return value).</returns>
+    public bool Stop(int stopReason)
     {
         this.logger.LogInformation("User-initiated job '{Identifier}' was stopped by Android (reason {Reason})", this.Request.Identifier, stopReason);
-        if (stopReason == (int)Android.App.Job.StopReason.User)
+
+        // stop reasons exist from Android 12 (API 31) - the job service passes 0 below that
+        if (this.Request.RequiresNetwork && OperatingSystem.IsAndroidVersionAtLeast(31) && stopReason == (int)Android.App.Job.StopReason.ConstraintConnectivity)
+        {
+            lock (this.jobSync)
+            {
+                if (!this.finished)
+                {
+                    this.suspended = true;
+                    this.Post = null; // the stopped job's parameters can't take notifications any more
+                    this.logger.LogInformation("User-initiated job '{Identifier}' lost its network - waiting for Android to restart it", this.Request.Identifier);
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        if (OperatingSystem.IsAndroidVersionAtLeast(31) && stopReason == (int)Android.App.Job.StopReason.User)
             this.Context.MarkStoppedByUser();
 
         try
@@ -253,6 +390,7 @@ sealed class UserInitiatedRun
             this.cancelSrc.Cancel();
         }
         catch (ObjectDisposedException) { }
+        return false;
     }
 
 

@@ -497,7 +497,13 @@ public partial class HttpTransferManager(
         if (handler != null)
         {
             this.backgroundEventsFinished = false;
-            handler.Invoke();
+
+            // UIKit requires the handleEventsForBackgroundURLSession completion handler on the main thread - this
+            // runs on the session's delegate queue or after an awaited delegate call
+            if (NSThread.IsMain)
+                handler.Invoke();
+            else
+                CoreFoundation.DispatchQueue.MainQueue.DispatchAsync(handler);
         }
     }
 }

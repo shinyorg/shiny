@@ -25,26 +25,32 @@ public class ShinyUserInitiatedJobForegroundService : ShinyAndroidForegroundServ
     static ShinyUserInitiatedJobForegroundService? current;
 
 
-    internal static void Track(UserInitiatedRun run)
+    // Tracking and the service start/stop intent go out under one lock: otherwise a run finishing could see no run
+    // left and send its stop after another run's start, stopping the service while that run is still going.
+    internal static void TrackAndStart(UserInitiatedRun run, AndroidPlatform platform)
     {
         lock (sync)
         {
             runs.Add(run);
             latest = run;
+            platform.StartService(typeof(ShinyUserInitiatedJobForegroundService), false);
         }
     }
 
 
-    /// <returns>True when no run is left, so the service should stop.</returns>
-    internal static bool Untrack(UserInitiatedRun run)
+    /// <summary>Stops tracking the run, and stops the service when no run is left.</summary>
+    internal static void UntrackAndStop(UserInitiatedRun run, AndroidPlatform platform)
     {
         lock (sync)
         {
-            runs.Remove(run);
+            if (!runs.Remove(run))
+                return;
+
             if (latest == run)
                 latest = runs.LastOrDefault();
 
-            return runs.Count == 0;
+            if (runs.Count == 0)
+                platform.StopService(typeof(ShinyUserInitiatedJobForegroundService));
         }
     }
 
