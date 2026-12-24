@@ -31,6 +31,7 @@ internal sealed class RaopStream : IDisposable
     readonly bool pcmBigEndian;
     readonly int framesPerPacket;
     readonly object gate = new();
+    readonly object decodeGate = new();   // the data and control (retransmit) loops both decode - ALAC and Aes keep state
     readonly byte[]?[] slots = new byte[Slots][];
     readonly int[] slotLength = new int[Slots];
     readonly ushort[] slotSeq = new ushort[Slots];
@@ -64,37 +65,41 @@ internal sealed class RaopStream : IDisposable
         this.logger = logger;
         this.output = output;
         this.bufferLatency = bufferLatency;
-        var family = senderAddress.AddressFamily;
-        this.data = Bind(family);
-        this.control = Bind(family);
-        this.timing = Bind(family);
-        if (senderControlPort > 0)
-            this.senderControl = new IPEndPoint(senderAddress, senderControlPort);
 
-        this.Format = new AirPlayAudioFormat(sdp.SampleRate, sdp.Channels, 16);
-        if (sdp.Codec.Equals("AppleLossless", StringComparison.OrdinalIgnoreCase))
-        {
-            var config = sdp.Fmtp != null ? AlacDecoder.ParseFmtp(sdp.Fmtp) : AlacConfig.Default;
-            this.alac = new AlacDecoder(config);
-            this.framesPerPacket = config.FrameLength;
-            this.Format = new AirPlayAudioFormat(config.SampleRate, config.NumChannels, 16);
-        }
-        else if (sdp.Codec.Equals("L16", StringComparison.OrdinalIgnoreCase))
-        {
-            this.pcmBigEndian = true;
-            this.framesPerPacket = 352;
-        }
-        else
-        {
-            throw new AirPlayNotSupportedException($"Unsupported AirPlay codec '{sdp.Codec}'");
-        }
-
+        // validate everything that came off the network before taking any sockets, so a bad ANNOUNCE leaks nothing
+        var (format, alacConfig, framesPerPacket) = sdp.ResolveFormat();
+        this.Format = format;
+        this.framesPerPacket = framesPerPacket;
+        this.pcmBigEndian = alacConfig == null;
+        this.alac = alacConfig == null ? null : new AlacDecoder(alacConfig);
         if (sdp.RsaAesKey != null && sdp.AesIv != null)
         {
+            var aesKey = Raop.AirPortKey.DecryptAesKey(sdp.RsaAesKey);
             this.aes = Aes.Create();
-            this.aes.Key = Raop.AirPortKey.DecryptAesKey(sdp.RsaAesKey);
+            this.aes.Key = aesKey;
             this.iv = sdp.AesIv;
         }
+
+        var family = senderAddress.AddressFamily;
+        UdpClient? data = null;
+        UdpClient? control = null;
+        try
+        {
+            data = Bind(family);
+            control = Bind(family);
+            this.timing = Bind(family);
+        }
+        catch
+        {
+            data?.Dispose();
+            control?.Dispose();
+            this.aes?.Dispose();
+            throw;
+        }
+        this.data = data;
+        this.control = control;
+        if (senderControlPort > 0)
+            this.senderControl = new IPEndPoint(senderAddress, senderControlPort);
 
         if (output == null)
         {
@@ -282,36 +287,43 @@ internal sealed class RaopStream : IDisposable
     {
         try
         {
-            byte[] clear;
-            if (this.aes != null)
-            {
-                clear = payload.ToArray();
-                var encrypted = clear.Length / 16 * 16;
-                if (encrypted > 0)
-                    this.aes.DecryptCbc(clear.AsSpan(0, encrypted), this.iv, clear.AsSpan(0, encrypted), PaddingMode.None);
-            }
-            else
-            {
-                clear = payload.ToArray();
-            }
-
-            if (this.alac != null)
-                return this.alac.Decode(clear, pcm);
-
-            // L16: big-endian to little-endian
-            var count = Math.Min(clear.Length, pcm.Length) & ~1;
-            for (var i = 0; i < count; i += 2)
-            {
-                pcm[i] = this.pcmBigEndian ? clear[i + 1] : clear[i];
-                pcm[i + 1] = this.pcmBigEndian ? clear[i] : clear[i + 1];
-            }
-            return count;
+            lock (this.decodeGate)
+                return this.DecodeCore(payload, pcm);
         }
         catch (Exception ex)
         {
             this.logger.LogDebug(ex, "Dropping an audio packet that would not decode");
             return 0;
         }
+    }
+
+
+    int DecodeCore(ReadOnlySpan<byte> payload, byte[] pcm)
+    {
+        byte[] clear;
+        if (this.aes != null)
+        {
+            clear = payload.ToArray();
+            var encrypted = clear.Length / 16 * 16;
+            if (encrypted > 0)
+                this.aes.DecryptCbc(clear.AsSpan(0, encrypted), this.iv, clear.AsSpan(0, encrypted), PaddingMode.None);
+        }
+        else
+        {
+            clear = payload.ToArray();
+        }
+
+        if (this.alac != null)
+            return this.alac.Decode(clear, pcm);
+
+        // L16: big-endian to little-endian
+        var count = Math.Min(clear.Length, pcm.Length) & ~1;
+        for (var i = 0; i < count; i += 2)
+        {
+            pcm[i] = this.pcmBigEndian ? clear[i + 1] : clear[i];
+            pcm[i + 1] = this.pcmBigEndian ? clear[i] : clear[i + 1];
+        }
+        return count;
     }
 
 
@@ -339,13 +351,14 @@ internal sealed class RaopStream : IDisposable
 
     void PlayoutLoop()
     {
-        var silence = new byte[this.framesPerPacket * this.Format.BytesPerFrame];
-        var frameTime = TimeSpan.FromSeconds(this.framesPerPacket / (double)this.Format.SampleRate);
-        var clock = Stopwatch.StartNew();
-        long emitted = 0;
-
+        // this is a raw thread - anything escaping it takes the whole process down, so everything is inside the try
         try
         {
+            var silence = new byte[this.framesPerPacket * this.Format.BytesPerFrame];
+            var frameTime = TimeSpan.FromSeconds(this.framesPerPacket / (double)this.Format.SampleRate);
+            var clock = Stopwatch.StartNew();
+            long emitted = 0;
+
             while (!this.cts.IsCancellationRequested)
             {
                 byte[]? pcm = null;

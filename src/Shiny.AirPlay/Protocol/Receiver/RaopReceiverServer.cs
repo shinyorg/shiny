@@ -19,6 +19,21 @@ namespace Shiny.AirPlay.Protocol.Receiver;
 /// </summary>
 internal sealed class RaopReceiverServer : IAsyncDisposable
 {
+    /// <summary>Concurrent RTSP connections - one sender streams at a time, the rest are probes and a replacing sender.</summary>
+    internal const int MaxConnections = 16;
+
+    /// <summary>Body cap before a peer has authenticated, when a password is set (an SDP is a few hundred bytes).</summary>
+    internal const int UnauthenticatedMaxBodyBytes = 64 * 1024;
+
+    /// <summary>Body cap otherwise - artwork is the largest thing a sender posts.</summary>
+    internal const int MaxBodyBytes = 4 * 1024 * 1024;
+
+    /// <summary>How long a connection without a playing session may sit idle.</summary>
+    internal static readonly TimeSpan IdleTimeout = TimeSpan.FromSeconds(60);
+
+    /// <summary>How long one request may take to arrive once it has started.</summary>
+    internal static readonly TimeSpan MessageTimeout = TimeSpan.FromSeconds(30);
+
     readonly AirPlayReceiverOptions options;
     readonly IAirPlayPlatform platform;
     readonly IMdnsManager mdns;
@@ -58,7 +73,7 @@ internal sealed class RaopReceiverServer : IAsyncDisposable
         this.listener = new TcpListener(IPAddress.IPv6Any, this.options.Port);
         this.listener.Server.DualMode = true;
         this.listener.Start();
-        _ = this.AcceptLoop(this.cts.Token);
+        _ = new RtspAcceptor(this.listener, MaxConnections, this.HandleConnection, this.logger).Run(this.cts.Token);
 
         this.publication = await this.mdns.Publish(new MdnsServiceRegistration(
             $"{Convert.ToHexString(this.hardwareAddress)}@{this.options.Name}",
@@ -92,36 +107,19 @@ internal sealed class RaopReceiverServer : IAsyncDisposable
     }
 
 
-    async Task AcceptLoop(CancellationToken ct)
-    {
-        try
-        {
-            while (!ct.IsCancellationRequested)
-            {
-                var client = await this.listener!.AcceptTcpClientAsync(ct).ConfigureAwait(false);
-                _ = this.HandleConnection(new RtspConnection(client), ct);
-            }
-        }
-        catch (OperationCanceledException)
-        {
-        }
-        catch (ObjectDisposedException)
-        {
-        }
-        catch (Exception ex)
-        {
-            this.logger.LogWarning(ex, "The AirPlay receiver stopped accepting connections");
-        }
-    }
-
-
     async Task HandleConnection(RtspConnection connection, CancellationToken ct)
     {
         var state = new ConnectionState(connection);
+        state.Authenticated = this.options.Password == null;
         try
         {
             while (!ct.IsCancellationRequested && !state.Closed)
             {
+                // a sender may leave the connection quiet for as long as it streams; anything else gets the idle timeout
+                connection.IdleTimeout = this.IsPlaying(state) ? null : IdleTimeout;
+                connection.MessageTimeout = MessageTimeout;
+                connection.MaxBodyBytes = state.Authenticated ? MaxBodyBytes : UnauthenticatedMaxBodyBytes;
+
                 var request = await connection.Read(ct).ConfigureAwait(false);
                 if (request == null)
                     break;
@@ -154,6 +152,14 @@ internal sealed class RaopReceiverServer : IAsyncDisposable
         public RaopSdp? Sdp { get; set; }
         public IncomingSession? Session { get; set; }
         public bool Closed { get; set; }
+        public bool Authenticated { get; set; }
+    }
+
+
+    bool IsPlaying(ConnectionState state)
+    {
+        lock (this.sessionLock)
+            return state.Session != null && this.current == state.Session;
     }
 
 
@@ -179,6 +185,8 @@ internal sealed class RaopReceiverServer : IAsyncDisposable
             denied.Headers["WWW-Authenticate"] = $"Digest realm=\"raop\", nonce=\"{state.Nonce}\"";
             return denied;
         }
+        if (this.options.Password != null && request.Method != "OPTIONS")
+            state.Authenticated = true;
 
         switch (request.Method)
         {
@@ -240,9 +248,13 @@ internal sealed class RaopReceiverServer : IAsyncDisposable
     RtspMessage Announce(ConnectionState state, RtspMessage request, RtspMessage response)
     {
         var sdp = RaopSdp.Parse(request.BodyText);
-        if (!sdp.Codec.Equals("AppleLossless", StringComparison.OrdinalIgnoreCase) && !sdp.Codec.Equals("L16", StringComparison.OrdinalIgnoreCase))
+        try
         {
-            this.logger.LogInformation("Rejecting a sender offering '{Codec}'", sdp.Codec);
+            sdp.ResolveFormat();
+        }
+        catch (Exception ex) when (ex is AirPlayNotSupportedException or InvalidDataException or FormatException)
+        {
+            this.logger.LogInformation("Rejecting a sender offering '{Codec}' - {Reason}", sdp.Codec, ex.Message);
             return Status(415, "Unsupported Media Type", request);
         }
 
@@ -268,20 +280,32 @@ internal sealed class RaopReceiverServer : IAsyncDisposable
         if (remote.IsIPv4MappedToIPv6)
             remote = remote.MapToIPv4();
 
+        // a second SETUP on the same connection replaces that connection's own stream too
+        var previous = state.Session;
         IncomingSession? replaced;
         IncomingSession session;
         lock (this.sessionLock)
         {
-            replaced = this.current != null && this.current.Connection != state.Connection ? this.current : null;
+            replaced = this.current;
             var output = this.options.Playback == AirPlayPlaybackMode.Automatic ? this.platform.CreateAudioOutput() : null;
-            var stream = new RaopStream(
-                remote,
-                transport.TryGetValue("control_port", out var cp) ? cp : 0,
-                state.Sdp,
-                output,
-                this.options.BufferLatency,
-                this.logger
-            );
+            RaopStream stream;
+            try
+            {
+                stream = new RaopStream(
+                    remote,
+                    transport.TryGetValue("control_port", out var cp) ? cp : 0,
+                    state.Sdp,
+                    output,
+                    this.options.BufferLatency,
+                    this.logger
+                );
+            }
+            catch (Exception ex)
+            {
+                output?.Dispose();
+                this.logger.LogWarning(ex, "Could not set up the AirPlay stream");
+                return Status(ex is AirPlayNotSupportedException or InvalidDataException or FormatException ? 415 : 500, "Stream Setup Failed", request);
+            }
             session = new IncomingSession(
                 state.Connection,
                 stream,
@@ -294,6 +318,9 @@ internal sealed class RaopReceiverServer : IAsyncDisposable
             );
             this.current = session;
         }
+
+        if (previous != null && previous != replaced)
+            this.EndSession(previous);
 
         if (replaced != null)
             this.EndSession(replaced);

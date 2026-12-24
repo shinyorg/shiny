@@ -263,6 +263,10 @@ public class SpeakerHost(IAirPlayReceiver receiver)
 - `session.SendCommand(AirPlayRemoteCommand.Next)` controls the sender when `CanSendCommands` is true (DACP).
 - One receiver per app; `Start` throws if one is running. Dispose the host to stop advertising.
 - `host.Name` may differ from the requested name if the network already had one (mDNS renaming).
+- The receiver accepts ALAC or L16, mono or stereo, 8-192 kHz (ALAC frames up to 4096); anything else is refused
+  with 415. It serves at most 16 connections at once, closes a connection with no playing session after 60 s idle,
+  and caps request bodies (artwork) at 4 MB - 64 KB until the sender authenticates when `Password` is set.
+- A second SETUP from the same sender ends its previous session first (`SessionEnded`, then `SessionStarted`).
 
 ## Common mistakes
 
