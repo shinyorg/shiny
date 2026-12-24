@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using Shiny.Printers;
 using Shiny.Printers.Document;
 using Shiny.Printers.Imaging;
@@ -14,6 +15,12 @@ namespace Shiny.Printing.Rendering;
 /// </summary>
 public sealed class SkiaPrintDocumentRenderer : IPrintDocumentRenderer
 {
+    // one typeface per family and weight for the process. Matching a family through the font manager
+    // on every text run took a fresh native typeface each time and never released it; disposing them
+    // instead isn't safe either, because SkiaSharp hands the same managed wrapper to every caller that
+    // matches the same native typeface (two renders at once would dispose each other's)
+    static readonly ConcurrentDictionary<(string Family, bool Bold), SKTypeface> Typefaces = new();
+
     public byte[] RenderToPdf(PrintDocument document, PrintRenderOptions? options = null)
     {
         ArgumentNullException.ThrowIfNull(document);
@@ -112,6 +119,10 @@ public sealed class SkiaPrintDocumentRenderer : IPrintDocumentRenderer
         SKCanvas? canvas;
         float y;
 
+        // vertical space asked for while no page was open (feeds at the start of the document or
+        // after a cut) - it is applied when the next page begins rather than lost
+        float pending;
+
         public PageLayout(SKDocument doc, PrintRenderOptions opts)
         {
             this.doc = doc;
@@ -127,7 +138,12 @@ public sealed class SkiaPrintDocumentRenderer : IPrintDocumentRenderer
 
             this.canvas = this.doc.BeginPage(this.opts.PageWidth, this.opts.PageHeight);
             this.canvas.Clear(SKColors.White);
-            this.y = this.opts.Margin;
+            this.y = this.opts.Margin + this.pending;
+            this.pending = 0;
+
+            // more leading space than a page holds would only push the content off it
+            if (this.y > this.bottom)
+                this.y = this.opts.Margin;
         }
 
         /// <summary>
@@ -240,6 +256,14 @@ public sealed class SkiaPrintDocumentRenderer : IPrintDocumentRenderer
 
         void Advance(float amount)
         {
+            // no page yet: remember the space instead of opening a page for it, so a trailing feed
+            // still never leaves a blank last page
+            if (this.canvas == null)
+            {
+                this.pending += amount;
+                return;
+            }
+
             this.y += amount;
             if (this.y > this.bottom)
                 this.NewPage();
@@ -247,11 +271,14 @@ public sealed class SkiaPrintDocumentRenderer : IPrintDocumentRenderer
 
         (SKFont Font, SKPaint Paint) CreateFont(TextRun run)
         {
-            var typeface = SKTypeface.FromFamilyName(
-                this.opts.FontFamily,
-                run.Bold ? SKFontStyleWeight.Bold : SKFontStyleWeight.Normal,
-                SKFontStyleWidth.Normal,
-                SKFontStyleSlant.Upright
+            var typeface = Typefaces.GetOrAdd(
+                (this.opts.FontFamily, run.Bold),
+                static key => SKTypeface.FromFamilyName(
+                    key.Family,
+                    key.Bold ? SKFontStyleWeight.Bold : SKFontStyleWeight.Normal,
+                    SKFontStyleWidth.Normal,
+                    SKFontStyleSlant.Upright
+                ) ?? SKTypeface.Default
             );
             var font = new SKFont(typeface, this.opts.FontSize * run.HeightScale)
             {

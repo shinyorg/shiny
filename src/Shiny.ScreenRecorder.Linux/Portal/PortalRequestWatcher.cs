@@ -26,6 +26,11 @@ internal sealed class PortalRequestWatcher : IAsyncDisposable
     readonly object gate = new();
     readonly Dictionary<string, TaskCompletionSource<PortalResponse>> waiters = new();
     readonly Dictionary<string, PortalResponse> early = new();
+    readonly Queue<string> earlyOrder = new();
+
+    // the match rule sees every Request.Response the portal emits, other clients' included, so
+    // unclaimed ones are only held for a short while rather than for the life of the connection
+    const int MaxEarly = 32;
 
     IDisposable? subscription;
 
@@ -80,8 +85,12 @@ internal sealed class PortalRequestWatcher : IAsyncDisposable
         var reader = message.GetBodyReader();
         var code = reader.ReadUInt32();
         var results = reader.ReadDictionaryOfStringToVariantValue();
-        var response = new PortalResponse(code, results);
+        this.Deliver(path, new PortalResponse(code, results));
+    }
 
+
+    internal void Deliver(string path, PortalResponse response)
+    {
         lock (this.gate)
         {
             if (this.waiters.Remove(path, out var waiter))
@@ -91,7 +100,16 @@ internal sealed class PortalRequestWatcher : IAsyncDisposable
             }
 
             // nobody has asked for this path yet - the method reply naming it is still in flight
-            this.early[path] = response;
+            if (this.early.TryAdd(path, response))
+            {
+                this.earlyOrder.Enqueue(path);
+                while (this.earlyOrder.Count > MaxEarly)
+                    this.early.Remove(this.earlyOrder.Dequeue());
+            }
+            else
+            {
+                this.early[path] = response;
+            }
         }
     }
 
@@ -107,7 +125,42 @@ internal sealed class PortalRequestWatcher : IAsyncDisposable
             var tcs = new TaskCompletionSource<PortalResponse>(TaskCreationOptions.RunContinuationsAsynchronously);
             this.waiters[requestPath] = tcs;
 
-            return tcs.Task.WaitAsync(ct);
+            if (!ct.CanBeCanceled)
+                return tcs.Task;
+
+            // a cancelled wait (the user never answered the dialog) takes its waiter out with it -
+            // otherwise it stayed registered for the life of the connection
+            var registration = ct.Register(() => this.Abandon(requestPath, tcs, ct));
+            _ = tcs.Task.ContinueWith(
+                static (_, state) => ((CancellationTokenRegistration)state!).Dispose(),
+                registration,
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default
+            );
+
+            return tcs.Task;
+        }
+    }
+
+
+    void Abandon(string requestPath, TaskCompletionSource<PortalResponse> tcs, CancellationToken ct)
+    {
+        lock (this.gate)
+        {
+            if (this.waiters.TryGetValue(requestPath, out var current) && ReferenceEquals(current, tcs))
+                this.waiters.Remove(requestPath);
+        }
+        tcs.TrySetCanceled(ct);
+    }
+
+
+    internal int PendingCount
+    {
+        get
+        {
+            lock (this.gate)
+                return this.waiters.Count + this.early.Count;
         }
     }
 
@@ -124,6 +177,7 @@ internal sealed class PortalRequestWatcher : IAsyncDisposable
 
             this.waiters.Clear();
             this.early.Clear();
+            this.earlyOrder.Clear();
         }
 
         return ValueTask.CompletedTask;

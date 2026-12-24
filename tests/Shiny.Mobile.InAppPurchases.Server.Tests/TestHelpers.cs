@@ -313,19 +313,22 @@ public sealed class RecordingState
     public ConcurrentQueue<PurchaseEvent> Events { get; } = new();
     public int Attempts;
     public int FailuresRemaining;
+    public TimeSpan HandlerDelay;
 }
 
 
 public sealed class RecordingHandler(RecordingState state) : IPurchaseEventHandler
 {
-    public Task HandleAsync(PurchaseEvent purchaseEvent, CancellationToken cancellationToken)
+    public async Task HandleAsync(PurchaseEvent purchaseEvent, CancellationToken cancellationToken)
     {
         Interlocked.Increment(ref state.Attempts);
+        if (state.HandlerDelay > TimeSpan.Zero)
+            await Task.Delay(state.HandlerDelay, cancellationToken);
+
         if (Interlocked.Decrement(ref state.FailuresRemaining) >= 0)
             throw new InvalidOperationException("Simulated handler failure");
 
         state.Events.Enqueue(purchaseEvent);
-        return Task.CompletedTask;
     }
 }
 

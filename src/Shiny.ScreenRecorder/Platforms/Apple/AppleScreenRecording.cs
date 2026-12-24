@@ -30,6 +30,12 @@ class AppleScreenRecording : AbstractScreenRecording
     AssetWriterSink? sink;
     VideoDimensions dimensions;
 
+    // a pause that arrived before the first video frame, when there was no sink to give it to
+    bool pausedBeforeSink;
+
+    // set when Start gave up (cancelled or failed) - samples from a capture that started anyway are ignored
+    volatile bool abandoned;
+
 
     public AppleScreenRecording(
         ScreenRecordingRequest request,
@@ -57,8 +63,9 @@ class AppleScreenRecording : AbstractScreenRecording
         recorder.MicrophoneEnabled = this.Request.IncludeMicrophone;
 #endif
 
-        var tcs = new TaskCompletionSource();
-        using var registration = ct.Register(() => tcs.TrySetCanceled(ct));
+        // completes only when ReplayKit answers - cancelling the wait doesn't cancel the start, which
+        // ReplayKit has no way to abort
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 
         recorder.StartCapture(
             this.OnSample,
@@ -66,21 +73,56 @@ class AppleScreenRecording : AbstractScreenRecording
             {
                 if (error == null)
                 {
-                    tcs.TrySetResult();
+                    started.TrySetResult();
                     return;
                 }
 
-                tcs.TrySetException(Translate(error));
+                started.TrySetException(Translate(error));
             }
         );
 
-        await tcs.Task.ConfigureAwait(false);
+        try
+        {
+            await started.Task.WaitAsync(ct).ConfigureAwait(false);
+        }
+        catch
+        {
+            this.abandoned = true;
+            _ = this.AbandonStart(started.Task);
+            throw;
+        }
+
         this.BeginClock();
+    }
+
+
+    // a start given up on must not leave ReplayKit capturing (and the status-bar indicator lit) with
+    // no session that could ever stop it - once ReplayKit answers, stop whatever it started
+    async Task AbandonStart(Task started)
+    {
+        try
+        {
+            await started.ConfigureAwait(false);
+            await StopCapture().ConfigureAwait(false);
+        }
+        catch (Exception)
+        {
+            // the start failed, so nothing is capturing
+        }
+
+        lock (this.sinkGate)
+            this.sink?.Abort();
+
+        this.Teardown();
+        this.DeleteOutput();
     }
 
 
     void OnSample(CMSampleBuffer buffer, RPSampleBufferType type, NSError? error)
     {
+        if (this.abandoned)
+            return;
+
         if (error != null)
         {
             this.OnPlatformStopped(ScreenRecordingFaultReason.EncoderFailed, new NSErrorException(error));
@@ -123,7 +165,7 @@ class AppleScreenRecording : AbstractScreenRecording
             if (this.sink != null)
                 return this.sink;
 
-            if (track != AssetWriterTrack.Video)
+            if (track != AssetWriterTrack.Video || this.abandoned)
                 return null;
 
             using var image = buffer.GetImageBuffer() as CVPixelBuffer;
@@ -141,6 +183,9 @@ class AppleScreenRecording : AbstractScreenRecording
                 this.Logger
             );
 
+            if (this.pausedBeforeSink)
+                this.sink.Pause();
+
             return this.sink;
         }
     }
@@ -148,14 +193,26 @@ class AppleScreenRecording : AbstractScreenRecording
 
     protected override Task OnPause(CancellationToken ct)
     {
-        this.sink?.Pause();
+        // the sink only exists once the first frame arrives; a pause before that has to be carried
+        // over to it, or the paused stretch ends up in the file
+        lock (this.sinkGate)
+        {
+            if (this.sink == null)
+                this.pausedBeforeSink = true;
+            else
+                this.sink.Pause();
+        }
         return Task.CompletedTask;
     }
 
 
     protected override Task OnResume(CancellationToken ct)
     {
-        this.sink?.Resume();
+        lock (this.sinkGate)
+        {
+            this.pausedBeforeSink = false;
+            this.sink?.Resume();
+        }
         return Task.CompletedTask;
     }
 
@@ -241,8 +298,9 @@ class AppleScreenRecording : AbstractScreenRecording
         public override void DidStopRecording(RPScreenRecorder screenRecorder, RPPreviewViewController? previewViewController, NSError? error)
         {
             // ReplayKit signals a clean, app-initiated stop with a null error - that path is
-            // already being handled by whoever called Stop, so there is no fault to raise
-            if (error == null)
+            // already being handled by whoever called Stop, so there is no fault to raise. A start
+            // that was given up on has no session to report to
+            if (error == null || owner.abandoned)
                 return;
 
             var reason = (RPRecordingError)(long)error.Code switch

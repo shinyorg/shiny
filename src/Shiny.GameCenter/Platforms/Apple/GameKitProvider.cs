@@ -71,7 +71,7 @@ public class GameKitProvider(GameCenterOptions options, ILogger<GameKitProvider>
 
         if (present != null)
         {
-            Present(present);
+            this.PresentSignIn(present);
         }
         else if (!this.handlerInstalled || interactive)
         {
@@ -105,7 +105,7 @@ public class GameKitProvider(GameCenterOptions options, ILogger<GameKitProvider>
             if (present)
             {
                 // keep the waiter pending - the handler fires again with the outcome once the sheet closes
-                Present(viewController);
+                this.PresentSignIn(viewController);
                 return;
             }
 
@@ -339,13 +339,35 @@ public class GameKitProvider(GameCenterOptions options, ILogger<GameKitProvider>
 #endif
 
 
-    static void Present(PlatformViewController vc) => NSRunLoop.Main.BeginInvokeOnMainThread(() =>
+    // with no window to present on (app still launching, or in the background) the lookup throws - on the main
+    // thread, where nothing caught it, so the app crashed or the sign-in waiter never completed. The failure now
+    // goes to the waiter, and the sheet is held so a later interactive sign-in can show it
+    void PresentSignIn(PlatformViewController vc) => NSRunLoop.Main.BeginInvokeOnMainThread(() =>
     {
+        try
+        {
 #if MACOS
-        GetWindow().ContentViewController?.PresentViewControllerAsSheet(vc);
+            var host = GetWindow().ContentViewController
+                ?? throw new GameCenterException(GameCenterErrorCode.NoUserInterface, "No window is available to present Game Center");
+            host.PresentViewControllerAsSheet(vc);
 #else
-        GetTopViewController().PresentViewController(vc, true, null);
+            GetTopViewController().PresentViewController(vc, true, null);
 #endif
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "Could not present the Game Center sign-in");
+
+            TaskCompletionSource<GamePlayer?>? waiter;
+            lock (this.sync)
+            {
+                waiter = this.authWaiter;
+                this.authWaiter = null;
+                this.presentRequested = false;
+                this.heldSignInUi = vc;
+            }
+            waiter?.TrySetException(ex);
+        }
     });
 
 

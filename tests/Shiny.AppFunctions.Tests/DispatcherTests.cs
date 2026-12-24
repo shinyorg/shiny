@@ -247,6 +247,28 @@ public class DispatcherTests
     }
 
     [Fact]
+    public async Task BindingFailure_IsHiddenBehindADenyingDelegate()
+    {
+        // binding resolves entity ids, so answering NotFound / InvalidArgument before the delegates run let a
+        // caller they would refuse probe which ids exist
+        var deny = new RecordingDelegate("d", this.log) { Gate = AppFunctionGate.Deny("sign in first") };
+        var outcome = await this.Create(deny).Execute(Call("greet"), """{"times":1}""", CancellationToken.None);
+
+        Assert.Equal(AppFunctionErrorCode.Denied, outcome.ErrorCode);
+        Assert.Equal("sign in first", outcome.Message);
+        Assert.Contains("d:invoking greet ", this.log);
+    }
+
+    [Fact]
+    public async Task BindingFailure_StillReportedWhenTheDelegatesAllow()
+    {
+        var allow = new RecordingDelegate("d", this.log);
+        var outcome = await this.Create(allow).Execute(Call("greet"), """{"times":1}""", CancellationToken.None);
+
+        Assert.Equal(AppFunctionErrorCode.InvalidArgument, outcome.ErrorCode);
+    }
+
+    [Fact]
     public async Task HostReady_ReleasesWaiters()
     {
         AppFunctionsHost.Reset();

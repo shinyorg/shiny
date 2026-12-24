@@ -14,6 +14,7 @@ sealed class InAppPurchaseWebhookProcessor(
     GooglePubSubAuthenticator pubSub,
     IEnumerable<IPurchaseEventHandler> handlers,
     IPurchaseEventDeduplicator deduplicator,
+    NotificationDispatchGate dispatchGate,
     IPurchaseVerifier verifier,
     TimeProvider timeProvider,
     ILogger<InAppPurchaseWebhookProcessor> logger
@@ -169,6 +170,9 @@ sealed class InAppPurchaseWebhookProcessor(
 
     internal async Task<int> DispatchAsync(PurchaseEvent purchaseEvent, CancellationToken ct)
     {
+        // check-run-mark must be atomic per notification, or a redelivery that lands mid-dispatch runs the handlers twice
+        using var lease = await dispatchGate.AcquireAsync($"{purchaseEvent.Platform}:{purchaseEvent.NotificationId}", ct);
+
         if (await deduplicator.HasProcessedAsync(purchaseEvent.Platform, purchaseEvent.NotificationId, ct))
         {
             logger.LogInformation("Duplicate {Platform} notification {NotificationId} ignored", purchaseEvent.Platform, purchaseEvent.NotificationId);

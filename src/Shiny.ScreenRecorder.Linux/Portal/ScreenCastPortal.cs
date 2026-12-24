@@ -114,11 +114,11 @@ internal sealed class ScreenCastPortal : IAsyncDisposable
     async Task<string> CreateSession(DBusConnection conn, CancellationToken ct)
     {
         var writer = conn.GetMessageWriter();
-        this.WriteHeader(writer, "CreateSession", "a{sv}");
+        this.WriteHeader(ref writer, "CreateSession", "a{sv}");
 
         var options = writer.WriteDictionaryStart();
-        WriteStringOption(writer, "handle_token", this.NextToken());
-        WriteStringOption(writer, "session_handle_token", this.NextToken());
+        WriteStringOption(ref writer, "handle_token", this.NextToken());
+        WriteStringOption(ref writer, "session_handle_token", this.NextToken());
         writer.WriteDictionaryEnd(options);
 
         var response = await this.Call(conn, writer.CreateMessage(), "CreateSession", ct).ConfigureAwait(false);
@@ -133,11 +133,11 @@ internal sealed class ScreenCastPortal : IAsyncDisposable
     async Task SelectSources(DBusConnection conn, bool showCursor, CancellationToken ct)
     {
         var writer = conn.GetMessageWriter();
-        this.WriteHeader(writer, "SelectSources", "oa{sv}");
+        this.WriteHeader(ref writer, "SelectSources", "oa{sv}");
         writer.WriteObjectPath(this.sessionHandle!);
 
         var options = writer.WriteDictionaryStart();
-        WriteStringOption(writer, "handle_token", this.NextToken());
+        WriteStringOption(ref writer, "handle_token", this.NextToken());
 
         writer.WriteDictionaryEntryStart();
         writer.WriteString("types");
@@ -162,7 +162,7 @@ internal sealed class ScreenCastPortal : IAsyncDisposable
     async Task<ScreenCastStream> StartCast(DBusConnection conn, CancellationToken ct)
     {
         var writer = conn.GetMessageWriter();
-        this.WriteHeader(writer, "Start", "osa{sv}");
+        this.WriteHeader(ref writer, "Start", "osa{sv}");
         writer.WriteObjectPath(this.sessionHandle!);
 
         // no parent window: this package has no handle on the app's toplevel, so the picker is
@@ -170,7 +170,7 @@ internal sealed class ScreenCastPortal : IAsyncDisposable
         writer.WriteString(String.Empty);
 
         var options = writer.WriteDictionaryStart();
-        WriteStringOption(writer, "handle_token", this.NextToken());
+        WriteStringOption(ref writer, "handle_token", this.NextToken());
         writer.WriteDictionaryEnd(options);
 
         var response = await this.Call(conn, writer.CreateMessage(), "Start", ct).ConfigureAwait(false);
@@ -229,7 +229,7 @@ internal sealed class ScreenCastPortal : IAsyncDisposable
     }
 
 
-    void WriteHeader(MessageWriter writer, string member, string signature)
+    void WriteHeader(ref MessageWriter writer, string member, string signature)
         => writer.WriteMethodCallHeader(
             destination: PortalConstants.Service,
             path: PortalConstants.ObjectPath,
@@ -239,7 +239,7 @@ internal sealed class ScreenCastPortal : IAsyncDisposable
         );
 
 
-    static void WriteStringOption(MessageWriter writer, string key, string value)
+    static void WriteStringOption(ref MessageWriter writer, string key, string value)
     {
         writer.WriteDictionaryEntryStart();
         writer.WriteString(key);

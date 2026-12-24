@@ -413,6 +413,8 @@ session.Faulted += (_, e) =>
 - **Stop or dispose. Never just drop it.** Disposing without `Stop` cancels and **deletes the
   partial file**.
 - `Stop` twice returns the same result. `Stop` after `Cancel` throws - there is no output.
+- A `Stop` that fails throws, deletes the partial file (it would not play), and every later `Stop` throws a
+  `ScreenRecorderException` whose `InnerException` is the original failure - it is not reported as a cancel.
 - Stopping is not instant. Flushing the encoder and writing the container index takes a moment on a
   long recording, and killing the process during it leaves a file with no index that will not play.
 

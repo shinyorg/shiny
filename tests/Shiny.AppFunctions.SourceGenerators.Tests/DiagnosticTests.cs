@@ -75,6 +75,29 @@ public class DiagnosticTests
     public void UnsupportedResultType()
         => AssertDiagnostic("[AppFunction(\"f\")] public record F(string Name) : IAppFunction<Dictionary<string, object>>; public class H : IAppFunctionHandler<F, Dictionary<string, object>> { public Task<Dictionary<string, object>> Handle(F r, AppFunctionContext c, CancellationToken t) => null!; }", "SHAF003");
 
+    [Theory]
+    [InlineData("Guid")]
+    [InlineData("TimeSpan")]
+    public void FrameworkStructResult_IsUnsupported(string type)
+        => AssertDiagnostic($"[AppFunction(\"f\")] public record F(string Name) : IAppFunction<R>; public record R({type} Value); public class H : IAppFunctionHandler<F, R> {{ public Task<R> Handle(F r, AppFunctionContext c, CancellationToken t) => null!; }}", "SHAF003", "R.Value");
+
+    [Fact]
+    public void InheritedResultProperties_AreSerialized()
+    {
+        var (diagnostics, generated) = Run("[AppFunction(\"f\")] public record F(string Name) : IAppFunction<Derived>; public record Base(string Inherited); public record Derived(string Inherited, int Own) : Base(Inherited); public class H : IAppFunctionHandler<F, Derived> { public Task<Derived> Handle(F r, AppFunctionContext c, CancellationToken t) => null!; }");
+        Assert.Empty(diagnostics);
+        Assert.Contains("\"inherited\"", generated);
+        Assert.Contains("\"own\"", generated);
+    }
+
+    [Fact]
+    public void InheritedRequestProperties_AreParameters()
+    {
+        var (diagnostics, generated) = Run($"public abstract record BaseRequest(string Shared); [AppFunction(\"do_it\")] public record F(string Shared, string Name) : BaseRequest(Shared), IAppFunction<string>; {Handler}");
+        Assert.Empty(diagnostics);
+        Assert.Contains("\"shared\"", generated);
+    }
+
     [Fact]
     public void NoConstructor()
         => AssertDiagnostic($"[AppFunction(\"f\")] public class F : IAppFunction<string> {{ F() {{ }} public string Name {{ get; set; }} = \"\"; }} {Handler}", "SHAF004");

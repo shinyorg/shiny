@@ -106,6 +106,26 @@ public class EndpointTests : IDisposable
 
 
     [Fact]
+    public async Task Apple_ConcurrentRedelivery_DispatchedOnce()
+    {
+        // a redelivery arriving while the first delivery is still in its handlers used to pass the
+        // de-dup check too (the id is only marked after the handlers finish) and run them again
+        await using var host = await InAppPurchaseTestHost.StartAsync(this.ConfigureApple);
+        host.State.HandlerDelay = TimeSpan.FromMilliseconds(300);
+        var payload = ApplePayloads.Notification(this.chain);
+
+        var responses = await Task.WhenAll(
+            host.Client.PostAsync("/iap/apple", AppleBody(payload)),
+            host.Client.PostAsync("/iap/apple", AppleBody(payload))
+        );
+
+        Assert.All(responses, r => Assert.Equal(HttpStatusCode.OK, r.StatusCode));
+        Assert.Single(host.State.Events);
+        Assert.Equal(1, host.State.Attempts);
+    }
+
+
+    [Fact]
     public async Task Apple_HandlerThrows_Returns500_AndRedeliveryIsProcessed()
     {
         await using var host = await InAppPurchaseTestHost.StartAsync(this.ConfigureApple);

@@ -198,12 +198,68 @@ class LinuxGamepadManager(ILogger<LinuxGamepadManager> logger) : AbstractGamepad
         {
             var device = $"/sys/class/input/{Path.GetFileName(node)}/device/device";
 
-            return Directory.Exists(device) ? Path.GetFullPath(device) : null;
+            // sysfs is all symlinks (eventN -> ../../devices/.../inputM/eventN, device -> ../../inputM, ...).
+            // GetFullPath only normalises the text, so the gamepad and its motion node never compared equal -
+            // canonicalise like realpath(3) so both resolve to the same HID device directory
+            return Directory.Exists(device) ? RealPath(device) : null;
         }
         catch (Exception)
         {
             return null;
         }
+    }
+
+
+    /// <summary>
+    /// realpath(3) in managed code: resolves every symlink along the path (not just the last component), with
+    /// relative link targets taken from the link's real directory.
+    /// </summary>
+    internal static string RealPath(string path)
+    {
+        var pending = new Stack<string>();
+        PushParts(pending, Path.GetFullPath(path));
+
+        var current = "/";
+        var hops = 0;
+        while (pending.Count > 0)
+        {
+            var part = pending.Pop();
+            if (part == "..")
+            {
+                current = Path.GetDirectoryName(current) ?? "/";
+            }
+            else if (part != ".")
+            {
+                var next = Path.Combine(current, part);
+                var info = new FileInfo(next);
+                var target = info.LinkTarget;
+
+                if (target == null)
+                {
+                    current = next;
+                }
+                else
+                {
+                    if (++hops > 40)
+                        throw new IOException($"Too many levels of symbolic links: {path}");
+
+                    // a relative target resolves against the directory holding the link, which is 'current'
+                    if (Path.IsPathRooted(target))
+                        current = "/";
+
+                    PushParts(pending, target);
+                }
+            }
+        }
+        return current;
+    }
+
+
+    static void PushParts(Stack<string> stack, string path)
+    {
+        var parts = path.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        for (var i = parts.Length - 1; i >= 0; i--)
+            stack.Push(parts[i]);
     }
 
 

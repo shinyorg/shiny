@@ -87,13 +87,25 @@ public sealed class AppFunctionDispatcher(
 
         try
         {
-            context.Request = await registry.CreateRequest(function.Id, arguments, scope.ServiceProvider, cancellationToken).ConfigureAwait(false);
+            AppFunctionOutcome? gate;
+            try
+            {
+                context.Request = await registry.CreateRequest(function.Id, arguments, scope.ServiceProvider, cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception) when (!cancellationToken.IsCancellationRequested)
+            {
+                // binding resolves entity ids through the app's queries, so its NotFound would tell a caller the
+                // delegates were going to turn away which ids exist - the gate answers first (Request is null here)
+                gate = await FunctionGate(function, delegates, context, cancellationToken).ConfigureAwait(false);
+                if (gate != null)
+                {
+                    failure = Blocked(gate);
+                    return gate;
+                }
+                throw;
+            }
 
-            // OpensApp is an OpenApp gate the function declares itself: on iOS openAppWhenRun has already
-            // foregrounded it, anywhere else (Android, a direct caller) it only runs while the app is on screen
-            var gate = function.OpensApp && !context.IsForeground
-                ? NotForeground(context, null)
-                : await Gate(delegates, context, cancellationToken).ConfigureAwait(false);
+            gate = await FunctionGate(function, delegates, context, cancellationToken).ConfigureAwait(false);
             if (gate != null)
             {
                 failure = Blocked(gate);
@@ -119,6 +131,13 @@ public sealed class AppFunctionDispatcher(
             await this.Invoked(delegates, context, result, failure).ConfigureAwait(false);
         }
     }
+
+    // OpensApp is an OpenApp gate the function declares itself: on iOS openAppWhenRun has already
+    // foregrounded it, anywhere else (Android, a direct caller) it only runs while the app is on screen
+    static Task<AppFunctionOutcome?> FunctionGate(AppFunctionDescriptor function, List<IAppFunctionDelegate> delegates, AppFunctionContext context, CancellationToken cancellationToken)
+        => function.OpensApp && !context.IsForeground
+            ? Task.FromResult<AppFunctionOutcome?>(NotForeground(context, null))
+            : Gate(delegates, context, cancellationToken);
 
     async Task<AppFunctionOutcome> ExecuteEntityOperation(AppFunctionInvocation invocation, JsonElement arguments, CancellationToken cancellationToken)
     {

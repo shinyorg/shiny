@@ -30,6 +30,7 @@ partial class LinuxScreenRecording : AbstractScreenRecording
     readonly VideoDimensions dimensions;
     readonly string outputPath;
     readonly ScreenCastPortal? portal;
+    readonly bool sizeKnown;
     readonly StringBuilder errorOutput = new();
 
     Process? process;
@@ -44,9 +45,11 @@ partial class LinuxScreenRecording : AbstractScreenRecording
         VideoDimensions dimensions,
         string outputPath,
         ScreenCastPortal? portal,
-        ILogger logger
+        ILogger logger,
+        bool sizeKnown
     ) : base(request, capabilities, platformReason, logger)
     {
+        this.sizeKnown = sizeKnown;
         this.command = command;
         this.dimensions = dimensions;
         this.outputPath = outputPath;
@@ -145,13 +148,16 @@ partial class LinuxScreenRecording : AbstractScreenRecording
         if (!finalised)
             this.Logger.EncoderDidNotFinalise();
 
+        // when the encoder kept the source's own size the file is the only place it is recorded
+        var size = this.sizeKnown ? null : Mp4VideoSize.TryRead(this.outputPath);
+
         return new ScreenRecordingResult
         {
             FilePath = this.outputPath,
             Duration = this.Elapsed,
             ByteSize = info.Length,
-            Width = this.dimensions.Width,
-            Height = this.dimensions.Height,
+            Width = size?.Width ?? this.dimensions.Width,
+            Height = size?.Height ?? this.dimensions.Height,
             MimeType = "video/mp4"
         };
     }

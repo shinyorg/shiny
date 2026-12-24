@@ -316,7 +316,10 @@ so an occurrence carries an **occurrence id** - `{eventId}|{original start, unix
 unchanged: `GetEvent`, `UpdateEvent` and `DeleteEvent` use it to reach exactly that occurrence
 (Android writes an exception row, Apple saves/removes that occurrence with `EKSpan.ThisEvent` /
 `FutureEvents`). Treat ids as opaque strings - don't parse or build them. A plain series id (from an
-older read or stored elsewhere) still works and stands for the series' first occurrence.
+older read or stored elsewhere) still works: `GetEvent` returns the first occurrence, and `UpdateEvent`
+with a series id edits **the whole series** on every platform (Apple saves with `EKSpan.FutureEvents` from
+the first occurrence, Android updates the series row). `UpdateEvent` with a null `CalendarId` leaves the
+event in its current calendar; only `CreateEvent` falls back to the default calendar.
 
 #### All-day events
 

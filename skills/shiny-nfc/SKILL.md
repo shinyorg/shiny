@@ -116,7 +116,7 @@ public interface INfcTag
 {
     byte[]? Identifier { get; }      // UID; null on iOS
     bool IsWritable { get; }
-    int? MaxSize { get; }            // encoded bytes; null when unknown
+    int? MaxSize { get; }            // encoded bytes that can actually be written; null when unknown
     Task<NdefMessage?> ReadNdef(CancellationToken ct = default);   // null = blank / no message
     Task WriteNdef(NdefMessage message, CancellationToken ct = default);
     Task MakeReadOnly(CancellationToken ct = default);             // PERMANENT

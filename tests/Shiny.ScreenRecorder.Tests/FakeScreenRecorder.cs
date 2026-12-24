@@ -103,6 +103,8 @@ internal sealed class FakeScreenRecording(
     }
 
 
+    public int DeleteCount { get; private set; }
+
     // the fake never writes anything, and deleting a path the test owns would be surprising
-    protected override void DeleteOutput() { }
+    protected override void DeleteOutput() => this.DeleteCount++;
 }

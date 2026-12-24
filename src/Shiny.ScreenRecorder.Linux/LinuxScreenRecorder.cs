@@ -148,13 +148,14 @@ public class LinuxScreenRecorder : AbstractScreenRecorder, IAsyncDisposable
 
             var stream = await portal.Start(request.ShowCursor, ct).ConfigureAwait(false);
 
-            // the portal's size hint is the real capture size where it is given; without it the
-            // pipeline is sized from the request alone and PipeWire negotiates the rest
-            var dimensions = VideoDimensions.From(
-                request,
-                stream.Width ?? request.MaxWidth ?? 1920,
-                stream.Height ?? 1080
-            );
+            // the portal's size hint is the real capture size where it is given. Without it the
+            // pipeline doesn't fix a size at all - PipeWire negotiates the source's own, so the
+            // aspect ratio is kept - and the size here only feeds the bitrate estimate; the
+            // result reads the real one back from the file
+            var sizeKnown = stream.Width is > 0 && stream.Height is > 0;
+            var dimensions = sizeKnown
+                ? VideoDimensions.From(request, stream.Width!.Value, stream.Height!.Value)
+                : VideoDimensions.From(request, 1920, 1080);
 
             var monitor = request.IncludeSystemAudio ? EncoderProbe.GetDefaultMonitorSource() : null;
             if (request.IncludeSystemAudio && monitor == null)
@@ -165,7 +166,8 @@ public class LinuxScreenRecorder : AbstractScreenRecorder, IAsyncDisposable
                 dimensions,
                 outputPath,
                 monitor,
-                request.IncludeMicrophone
+                request.IncludeMicrophone,
+                fixedSize: sizeKnown
             );
 
             this.logger.EncoderCommandBuilt(command.Display);
@@ -178,7 +180,8 @@ public class LinuxScreenRecorder : AbstractScreenRecorder, IAsyncDisposable
                 dimensions,
                 outputPath,
                 portal,
-                this.logger
+                this.logger,
+                sizeKnown
             );
 
             recording.Start();
@@ -202,15 +205,17 @@ public class LinuxScreenRecorder : AbstractScreenRecorder, IAsyncDisposable
     AbstractScreenRecording StartFfmpeg(ScreenRecordingRequest request, string outputPath)
     {
         // x11grab captures the whole display, so the request's MaxWidth is applied as a scale
-        // filter and the native size is whatever X reports through the grab itself
-        var dimensions = VideoDimensions.From(request, request.MaxWidth ?? 1920, 1080);
+        // filter off the grabbed size and the native size is whatever X reports through the grab
+        // itself; this size only feeds the bitrate estimate, the result reads the real one back
+        var dimensions = VideoDimensions.From(request, 1920, 1080);
 
         var command = EncoderCommandBuilder.FfmpegX11(
             EncoderProbe.Display,
             dimensions,
             outputPath,
             request.ShowCursor,
-            request.IncludeMicrophone
+            request.IncludeMicrophone,
+            request.MaxWidth
         );
 
         this.logger.EncoderCommandBuilt(command.Display);
@@ -223,7 +228,8 @@ public class LinuxScreenRecorder : AbstractScreenRecorder, IAsyncDisposable
             dimensions,
             outputPath,
             null,
-            this.logger
+            this.logger,
+            false
         );
 
         recording.Start();

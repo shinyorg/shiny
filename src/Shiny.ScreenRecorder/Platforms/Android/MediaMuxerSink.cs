@@ -25,6 +25,11 @@ internal sealed class MediaMuxerSink : IDisposable
     readonly ILogger logger;
     readonly int expectedTracks;
 
+    // samples that arrived before the last track registered - see Write
+    readonly List<PendingSample> pending = new();
+    const int MaxPendingBytes = 16 * 1024 * 1024;
+    int pendingBytes;
+
     int registeredTracks;
     bool started;
     bool stopped;
@@ -66,6 +71,7 @@ internal sealed class MediaMuxerSink : IDisposable
             {
                 this.muxer.Start();
                 this.started = true;
+                this.FlushPending();
             }
 
             return index;
@@ -74,22 +80,26 @@ internal sealed class MediaMuxerSink : IDisposable
 
 
     /// <summary>
-    /// Writes one encoded sample. Silently drops it when the muxer has not started yet or has
-    /// already stopped.
+    /// Writes one encoded sample. Before the muxer starts it is copied and held until the last
+    /// track registers; after the muxer stops it is dropped.
     /// </summary>
     /// <remarks>
-    /// Dropping is correct rather than lazy. Before the muxer starts, the other encoder has not
-    /// produced a format yet and the samples in hand are the leading fraction of a second the
-    /// recording is allowed to lose; after it stops, anything still in flight belongs to a file
-    /// that is already finalised.
+    /// Holding the leading samples matters for video: the encoder's very first output is the IDR
+    /// keyframe, and when the video format arrived before the audio one that keyframe was dropped -
+    /// the file then opened on P-frames nothing could decode until the next keyframe two seconds
+    /// later. After the muxer stops, anything still in flight belongs to a file that is already
+    /// finalised.
     /// </remarks>
-    /// <returns>Whether the sample reached the file.</returns>
+    /// <returns>Whether the sample reached the file (or is queued for it).</returns>
     public bool Write(int trackIndex, ByteBuffer buffer, MediaCodec.BufferInfo info)
     {
         lock (this.gate)
         {
-            if (!this.started || this.stopped || trackIndex < 0 || info.Size <= 0)
+            if (this.stopped || trackIndex < 0 || info.Size <= 0)
                 return false;
+
+            if (!this.started)
+                return this.Hold(trackIndex, buffer, info);
 
             try
             {
@@ -105,6 +115,44 @@ internal sealed class MediaMuxerSink : IDisposable
     }
 
 
+    bool Hold(int trackIndex, ByteBuffer buffer, MediaCodec.BufferInfo info)
+    {
+        // a bound on what a muxer that never starts can pin in memory
+        if (this.pendingBytes + info.Size > MaxPendingBytes)
+            return false;
+
+        var data = new byte[info.Size];
+        buffer.Position(info.Offset);
+        buffer.Get(data, 0, info.Size);
+
+        this.pending.Add(new PendingSample(trackIndex, data, info.PresentationTimeUs, info.Flags));
+        this.pendingBytes += info.Size;
+        return true;
+    }
+
+
+    // under the gate, right after Start
+    void FlushPending()
+    {
+        foreach (var sample in this.pending)
+        {
+            try
+            {
+                using var wrapped = ByteBuffer.Wrap(sample.Data)!;
+                var info = new MediaCodec.BufferInfo();
+                info.Set(0, sample.Data.Length, sample.PresentationTimeUs, sample.Flags);
+                this.muxer.WriteSampleData(sample.TrackIndex, wrapped, info);
+            }
+            catch (Exception ex)
+            {
+                this.logger.MuxerWriteFailed(ex);
+            }
+        }
+        this.pending.Clear();
+        this.pendingBytes = 0;
+    }
+
+
     /// <summary>Finalises the file. Returns false when nothing was ever written.</summary>
     public bool Stop()
     {
@@ -114,6 +162,8 @@ internal sealed class MediaMuxerSink : IDisposable
                 return false;
 
             this.stopped = true;
+            this.pending.Clear();
+            this.pendingBytes = 0;
 
             if (!this.started)
                 return false;
@@ -143,4 +193,7 @@ internal sealed class MediaMuxerSink : IDisposable
 
         this.muxer.Dispose();
     }
+
+
+    readonly record struct PendingSample(int TrackIndex, byte[] Data, long PresentationTimeUs, MediaCodecBufferFlags Flags);
 }
