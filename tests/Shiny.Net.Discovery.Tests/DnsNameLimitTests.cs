@@ -81,4 +81,27 @@ public class MulticastRejoinTests
         Assert.False(MulticastSocketSet.WasJoinedV4(previous, newAddress, 5));
         Assert.False(MulticastSocketSet.WasJoinedV4(previous, newAddress, 0));
     }
+
+
+    [Fact]
+    public void AnAnswerGoesOutOnTheInterfaceTheQueryArrivedOn()
+    {
+        var joined = new[] { new MulticastSocketSet.V4Membership(oldAddress, 4), new MulticastSocketSet.V4Membership(newAddress, 7) };
+        var (v4, v6) = MulticastSocketSet.SelectInterfaces(joined, [4, 7], 7);
+
+        Assert.Equal(7, Assert.Single(v4).InterfaceIndex);
+        Assert.Equal(7, Assert.Single(v6));
+    }
+
+
+    /// <remarks>An interface not rejoined yet, a loopback index, one filtered out - answer everywhere rather than nowhere.</remarks>
+    [Fact]
+    public void AnInterfaceThatIsNotJoinedFallsBackToEveryInterface()
+    {
+        var joined = new[] { new MulticastSocketSet.V4Membership(oldAddress, 4), new MulticastSocketSet.V4Membership(newAddress, 7) };
+        var (v4, v6) = MulticastSocketSet.SelectInterfaces(joined, [4], 1);
+
+        Assert.Equal(2, v4.Count);
+        Assert.Equal([4], v6);
+    }
 }

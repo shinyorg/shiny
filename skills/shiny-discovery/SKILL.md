@@ -341,7 +341,11 @@ Disposing the publication sends a goodbye packet and stops advertising. With the
 sends no goodbye (the name may belong to someone else), and the host's address records - shared by
 every publication from the same manager - are only withdrawn by the last one disposed. Answers carry
 the addresses of the interface the query arrived on (RFC 6762 section 15), and a query from a port
-other than 5353 (`dig`, a plain DNS resolver) gets a unicast legacy answer (section 6.7).
+other than 5353 (`dig`, a plain DNS resolver) on a local network gets a unicast legacy answer
+(section 6.7); one from an off-link source is ignored, the same check SSDP and WS-Discovery make
+before answering unicast. A query tagged with an interface the responder has not joined is answered
+on every interface. A browse keeps addresses that arrive before the SRV pointing at them for one
+resolve window, so arrival order does not matter.
 
 ### Resolving a known instance
 

@@ -564,6 +564,26 @@ internal sealed class NmClient : INmWifiWatchSource, IAsyncDisposable
     }
 
 
+    /// <summary>
+    /// The NM_ACTIVE_CONNECTION_STATE of an active connection, or null once NetworkManager has removed
+    /// the object (it does that when the connection goes down).
+    /// </summary>
+    public async Task<uint?> GetActiveConnectionState(string activeConnectionPath, CancellationToken ct = default)
+    {
+        var conn = await this.GetConnection(ct).ConfigureAwait(false);
+        try
+        {
+            return await conn
+                .GetUInt32Property(activeConnectionPath, NmConstants.ActiveConnectionInterface, "State")
+                .ConfigureAwait(false);
+        }
+        catch (DBusErrorReplyException ex) when (ex.ErrorName is "org.freedesktop.DBus.Error.UnknownObject" or "org.freedesktop.DBus.Error.UnknownMethod" or "org.freedesktop.DBus.Error.InvalidArgs")
+        {
+            return null;
+        }
+    }
+
+
     public async Task<uint> GetDeviceState(string devicePath, CancellationToken ct = default)
     {
         var conn = await this.GetConnection(ct).ConfigureAwait(false);
