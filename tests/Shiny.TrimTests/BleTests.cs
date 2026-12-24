@@ -10,7 +10,10 @@ static class BleTests
     public static TrimTest[] All =>
     [
         new("BLE: an advertisement scan result arrives with its data", AdvertisementScan),
-        new("BLE: a chooser pick connects and lists characteristics", ChooserAndCharacteristics)
+        new("BLE: a chooser pick connects and lists characteristics", ChooserAndCharacteristics),
+        new("BLE: an advertisement without a TX power reports none", AdvertisementWithoutTxPower),
+        new("BLE: StopScan stops the browser scan", StopScanStopsTheBrowserScan),
+        new("BLE: two notify subscribers share one browser subscription", SharedNotifications)
     ];
 
 
@@ -73,6 +76,128 @@ static class BleTests
         var characteristics = await peripheral.GetCharacteristics("0000180f-0000-1000-8000-00805f9b34fb").ToTask().WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Equal(1, characteristics.Count, "characteristics");
         Assert.Equal("00002a19-0000-1000-8000-00805f9b34fb", characteristics[0].Uuid, "characteristic uuid");
+
+        await manager.DisposeAsync();
+    }
+
+
+    // ble.js sends hasTxPower: false (and txPower 0) when the advertisement carries none - Web Bluetooth's null
+    // could not be read into the int field - and 0 dBm with hasTxPower: true is a real TX power
+    static async Task AdvertisementWithoutTxPower()
+    {
+        var js = new FakeJSRuntime()
+            .HandleImport()
+            .Handle("scanSupport", """{"advertisements":true,"chooser":true}""")
+            .Handle("startScan", (string?)null)
+            .Handle("stopScan", (string?)null);
+
+        var manager = new BrowserBleManager(js);
+        var results = new List<ScanResult>();
+        var two = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        using (manager.Scan().Subscribe(x =>
+        {
+            lock (results)
+            {
+                results.Add(x);
+                if (results.Count == 2)
+                    two.TrySetResult();
+            }
+        }))
+        {
+            var dotNet = await WaitForDotNetRef(js, "startScan");
+            await js.InvokeDotNet(dotNet, "OnScan", """[{"deviceId":"dev-1","deviceName":"A","txPower":0,"hasTxPower":false,"rssi":-60}]""");
+            await js.InvokeDotNet(dotNet, "OnScan", """[{"deviceId":"dev-2","deviceName":"B","txPower":0,"hasTxPower":true,"rssi":-61}]""");
+            await two.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            Assert.Equal(true, results[0].AdvertisementData?.TxPower == null, "absent tx power is null");
+            Assert.Equal(0, results[1].AdvertisementData?.TxPower ?? -1, "0 dBm tx power");
+        }
+
+        await manager.DisposeAsync();
+    }
+
+
+    static async Task StopScanStopsTheBrowserScan()
+    {
+        var stopped = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var js = new FakeJSRuntime()
+            .HandleImport()
+            .Handle("scanSupport", """{"advertisements":true,"chooser":true}""")
+            .Handle("startScan", (string?)null)
+            .Handle("stopScan", _ =>
+            {
+                stopped.TrySetResult();
+                return null;
+            });
+
+        var manager = new BrowserBleManager(js);
+        using var sub = manager.Scan().Subscribe(_ => { });
+        await WaitForDotNetRef(js, "startScan");
+
+        // StopScan used to clear IsScanning and nothing else - the browser kept scanning
+        manager.StopScan();
+        await stopped.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(false, manager.IsScanning, "IsScanning");
+
+        await manager.DisposeAsync();
+    }
+
+
+    static async Task SharedNotifications()
+    {
+        var starts = 0;
+        var stops = 0;
+        var js = new FakeJSRuntime()
+            .HandleImport()
+            .Handle("scanSupport", """{"advertisements":false,"chooser":true}""")
+            .Handle("requestDevice", Advertisement)
+            .Handle("connect", (string?)null)
+            .Handle("disconnect", (string?)null)
+            .Handle("startNotifications", _ =>
+            {
+                Interlocked.Increment(ref starts);
+                return null;
+            })
+            .Handle("stopNotifications", _ =>
+            {
+                Interlocked.Increment(ref stops);
+                return null;
+            });
+
+        var manager = new BrowserBleManager(js);
+        var scan = await manager.Scan().FirstAsync().ToTask().WaitAsync(TimeSpan.FromSeconds(5));
+        var peripheral = scan.Peripheral;
+        peripheral.Connect(null);
+        await peripheral.WhenStatusChanged().Where(x => x == ConnectionState.Connected).FirstAsync().ToTask().WaitAsync(TimeSpan.FromSeconds(5));
+
+        var first = new List<byte[]>();
+        var second = new List<byte[]>();
+        var firstSub = peripheral.NotifyCharacteristic("180D", "2A37").Subscribe(x => { lock (first) first.Add(x.Data!); });
+        var secondSub = peripheral.NotifyCharacteristic("180d", "2a37").Subscribe(x => { lock (second) second.Add(x.Data!); });
+
+        for (var i = 0; i < 100 && Volatile.Read(ref starts) == 0; i++)
+            await Task.Delay(20);
+        await Task.Delay(100);
+        Assert.Equal(1, Volatile.Read(ref starts), "startNotifications calls");
+
+        var dotNet = js.DotNetObjectIdPassedTo("startNotifications");
+        await js.InvokeDotNet(dotNet, "OnNotification", """["180D","2A37","AEg="]""");
+        Assert.Equal(1, first.Count, "first subscriber notifications");
+        Assert.Equal(1, second.Count, "second subscriber notifications");
+
+        // the first to leave used to stop notifications for the other
+        firstSub.Dispose();
+        await Task.Delay(100);
+        Assert.Equal(0, Volatile.Read(ref stops), "stopNotifications while a subscriber remains");
+
+        await js.InvokeDotNet(dotNet, "OnNotification", """["180D","2A37","AEk="]""");
+        Assert.Equal(2, second.Count, "remaining subscriber still notified");
+
+        secondSub.Dispose();
+        for (var i = 0; i < 100 && Volatile.Read(ref stops) == 0; i++)
+            await Task.Delay(20);
+        Assert.Equal(1, Volatile.Read(ref stops), "stopNotifications once the last subscriber leaves");
 
         await manager.DisposeAsync();
     }

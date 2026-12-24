@@ -114,6 +114,12 @@ on its own (Windows, Linux and Blazor restart the BLE scan as a startup task), a
 (Bluetooth switched off) is retried after `RegionExitTimeout` - so don't generate code that calls
 `StartMonitoring` again on launch just to resume.
 
+Where ranging and monitoring are both a BLE scan (Android, Windows, Linux, Blazor) they share **one** scan - the
+platforms allow only one at a time. Ranging while monitoring runs is fine (the scan switches to the low-latency
+configuration while anything ranges, then back to low power); never stop monitoring to range, and never start your own
+`IBleManager.Scan()` alongside them (that one is refused while theirs runs). Eddystone scanning still has a scan of its
+own. On Linux, iBeacon and Eddystone data now reach the scan (BlueZ manufacturer and service data are parsed).
+
 On Linux or any plain-.NET host, register a `IBleManager` first (`AddBluetoothLE()` from
 `Shiny.BluetoothLE.Linux`) — the beacon registrations throw a named error if none is present.
 

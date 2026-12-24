@@ -217,7 +217,46 @@ public class BrowserPeripheral : IPeripheral, IAsyncDisposable
     /// notify and indicate from the characteristic's own properties, so
     /// <paramref name="useIndicationsIfAvailable"/> is accepted for interface compatibility and ignored.
     /// </summary>
+    /// <remarks>
+    /// Subscribers to the same characteristic share one Web Bluetooth subscription. Each used to start its own: the
+    /// browser delivered every notification to each listener (so every subscriber saw each value twice), and the
+    /// first to unsubscribe stopped notifications for the characteristic - silencing the other.
+    /// </remarks>
     public IObservable<BleCharacteristicResult> NotifyCharacteristic(string serviceUuid, string characteristicUuid, bool useIndicationsIfAvailable = true)
+    {
+        var key = $"{serviceUuid.ToLowerInvariant()}|{characteristicUuid.ToLowerInvariant()}";
+        lock (this.notifiers)
+        {
+            if (!this.notifiers.TryGetValue(key, out var shared))
+            {
+                IObservable<BleCharacteristicResult>? created = null;
+                created = this
+                    .CreateNotifier(serviceUuid, characteristicUuid)
+                    // the last subscriber leaving (or the subscription failing) retires it, so the next subscriber
+                    // starts a fresh one rather than joining a stopped or errored one
+                    .Finally(() =>
+                    {
+                        lock (this.notifiers)
+                        {
+                            if (this.notifiers.TryGetValue(key, out var current) && ReferenceEquals(current, created))
+                                this.notifiers.Remove(key);
+                        }
+                    })
+                    .Publish()
+                    .RefCount();
+
+                shared = created;
+                this.notifiers[key] = shared;
+            }
+            return shared;
+        }
+    }
+
+
+    readonly Dictionary<string, IObservable<BleCharacteristicResult>> notifiers = new();
+
+
+    IObservable<BleCharacteristicResult> CreateNotifier(string serviceUuid, string characteristicUuid)
         => Observable.Create<BleCharacteristicResult>(ob =>
         {
             var info = Info(serviceUuid, characteristicUuid, isNotifying: true);

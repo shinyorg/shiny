@@ -71,6 +71,24 @@ static class AccessoryFilterValidator
     }
 
 
+    /// <summary>
+    /// The UUID string in a form <c>CBUUID.FromString</c> accepts: 4 or 8 hex digits for a short UUID, otherwise
+    /// the hyphenated 128-bit form. The validator accepts a <c>0x</c> prefix (and surrounding whitespace or braces),
+    /// which CBUUID rejects - passed through raw, a filter that validated still failed the picker on iOS.
+    /// </summary>
+    public static string ToCBUuidString(string uuid)
+    {
+        var value = uuid.Trim();
+        if (value.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
+            value = value[2..];
+
+        if (value.Length is 4 or 8 && UInt32.TryParse(value, System.Globalization.NumberStyles.HexNumber, null, out _))
+            return value.ToUpperInvariant();
+
+        return Guid.Parse(value).ToString("D").ToUpperInvariant();
+    }
+
+
     static bool IsUuid(string uuid)
     {
         try

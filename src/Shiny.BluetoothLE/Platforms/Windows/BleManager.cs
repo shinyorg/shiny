@@ -267,11 +267,9 @@ public partial class BleManager : INativeBleManager, IShinyStartupTask
                     watcher.AdvertisementFilter.Advertisement.ServiceUuids.Add(Utils.ToUuidType(serviceUuid));
             }
 
+            // No SignalStrengthFilter: a hard-coded -80 dBm in-range threshold silently dropped every peripheral
+            // weaker than that, which the other platforms report. Callers filter on ScanResult.Rssi themselves.
             watcher.ScanningMode = BluetoothLEScanningMode.Active;
-            watcher.SignalStrengthFilter.InRangeThresholdInDBm = -80;
-            watcher.SignalStrengthFilter.OutOfRangeThresholdInDBm = -90;
-            watcher.SignalStrengthFilter.OutOfRangeTimeout = TimeSpan.FromSeconds(2);
-            watcher.SignalStrengthFilter.SamplingInterval = TimeSpan.FromMilliseconds(500);
             var handler = new TypedEventHandler<BluetoothLEAdvertisementWatcher, BluetoothLEAdvertisementReceivedEventArgs>(
                 (sender, args) =>
                 {

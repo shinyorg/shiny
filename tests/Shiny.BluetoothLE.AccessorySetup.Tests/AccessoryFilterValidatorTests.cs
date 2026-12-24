@@ -99,4 +99,15 @@ public class AccessoryFilterValidatorTests
     [InlineData("6E400001-B5A3-F393-E0A9-E50E24DCCA9E", "6e400001-b5a3-f393-e0a9-e50e24dcca9e")]
     public void ToFullUuid_ExpandsOnBluetoothBase(string input, string expected)
         => Assert.Equal(Guid.Parse(expected), AccessoryFilterValidator.ToFullUuid(input));
+
+
+    [Theory]
+    [InlineData("180D", "180D")]
+    [InlineData("0x180d", "180D")]
+    [InlineData(" 0000FEAA ", "0000FEAA")]
+    [InlineData("6e400001-b5a3-f393-e0a9-e50e24dcca9e", "6E400001-B5A3-F393-E0A9-E50E24DCCA9E")]
+    [InlineData("{6E400001-B5A3-F393-E0A9-E50E24DCCA9E}", "6E400001-B5A3-F393-E0A9-E50E24DCCA9E")]
+    public void ToCBUuidString_IsAFormCBUUIDAccepts(string input, string expected)
+        // the validator accepts "0x180D", which CBUUID.FromString rejects - iOS gets the normalized string
+        => Assert.Equal(expected, AccessoryFilterValidator.ToCBUuidString(input));
 }

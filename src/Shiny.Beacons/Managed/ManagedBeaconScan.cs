@@ -21,6 +21,11 @@ namespace Shiny.Beacons.Managed;
 public class ManagedBeaconScan(IBeaconRangingManager rangingManager) : IDisposable
 {
     readonly BindingList<ManagedBeacon> beacons = new();
+
+    // Batches arrive on the scan's thread and the stale sweep on a timer's - without a scheduler to put both on
+    // one thread they mutated the list concurrently (a lost add, a removed beacon coming back, or an exception
+    // out of the list mid-update).
+    readonly object listLock = new();
     CompositeDisposable? disposer;
 
 
@@ -66,7 +71,8 @@ public class ManagedBeaconScan(IBeaconRangingManager rangingManager) : IDisposab
         this.BufferTime = bufferTime ?? TimeSpan.FromSeconds(2);
         this.ClearTime = clearTime;
         this.ScanningRegion = region;
-        this.beacons.Clear();
+        lock (this.listLock)
+            this.beacons.Clear();
         this.disposer = new CompositeDisposable();
 
         this.disposer.Add(
@@ -107,12 +113,20 @@ public class ManagedBeaconScan(IBeaconRangingManager rangingManager) : IDisposab
     public void Dispose()
     {
         this.Stop();
-        this.beacons.Clear();
+        lock (this.listLock)
+            this.beacons.Clear();
         GC.SuppressFinalize(this);
     }
 
 
     void OnBeacons(IList<Beacon> observations)
+    {
+        lock (this.listLock)
+            this.ApplyBeacons(observations);
+    }
+
+
+    void ApplyBeacons(IList<Beacon> observations)
     {
         var regionIdentifier = this.ScanningRegion?.Identifier ?? String.Empty;
         var additions = new List<ManagedBeacon>();
@@ -137,10 +151,12 @@ public class ManagedBeaconScan(IBeaconRangingManager rangingManager) : IDisposab
     void RemoveStale(TimeSpan clearTime)
     {
         var cutoff = DateTimeOffset.UtcNow.Subtract(clearTime);
-        var stale = this.beacons.Where(x => x.LastSeen < cutoff).ToList();
-
-        if (stale.Count > 0)
-            this.beacons.RemoveRange(stale);
+        lock (this.listLock)
+        {
+            var stale = this.beacons.Where(x => x.LastSeen < cutoff).ToList();
+            if (stale.Count > 0)
+                this.beacons.RemoveRange(stale);
+        }
     }
 }
 

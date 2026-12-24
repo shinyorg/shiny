@@ -13,6 +13,27 @@ let scanRef;               // .NET ScanCallback for advertisement scanning
 let scan;                  // active LEScan
 
 
+// ---- UUIDs ---------------------------------------------------------------------------------------
+
+// Web Bluetooth takes a full lowercase 128-bit UUID, a GATT name or a 16/32-bit NUMBER - the string "180D" the
+// other platforms accept is rejected with a TypeError. Short forms are expanded on the Bluetooth base UUID here.
+function toUuid(uuid) {
+    let value = String(uuid).trim();
+    if (/^0x/i.test(value))
+        value = value.substring(2);
+
+    if (/^[0-9a-f]{4}$/i.test(value) || /^[0-9a-f]{8}$/i.test(value))
+        return BluetoothUUID.canonicalUUID(parseInt(value, 16));
+
+    return value.toLowerCase();
+}
+
+
+function notifyKey(deviceId, serviceUuid, characteristicUuid) {
+    return `${deviceId}|${toUuid(serviceUuid)}|${toUuid(characteristicUuid)}`;
+}
+
+
 // ---- capability + access -------------------------------------------------------------------------
 
 export function scanSupport() {
@@ -102,11 +123,15 @@ function processScan(e) {
     devices[e.device.id] = e.device;
 
     if (scanRef) {
+        // txPower and rssi are null when the advertisement carries none - null does not deserialize into the
+        // int fields, so absence travels as hasTxPower instead
+        const hasTxPower = e.txPower !== undefined && e.txPower !== null;
         scanRef.invokeMethodAsync('OnScan', {
             deviceId: e.device.id,
             deviceName: e.device.name,
-            txPower: e.txPower,
-            rssi: e.rssi,
+            txPower: hasTxPower ? e.txPower : 0,
+            hasTxPower: hasTxPower,
+            rssi: e.rssi ?? 0,
             uuids: e.uuids,
             manufacturerData: advertisementMapToArray(e.manufacturerData, 'companyId'),
             serviceData: advertisementMapToArray(e.serviceData, 'uuid')
@@ -122,7 +147,7 @@ export async function requestDevice(serviceUuids) {
     if (!navigator.bluetooth.requestDevice)
         throw new Error("Web Bluetooth is not available in this browser.");
 
-    const services = (serviceUuids || []).map(u => u.toLowerCase());
+    const services = (serviceUuids || []).map(toUuid);
 
     let device;
     try {
@@ -143,6 +168,7 @@ export async function requestDevice(serviceUuids) {
         deviceId: device.id,
         deviceName: device.name,
         txPower: 0,
+        hasTxPower: false,
         rssi: 0,
         uuids: services
     };
@@ -242,7 +268,7 @@ export async function getServices(deviceId) {
 
 
 export async function getCharacteristics(deviceId, serviceUuid) {
-    const service = await requireGatt(deviceId).getPrimaryService(serviceUuid.toLowerCase());
+    const service = await requireGatt(deviceId).getPrimaryService(toUuid(serviceUuid));
     const chars = await service.getCharacteristics();
     return chars.map(c => ({
         uuid: c.uuid,
@@ -252,8 +278,8 @@ export async function getCharacteristics(deviceId, serviceUuid) {
 
 
 async function characteristic(deviceId, serviceUuid, characteristicUuid) {
-    const service = await requireGatt(deviceId).getPrimaryService(serviceUuid.toLowerCase());
-    return await service.getCharacteristic(characteristicUuid.toLowerCase());
+    const service = await requireGatt(deviceId).getPrimaryService(toUuid(serviceUuid));
+    return await service.getCharacteristic(toUuid(characteristicUuid));
 }
 
 
@@ -287,7 +313,12 @@ export async function writeCharacteristic(deviceId, serviceUuid, characteristicU
 
 export async function startNotifications(deviceId, serviceUuid, characteristicUuid, callbackRef) {
     const c = await characteristic(deviceId, serviceUuid, characteristicUuid);
-    const key = `${deviceId}|${serviceUuid.toLowerCase()}|${characteristicUuid.toLowerCase()}`;
+    const key = notifyKey(deviceId, serviceUuid, characteristicUuid);
+
+    // one listener per characteristic - a second registration doubled every notification
+    const existing = notifyHandlers[key];
+    if (existing)
+        existing.characteristic.removeEventListener('characteristicvaluechanged', existing.handler);
 
     const handler = e => callbackRef.invokeMethodAsync(
         'OnNotification',
@@ -303,7 +334,7 @@ export async function startNotifications(deviceId, serviceUuid, characteristicUu
 
 
 export async function stopNotifications(deviceId, serviceUuid, characteristicUuid) {
-    const key = `${deviceId}|${serviceUuid.toLowerCase()}|${characteristicUuid.toLowerCase()}`;
+    const key = notifyKey(deviceId, serviceUuid, characteristicUuid);
     const entry = notifyHandlers[key];
     if (!entry)
         return;
@@ -328,13 +359,13 @@ export async function getDescriptors(deviceId, serviceUuid, characteristicUuid) 
 
 export async function readDescriptor(deviceId, serviceUuid, characteristicUuid, descriptorUuid) {
     const c = await characteristic(deviceId, serviceUuid, characteristicUuid);
-    const d = await c.getDescriptor(descriptorUuid.toLowerCase());
+    const d = await c.getDescriptor(toUuid(descriptorUuid));
     return toBase64(await d.readValue());
 }
 
 
 export async function writeDescriptor(deviceId, serviceUuid, characteristicUuid, descriptorUuid, data) {
     const c = await characteristic(deviceId, serviceUuid, characteristicUuid);
-    const d = await c.getDescriptor(descriptorUuid.toLowerCase());
+    const d = await c.getDescriptor(toUuid(descriptorUuid));
     await d.writeValue(data);
 }

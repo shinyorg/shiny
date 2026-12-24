@@ -263,7 +263,9 @@ public partial class Peripheral : INativePeripheral
     {
         ob.OnNext(this.Status);
         return this.connSubj.Subscribe(ob.OnNext);
-    });
+    })
+    // the replayed current status and the native ConnectionStatusChanged event can report the same state twice
+    .DistinctUntilChanged();
 
 
     public IObservable<BleException> WhenConnectionFailed() => this.connFailedSubj;
@@ -272,9 +274,11 @@ public partial class Peripheral : INativePeripheral
     public IObservable<Unit> WhenServicesChanged() => this.servicesChangedSubj;
 
 
-    public IObservable<int> ReadRssi() => Observable.Empty<int>();
-    // Windows UWP doesn't provide a way to read RSSI from a connected device
-    // RSSI is only available during scanning via the advertisement
+    // Windows doesn't provide a way to read RSSI from a connected device - RSSI is only available
+    // during scanning via the advertisement. An empty sequence here left ReadRssiAsync waiting forever.
+    public IObservable<int> ReadRssi() => Observable.Throw<int>(
+        new NotSupportedException("Windows exposes RSSI only on scan advertisements, not on a connected peripheral.")
+    );
 
 
     void HookNativeEvents()

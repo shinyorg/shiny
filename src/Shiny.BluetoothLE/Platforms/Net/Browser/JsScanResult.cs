@@ -48,6 +48,13 @@ public class JsScanResult
     public int TxPower { get; set; }
 
     /// <summary>
+    /// Whether the advertisement carried a TX power level at all - <see cref="TxPower"/> is 0 when it did not,
+    /// and 0 dBm is also a real TX power.
+    /// </summary>
+    [JsonPropertyName("hasTxPower")]
+    public bool HasTxPower { get; set; }
+
+    /// <summary>
     /// Manufacturer data sections. Web Bluetooth reports these as a Map, flattened here.
     /// </summary>
     [JsonPropertyName("manufacturerData")]

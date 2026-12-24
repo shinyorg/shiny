@@ -171,32 +171,68 @@ public class BleManager : INativeBleManager, IAsyncDisposable
         => this.peripherals.Values.Where(x => x.Status == ConnectionState.Connected);
 
 
+    // The running scan's teardown - StopScan used to only clear IsScanning, leaving BlueZ discovering and the
+    // D-Bus matches delivering into a scan the app had stopped.
+    ScanSession? activeScan;
+
+
     public void StopScan()
     {
-        this.IsScanning = false;
+        var scan = Interlocked.Exchange(ref this.activeScan, null);
+        if (scan == null)
+        {
+            this.IsScanning = false;
+            return;
+        }
+        scan.Dispose();
     }
 
 
     public IObservable<ScanResult> Scan(ScanConfig? scanConfig = null) => Observable.Create<ScanResult>(ob =>
     {
-        if (this.IsScanning)
+        var session = new ScanSession(this, ob, scanConfig?.ServiceUuids);
+        if (Interlocked.CompareExchange(ref this.activeScan, session, null) != null)
             throw new InvalidOperationException("There is already an existing scan");
 
         this.IsScanning = true;
-        var cts = new CancellationTokenSource();
-        var disposables = new List<IDisposable>();
+        _ = Task.Run(() => session.StartAsync());
 
-        _ = Task.Run(async () =>
+        return () =>
         {
+            Interlocked.CompareExchange(ref this.activeScan, null, session);
+            session.Dispose();
+        };
+    });
+
+
+    /// <summary>
+    /// One scan: its D-Bus matches, its cancellation and its teardown, so StopScan and the subscription's dispose
+    /// end it the same way - once.
+    /// </summary>
+    sealed class ScanSession(BleManager manager, IObserver<ScanResult> observer, string[]? serviceUuids) : IDisposable
+    {
+        readonly CancellationTokenSource cts = new();
+        readonly List<IDisposable> matches = new();
+        readonly object sync = new();
+        bool disposed;
+
+        public BleManager Manager => manager;
+        public IObserver<ScanResult> Observer => observer;
+        public string[]? ServiceUuids => serviceUuids;
+
+
+        public async Task StartAsync()
+        {
+            var ct = this.cts.Token;
             try
             {
-                var conn = await this.GetConnectionAsync(cts.Token).ConfigureAwait(false);
-                var adapter = await this.GetAdapterAsync(cts.Token).ConfigureAwait(false);
+                var conn = await manager.GetConnectionAsync(ct).ConfigureAwait(false);
+                var adapter = await manager.GetAdapterAsync(ct).ConfigureAwait(false);
 
                 // Set LE discovery filter
                 try
                 {
-                    await adapter.SetDiscoveryFilterAsync("le", cts.Token).ConfigureAwait(false);
+                    await adapter.SetDiscoveryFilterAsync("le", ct).ConfigureAwait(false);
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {
@@ -211,7 +247,7 @@ public class BleManager : INativeBleManager, IAsyncDisposable
                     Member = "InterfacesAdded"
                 };
 
-                var ifaceSub = await conn.AddMatchAsync(
+                this.Track(await conn.AddMatchAsync(
                     ifaceRule,
                     static (Message msg, object? _) => msg,
                     static (MessageNotification n) =>
@@ -220,10 +256,10 @@ public class BleManager : INativeBleManager, IAsyncDisposable
                         // handler that throws makes Tmds disconnect the whole connection - which ends
                         // BlueZ discovery, notifications and every other call on it.
                         if (n.IsCompletion) return;
-                        var ctx = (ScanContext)n.State!;
+                        var ctx = (ScanSession)n.State!;
                         try
                         {
-                            ctx.Manager.ProcessInterfacesAdded(n.Value, ctx.Observer);
+                            ctx.Manager.ProcessInterfacesAdded(n.Value, ctx);
                         }
                         catch (Exception exc)
                         {
@@ -232,11 +268,10 @@ public class BleManager : INativeBleManager, IAsyncDisposable
                     },
                     emitOnCapturedContext: false,
                     ObserverFlags.None,
-                    new ScanContext(this, ob)
-                ).ConfigureAwait(false);
-                disposables.Add(ifaceSub);
+                    this
+                ).ConfigureAwait(false));
 
-                // Also watch PropertiesChanged on device paths for RSSI updates
+                // Also watch PropertiesChanged on device paths for RSSI and advertisement updates
                 var propsRule = new MatchRule
                 {
                     Type = MessageType.Signal,
@@ -244,7 +279,7 @@ public class BleManager : INativeBleManager, IAsyncDisposable
                     Member = "PropertiesChanged"
                 };
 
-                var propsSub = await conn.AddMatchAsync(
+                this.Track(await conn.AddMatchAsync(
                     propsRule,
                     static (Message msg, object? _) => msg,
                     static (MessageNotification n) =>
@@ -253,10 +288,10 @@ public class BleManager : INativeBleManager, IAsyncDisposable
                         // handler that throws makes Tmds disconnect the whole connection - which ends
                         // BlueZ discovery, notifications and every other call on it.
                         if (n.IsCompletion) return;
-                        var ctx = (ScanContext)n.State!;
+                        var ctx = (ScanSession)n.State!;
                         try
                         {
-                            ctx.Manager.ProcessPropertiesChanged(n.Value, ctx.Observer);
+                            ctx.Manager.ProcessPropertiesChanged(n.Value, ctx);
                         }
                         catch (Exception exc)
                         {
@@ -265,37 +300,76 @@ public class BleManager : INativeBleManager, IAsyncDisposable
                     },
                     emitOnCapturedContext: false,
                     ObserverFlags.None,
-                    new ScanContext(this, ob)
-                ).ConfigureAwait(false);
-                disposables.Add(propsSub);
+                    this
+                ).ConfigureAwait(false));
 
                 // Emit scan results for already-known devices
-                await this.EmitExistingDevicesAsync(conn, ob, scanConfig, cts.Token).ConfigureAwait(false);
+                await manager.EmitExistingDevicesAsync(conn, this, ct).ConfigureAwait(false);
 
                 // Start discovery
-                await adapter.StartDiscoveryAsync(cts.Token).ConfigureAwait(false);
-                this.logger.ScanStarted();
+                await adapter.StartDiscoveryAsync(ct).ConfigureAwait(false);
+                manager.logger.ScanStarted();
             }
             catch (Exception ex)
             {
-                if (!cts.IsCancellationRequested)
-                    ob.OnError(ex);
+                if (!ct.IsCancellationRequested)
+                    observer.OnError(ex);
             }
-        }, cts.Token);
+        }
 
-        return () =>
+
+        // A match that lands after the scan was torn down (dispose ran while AddMatchAsync was in flight) is
+        // released straight away - added to the list afterwards, it leaked and kept delivering.
+        void Track(IDisposable match)
         {
-            this.IsScanning = false;
-            cts.Cancel();
-            foreach (var d in disposables) d.Dispose();
-            cts.Dispose();
-            this.logger.ScanStopped();
+            bool dispose;
+            lock (this.sync)
+            {
+                dispose = this.disposed;
+                if (!dispose)
+                    this.matches.Add(match);
+            }
+            if (dispose)
+                match.Dispose();
+        }
+
+
+        public bool IsActive
+        {
+            get
+            {
+                lock (this.sync)
+                    return !this.disposed;
+            }
+        }
+
+
+        public void Dispose()
+        {
+            IDisposable[] toDispose;
+            lock (this.sync)
+            {
+                if (this.disposed)
+                    return;
+
+                this.disposed = true;
+                toDispose = this.matches.ToArray();
+                this.matches.Clear();
+            }
+
+            manager.IsScanning = Volatile.Read(ref manager.activeScan) != null;
+            this.cts.Cancel();
+            foreach (var match in toDispose)
+                match.Dispose();
+
+            this.cts.Dispose();
+            manager.logger.ScanStopped();
 
             _ = Task.Run(async () =>
             {
                 try
                 {
-                    var adapter = await this.GetAdapterAsync().ConfigureAwait(false);
+                    var adapter = await manager.GetAdapterAsync().ConfigureAwait(false);
                     await adapter.StopDiscoveryAsync().ConfigureAwait(false);
                 }
                 catch
@@ -303,14 +377,11 @@ public class BleManager : INativeBleManager, IAsyncDisposable
                     // best effort
                 }
             });
-        };
-    });
+        }
+    }
 
 
-    record ScanContext(BleManager Manager, IObserver<ScanResult> Observer);
-
-
-    void ProcessInterfacesAdded(Message message, IObserver<ScanResult> ob)
+    void ProcessInterfacesAdded(Message message, ScanSession scan)
     {
         var reader = message.GetBodyReader();
         var objectPath = (string)reader.ReadObjectPath();
@@ -323,51 +394,19 @@ public class BleManager : INativeBleManager, IAsyncDisposable
         while (reader.HasNext(interfacesEnd))
         {
             var iface = reader.ReadString();
-            var propsEnd = reader.ReadArrayStart(DBusType.DictEntry);
-
             if (iface == BluezConstants.DeviceInterface)
             {
-                string? name = null;
-                string? address = null;
-                short rssi = 0;
-                string[]? uuids = null;
-                short txPower = 0;
-
-                while (reader.HasNext(propsEnd))
+                var props = BluezDeviceProperties.Read(ref reader);
+                if (props.Address != null)
                 {
-                    var propName = reader.ReadString();
-                    switch (propName)
-                    {
-                        case "Name":
-                            name = reader.ReadStringVariant();
-                            break;
-                        case "Address":
-                            address = reader.ReadStringVariant();
-                            break;
-                        case "RSSI":
-                            rssi = reader.ReadInt16Variant();
-                            break;
-                        case "UUIDs":
-                            uuids = reader.ReadStringArrayVariant();
-                            break;
-                        case "TxPower":
-                            txPower = reader.ReadInt16Variant();
-                            break;
-                        default:
-                            reader.SkipVariant();
-                            break;
-                    }
-                }
-
-                if (address != null)
-                {
-                    var peripheral = this.GetOrCreatePeripheral(objectPath, address, name);
-                    var ad = AdvertisementData.FromDeviceProperties(name, uuids, txPower, null, null);
-                    ob.OnNext(new ScanResult(peripheral, rssi, ad));
+                    var peripheral = this.GetOrCreatePeripheral(objectPath, props.Address, props.Name);
+                    peripheral.Advertisement = props;
+                    this.Report(scan, peripheral, props);
                 }
             }
             else
             {
+                var propsEnd = reader.ReadArrayStart(DBusType.DictEntry);
                 while (reader.HasNext(propsEnd))
                 {
                     reader.ReadString();
@@ -378,7 +417,7 @@ public class BleManager : INativeBleManager, IAsyncDisposable
     }
 
 
-    void ProcessPropertiesChanged(Message message, IObserver<ScanResult> ob)
+    void ProcessPropertiesChanged(Message message, ScanSession scan)
     {
         var path = message.PathAsString;
         if (path == null || !path.StartsWith(this.adapterPath + "/dev_"))
@@ -393,44 +432,43 @@ public class BleManager : INativeBleManager, IAsyncDisposable
         if (!this.peripherals.TryGetValue(path, out var peripheral))
             return;
 
-        short rssi = 0;
-        string? name = null;
-        bool hasUpdate = false;
+        var changed = BluezDeviceProperties.Read(ref reader);
+        if (changed.Name != null)
+            peripheral.Name = changed.Name;
 
-        var propsEnd = reader.ReadArrayStart(DBusType.DictEntry);
-        while (reader.HasNext(propsEnd))
-        {
-            var propName = reader.ReadString();
-            switch (propName)
-            {
-                case "RSSI":
-                    rssi = reader.ReadInt16Variant();
-                    hasUpdate = true;
-                    break;
-                case "Name":
-                    name = reader.ReadStringVariant();
-                    peripheral.Name = name;
-                    hasUpdate = true;
-                    break;
-                case "Connected":
-                    var connected = reader.ReadBoolVariant();
-                    peripheral.ReceiveConnectionChange(connected);
-                    break;
-                default:
-                    reader.SkipVariant();
-                    break;
-            }
-        }
+        if (changed.Connected != null)
+            peripheral.ReceiveConnectionChange(changed.Connected.Value);
 
-        if (hasUpdate && this.IsScanning)
-        {
-            var ad = AdvertisementData.FromDeviceProperties(peripheral.Name, null, 0, null, null);
-            ob.OnNext(new ScanResult(peripheral, rssi, ad));
-        }
+        // PropertiesChanged only carries what changed - an RSSI update has no manufacturer data, so it is merged
+        // over what is known about the device, or every update after the first would report an empty advertisement
+        var merged = peripheral.Advertisement;
+        merged.Merge(changed);
+
+        var hasUpdate =
+            changed.Rssi != null ||
+            changed.Name != null ||
+            changed.ManufacturerData != null ||
+            changed.ServiceData != null ||
+            changed.Uuids != null ||
+            changed.TxPower != null;
+
+        if (hasUpdate)
+            this.Report(scan, peripheral, merged);
     }
 
 
-    async Task EmitExistingDevicesAsync(DBusConnection conn, IObserver<ScanResult> ob, ScanConfig? config, CancellationToken ct)
+    void Report(ScanSession scan, Peripheral peripheral, BluezDeviceProperties props)
+    {
+        // the filter applies to every report - it used to be applied only to devices BlueZ already knew, so a
+        // filtered scan passed every newly discovered device through
+        if (!scan.IsActive || !props.MatchesServiceFilter(scan.ServiceUuids))
+            return;
+
+        scan.Observer.OnNext(new ScanResult(peripheral, props.Rssi ?? 0, props.ToAdvertisementData()));
+    }
+
+
+    async Task EmitExistingDevicesAsync(DBusConnection conn, ScanSession scan, CancellationToken ct)
     {
         var msg = conn.CreateMethodCall(
             BluezConstants.Service,
@@ -444,7 +482,7 @@ public class BleManager : INativeBleManager, IAsyncDisposable
             msg,
             static (Message reply, object? state) =>
             {
-                var result = new List<(string path, string? name, string? address, short rssi, string[]? uuids, short txPower)>();
+                var result = new List<(string Path, BluezDeviceProperties Props)>();
                 var devicePrefix = (string)state!;
                 var reader = reply.GetBodyReader();
 
@@ -454,49 +492,18 @@ public class BleManager : INativeBleManager, IAsyncDisposable
                     var path = (string)reader.ReadObjectPath();
                     var interfacesEnd = reader.ReadArrayStart(DBusType.DictEntry);
 
-                    string? name = null;
-                    string? address = null;
-                    short rssi = 0;
-                    string[]? uuids = null;
-                    short txPower = 0;
-                    bool isDevice = false;
-
                     while (reader.HasNext(interfacesEnd))
                     {
                         var iface = reader.ReadString();
-                        var propsEnd = reader.ReadArrayStart(DBusType.DictEntry);
-
                         if (iface == BluezConstants.DeviceInterface && path.StartsWith(devicePrefix))
                         {
-                            isDevice = true;
-                            while (reader.HasNext(propsEnd))
-                            {
-                                var propName = reader.ReadString();
-                                switch (propName)
-                                {
-                                    case "Name":
-                                        name = reader.ReadStringVariant();
-                                        break;
-                                    case "Address":
-                                        address = reader.ReadStringVariant();
-                                        break;
-                                    case "RSSI":
-                                        rssi = reader.ReadInt16Variant();
-                                        break;
-                                    case "UUIDs":
-                                        uuids = reader.ReadStringArrayVariant();
-                                        break;
-                                    case "TxPower":
-                                        txPower = reader.ReadInt16Variant();
-                                        break;
-                                    default:
-                                        reader.SkipVariant();
-                                        break;
-                                }
-                            }
+                            var props = BluezDeviceProperties.Read(ref reader);
+                            if (props.Address != null)
+                                result.Add((path, props));
                         }
                         else
                         {
+                            var propsEnd = reader.ReadArrayStart(DBusType.DictEntry);
                             while (reader.HasNext(propsEnd))
                             {
                                 reader.ReadString();
@@ -504,9 +511,6 @@ public class BleManager : INativeBleManager, IAsyncDisposable
                             }
                         }
                     }
-
-                    if (isDevice && address != null)
-                        result.Add((path, name, address, rssi, uuids, txPower));
                 }
 
                 return result;
@@ -517,16 +521,9 @@ public class BleManager : INativeBleManager, IAsyncDisposable
 
         foreach (var dev in devices)
         {
-            // Filter by service UUIDs if configured
-            if (config?.ServiceUuids != null && config.ServiceUuids.Length > 0)
-            {
-                if (dev.uuids == null || !config.ServiceUuids.Any(su => dev.uuids.Any(u => u.Equals(su, StringComparison.OrdinalIgnoreCase))))
-                    continue;
-            }
-
-            var peripheral = this.GetOrCreatePeripheral(dev.path, dev.address!, dev.name);
-            var ad = AdvertisementData.FromDeviceProperties(dev.name, dev.uuids, dev.txPower, null, null);
-            ob.OnNext(new ScanResult(peripheral, dev.rssi, ad));
+            var peripheral = this.GetOrCreatePeripheral(dev.Path, dev.Props.Address!, dev.Props.Name);
+            peripheral.Advertisement = dev.Props;
+            this.Report(scan, peripheral, dev.Props);
         }
     }
 

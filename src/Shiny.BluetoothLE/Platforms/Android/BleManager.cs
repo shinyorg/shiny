@@ -239,6 +239,12 @@ public partial class BleManager : ScanCallback, INativeBleManager, IShinyStartup
         if (this.IsScanning)
             throw new InvalidOperationException("There is already an active scan");
 
+        // BluetoothLeScanner is null while the adapter is off. StartScan used to set IsScanning and then throw a
+        // NullReferenceException out of Subscribe, which skips the dispose below - IsScanning stayed true and
+        // every later Scan() threw "There is already an active scan".
+        if (this.Native.Adapter?.BluetoothLeScanner == null)
+            throw new BleException("Bluetooth is not available - the adapter is off or missing");
+
         this.Clear();
 
         var disp = this.scanSubj.Subscribe(x =>
@@ -255,7 +261,16 @@ public partial class BleManager : ScanCallback, INativeBleManager, IShinyStartup
                 ob.OnError(new InvalidOperationException("Scan Error: " + x.Failure));
             }
         });
-        this.StartScan(config);
+        try
+        {
+            this.StartScan(config);
+        }
+        catch
+        {
+            this.IsScanning = false;
+            disp.Dispose();
+            throw;
+        }
 
         return () =>
         {
@@ -271,7 +286,7 @@ public partial class BleManager : ScanCallback, INativeBleManager, IShinyStartup
         // used to leave the flag set, and every later Scan() threw "There is already an active
         // scan" for the life of the process (issue #1653).
         this.IsScanning = false;
-        this.Native.Adapter!.BluetoothLeScanner?.StopScan(this);
+        this.Native.Adapter?.BluetoothLeScanner?.StopScan(this);
     }
 
     public IEnumerable<IPeripheral> GetConnectedPeripherals()
@@ -332,9 +347,17 @@ public partial class BleManager : ScanCallback, INativeBleManager, IShinyStartup
 
 
     readonly ConcurrentDictionary<string, Peripheral> peripherals = new();
+
+    // Peripherals a new scan evicted from the dictionary. The app may still hold one, and minting a second wrapper
+    // for the same device split it in two: GATT callbacks, bond/pairing intents and adapter hooks reached one
+    // wrapper while the app's IPeripheral was the other. Weak, so a wrapper nobody holds is still collected.
+    readonly ConcurrentDictionary<string, WeakReference<Peripheral>> evicted = new();
+
     Peripheral GetPeripheral(BluetoothDevice device) => this.peripherals.GetOrAdd(
         device.Address!,
-        x => new Peripheral(this, this.platform, device, this.operations, this.peripheralLogger)
+        address => this.evicted.TryRemove(address, out var weak) && weak.TryGetTarget(out var held)
+            ? held
+            : new Peripheral(this, this.platform, device, this.operations, this.peripheralLogger)
     );
 
 
@@ -409,14 +432,27 @@ public partial class BleManager : ScanCallback, INativeBleManager, IShinyStartup
     }
 
 
-    void Clear() => this.peripherals
-        .Where(x =>
-            x.Value.Status != ConnectionState.Connected &&
-            x.Value.Status != ConnectionState.Connecting &&
-            !x.Value.IsAwaitingReconnect
-        )
-        .ToList()
-        .ForEach(x => this.peripherals.TryRemove(x.Key, out var device));
+    void Clear()
+    {
+        // wrappers nobody holds any more are gone for good
+        this.evicted
+            .Where(x => !x.Value.TryGetTarget(out _))
+            .ToList()
+            .ForEach(x => this.evicted.TryRemove(x.Key, out _));
+
+        this.peripherals
+            .Where(x =>
+                x.Value.Status != ConnectionState.Connected &&
+                x.Value.Status != ConnectionState.Connecting &&
+                !x.Value.IsAwaitingReconnect
+            )
+            .ToList()
+            .ForEach(x =>
+            {
+                if (this.peripherals.TryRemove(x.Key, out var removed))
+                    this.evicted[x.Key] = new WeakReference<Peripheral>(removed);
+            });
+    }
 
 
     static string[] GetPlatformPermissions()

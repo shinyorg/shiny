@@ -126,12 +126,13 @@ public class BleScanBeaconMonitoringManager : IBeaconMonitoringManager, IShinySt
 
             this.logger.LogInformation("Starting beacon region monitoring scan");
 
-            var scanner = new BleBeaconScanner(this.bleManager, this.options, BeaconScanConfigFactory.Create(true, this.options));
+            // shared with ranging - the platforms allow only one scan at a time
+            var feed = BeaconScanFeed.For(this.bleManager, this.options);
 
             this.scanSubscription =
             [
-                scanner
-                    .WhenBeaconSeen()
+                feed
+                    .WhenBeaconSeen(true)
                     .Subscribe(
                         beacon => this.Fire(this.monitor.Report(beacon.Identity)),
                         ex => this.OnScanFailed(ex)
