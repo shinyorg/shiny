@@ -4,6 +4,7 @@ using System.Linq;
 using System.Reactive.Disposables;
 using System.Reactive.Linq;
 using System.Text.Json;
+using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.JSInterop;
 using Shiny.BluetoothLE.Infrastructure;
@@ -44,7 +45,16 @@ public class BrowserBleManager(IJSRuntime jsRuntime) : IBleManager, IAsyncDispos
     public IEnumerable<IPeripheral> GetConnectedPeripherals()
         => this.peripherals.Values.Where(x => x.Status == ConnectionState.Connected);
 
-    public void StopScan() => this.IsScanning = false;
+    // The running advertisement scan. StopScan used to only clear IsScanning, leaving the browser's LE scan
+    // running and its results flowing into the subscription.
+    IDisposable? activeScan;
+
+    public void StopScan()
+    {
+        var scan = Interlocked.Exchange(ref this.activeScan, null);
+        this.IsScanning = false;
+        scan?.Dispose();
+    }
 
 
     /// <summary>
@@ -174,7 +184,7 @@ public class BrowserBleManager(IJSRuntime jsRuntime) : IBleManager, IAsyncDispos
             }
         });
 
-        return new CompositeDisposable(disp, Disposable.Create(() =>
+        var scan = new CompositeDisposable(disp, Disposable.Create(() =>
         {
             this.IsScanning = false;
             _ = Task.Run(async () =>
@@ -189,6 +199,14 @@ public class BrowserBleManager(IJSRuntime jsRuntime) : IBleManager, IAsyncDispos
                 }
             });
         }));
+        this.activeScan = scan;
+
+        // StopScan and the subscription's dispose both end up here - CompositeDisposable runs it once
+        return Disposable.Create(() =>
+        {
+            Interlocked.CompareExchange(ref this.activeScan, null, scan);
+            scan.Dispose();
+        });
     }
 
 

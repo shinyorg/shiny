@@ -51,6 +51,7 @@ public sealed class BleSmpTransport : ISmpTransport, IDisposable
     IDisposable? statusSub;
     TaskCompletionSource<byte[]>? pending;
     byte pendingSequence;
+    ushort pendingGroup;
     bool mtuRequested;
 
 
@@ -85,6 +86,7 @@ public sealed class BleSmpTransport : ISmpTransport, IDisposable
         {
             this.buffer.Clear();
             this.pendingSequence = frame[6];
+            this.pendingGroup = (ushort)((frame[4] << 8) | frame[5]);
             this.pending = tcs;
         }
 
@@ -222,25 +224,44 @@ public sealed class BleSmpTransport : ISmpTransport, IDisposable
 
         lock (this.sync)
         {
-            if (this.pending != null)
+            // A new frame has to start with a response header for the pending request's group. The rest of a late
+            // multi-fragment response (its header dropped while nothing was pending, or cleared by the next
+            // SendAsync) used to be taken as the start of the next frame: its payload bytes were read as a length,
+            // and the real response was swallowed into a frame that never completed. A stale response for the same
+            // group (wrong sequence) still passes, so it is assembled whole - continuation fragments included - and
+            // dropped below.
+            var accept = this.pending != null && (this.buffer.Count > 0 || IsResponseOperation(data[0]));
+            if (accept)
             {
                 this.buffer.AddRange(data);
                 var span = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(this.buffer);
-                var expected = SmpHeader.GetFrameLength(span);
 
-                if (expected != null && this.buffer.Count >= expected.Value)
+                // the header can be split across notifications, so the group is checked once it is all here
+                if (span.Length >= SmpHeader.Size && SmpHeader.Read(span).Group != this.pendingGroup)
                 {
-                    frame = span[..expected.Value].ToArray();
                     this.buffer.Clear();
+                }
+                else
+                {
+                    var expected = SmpHeader.GetFrameLength(span);
+                    if (expected != null && this.buffer.Count >= expected.Value)
+                    {
+                        frame = span[..expected.Value].ToArray();
+                        this.buffer.Clear();
 
-                    // a late answer to a request that already timed out - drop it and keep waiting
-                    if (frame[6] == this.pendingSequence)
-                        complete = this.pending;
+                        // a late answer to a request that already timed out - drop it and keep waiting
+                        if (frame[6] == this.pendingSequence)
+                            complete = this.pending;
+                    }
                 }
             }
         }
         complete?.TrySetResult(frame!);
     }
+
+
+    static bool IsResponseOperation(byte first)
+        => (SmpOperation)(first & 0x07) is SmpOperation.ReadResponse or SmpOperation.WriteResponse;
 
 
     void Fail(Exception exception)

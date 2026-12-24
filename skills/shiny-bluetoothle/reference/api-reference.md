@@ -836,7 +836,7 @@ public static class CharacteristicExtensions
     // Standard BLE service readers:
     static IObservable<DeviceInfo> ReadDeviceInformation(this IPeripheral peripheral);
     static IObservable<int> ReadBatteryInformation(this IPeripheral peripheral);
-    static IObservable<int> HeartRateSensor(this IPeripheral peripheral);
+    static IObservable<int> HeartRateSensor(this IPeripheral peripheral);   // notifications on 0x2A37, bpm parsed from the flags (UINT8/UINT16)
 }
 ```
 
@@ -1300,17 +1300,17 @@ public class ScanViewModel : IDisposable
 ### Connecting and Reading a Characteristic
 
 ```csharp
-public async Task ReadHeartRate(IPeripheral peripheral)
+public async Task ReadBatteryLevel(IPeripheral peripheral)
 {
     // Connect with default 30s timeout
     await peripheral.ConnectAsync();
 
     try
     {
-        // Read a characteristic
-        var result = await peripheral.ReadCharacteristicAsync("180D", "2A37");
-        var heartRate = result.Data![0];
-        Console.WriteLine($"Heart rate: {heartRate}");
+        // Read a characteristic (Battery Level - heart rate measurement 0x2A37 is notify-only, use HeartRateSensor())
+        var result = await peripheral.ReadCharacteristicAsync("180F", "2A19");
+        var battery = result.Data![0];
+        Console.WriteLine($"Battery: {battery}%");
     }
     finally
     {

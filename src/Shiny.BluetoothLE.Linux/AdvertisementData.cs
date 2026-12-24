@@ -31,7 +31,7 @@ public class AdvertisementData : IAdvertisementData
     internal static AdvertisementData FromDeviceProperties(
         string? name,
         string[]? uuids,
-        short txPower,
+        short? txPower,
         Dictionary<ushort, byte[]>? manufacturerData,
         Dictionary<string, byte[]>? serviceData)
     {
@@ -53,7 +53,8 @@ public class AdvertisementData : IAdvertisementData
         return new AdvertisementData(
             name,
             uuids,
-            txPower == 0 ? null : (int)txPower,
+            // null when BlueZ never reported one - 0 dBm is a real TX power, not "absent"
+            txPower,
             mfData,
             svcData
         );

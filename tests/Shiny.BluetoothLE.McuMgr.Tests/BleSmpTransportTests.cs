@@ -37,6 +37,32 @@ public class BleSmpTransportTests
 
 
     [Fact]
+    public async Task LateContinuationFragments_DoNotBreakTheNextResponse()
+    {
+        // the tail of an earlier response (its header gone - dropped while nothing was pending, or cleared by
+        // the next send) arrives ahead of the real answer. It used to be read as a frame header, its payload bytes
+        // taken as a length, and the real response swallowed into a frame that never completed.
+        var peripheral = new FakePeripheral { Mtu = 20 };
+        var device = new FakeSmpDevice();
+        peripheral.OnFrame = async frame =>
+        {
+            var response = await device.SendAsync(frame, default);
+
+            peripheral.Notify([0x62, 0x72, 0x63, 0x00, 0x66, 0x6F, 0x6F, 0x62, 0x61, 0x72]); // CBOR text, op bits = 2
+            peripheral.Notify([0x78, 0x78, 0x78]);
+
+            foreach (var chunk in response.Chunk(7))
+                peripheral.Notify(chunk);
+        };
+
+        using var client = peripheral.CreateMcuMgrClient();
+        var echo = await client.Os.EchoAsync("hello").WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Equal("hello", echo);
+    }
+
+
+    [Fact]
     public async Task Disconnect_FailsPendingRequest()
     {
         var peripheral = new FakePeripheral();

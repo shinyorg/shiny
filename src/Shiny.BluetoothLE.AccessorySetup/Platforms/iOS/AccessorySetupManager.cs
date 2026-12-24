@@ -256,7 +256,7 @@ public class AccessorySetupManager(
         };
 
         if (f.ServiceUuid != null)
-            descriptor.BluetoothServiceUuid = CBUUID.FromString(f.ServiceUuid);
+            descriptor.BluetoothServiceUuid = CBUUID.FromString(AccessoryFilterValidator.ToCBUuidString(f.ServiceUuid));
 
         if (f.ServiceData != null)
         {

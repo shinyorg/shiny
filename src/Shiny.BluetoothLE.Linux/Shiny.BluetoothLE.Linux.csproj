@@ -12,4 +12,7 @@
     <ItemGroup>
         <PackageReference Include="Tmds.DBus.Protocol" />
     </ItemGroup>
+    <ItemGroup>
+        <InternalsVisibleTo Include="Shiny.BluetoothLE.Linux.Tests" />
+    </ItemGroup>
 </Project>

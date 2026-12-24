@@ -61,7 +61,8 @@ public class ManagedScan(IBleManager bleManager) : IDisposable, IManagedScan
         this.list.Clear();
         this.IsScanning = true;
 
-        // TODO
+        // kept in the disposer - discarded, Stop() never stopped the native scan and the next Start() failed with
+        // "There is already an existing scan"
         bleManager
             .Scan(this.ScanConfig)
             .Buffer(this.BufferTimeSpan)
@@ -70,8 +71,8 @@ public class ManagedScan(IBleManager bleManager) : IDisposable, IManagedScan
             .Subscribe(
                 scanResults => this.OnScanResults(scanResults, predicate),
                 this.actionSubj.OnError
-            );
-            // .DisposedBy(this.disposer);
+            )
+            .DisposedBy(this.disposer);
 
         if (clearTime != null)
         {
@@ -157,6 +158,7 @@ public class ManagedScan(IBleManager bleManager) : IDisposable, IManagedScan
     public void Stop()
     {
         this.disposer?.Dispose();
+        this.disposer = null;
         this.IsScanning = false;
     }
 }

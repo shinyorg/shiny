@@ -424,10 +424,23 @@ public class BleManager : CBCentralManagerDelegate, INativeBleManager
     }
 
 
-    void Clear() => this.peripherals
-        .Where(x => x.Value.Status != ConnectionState.Connected && !x.Value.IsAwaitingReconnect)
-        .ToList()
-        .ForEach(x => this.peripherals.TryRemove(x.Key, out var device));
+    void Clear()
+    {
+        // wrappers nobody holds any more are gone for good
+        this.evicted
+            .Where(x => !x.Value.TryGetTarget(out _))
+            .ToList()
+            .ForEach(x => this.evicted.TryRemove(x.Key, out _));
+
+        this.peripherals
+            .Where(x => x.Value.Status != ConnectionState.Connected && !x.Value.IsAwaitingReconnect)
+            .ToList()
+            .ForEach(x =>
+            {
+                if (this.peripherals.TryRemove(x.Key, out var removed))
+                    this.evicted[x.Key] = new WeakReference<Peripheral>(removed);
+            });
+    }
 
 
     void RunStateChange(CBPeripheral peripheral, bool connected, NSError? error)
@@ -443,8 +456,29 @@ public class BleManager : CBCentralManagerDelegate, INativeBleManager
 
 
     readonly ConcurrentDictionary<string, Peripheral> peripherals = new();
+
+    // Peripherals a new scan evicted from the dictionary. The app may still hold one, and minting a second wrapper
+    // took the CBPeripheral's delegate away from it - ConnectAsync on the IPeripheral the app held then timed out,
+    // because every callback went to the new wrapper. Weak, so a wrapper nobody holds is still collected.
+    readonly ConcurrentDictionary<string, WeakReference<Peripheral>> evicted = new();
+
     Peripheral GetPeripheral(CBPeripheral peripheral) => this.peripherals.GetOrAdd(
         peripheral.Identifier.ToString(),
-        x => new Peripheral(this, peripheral, this.operations, this.peripheralLogger)
+        x => this.Revive(x, peripheral) ?? new Peripheral(this, peripheral, this.operations, this.peripheralLogger)
     );
+
+
+    Peripheral? Revive(string identifier, CBPeripheral native)
+    {
+        if (!this.evicted.TryRemove(identifier, out var weak) || !weak.TryGetTarget(out var held))
+            return null;
+
+        // CoreBluetooth hands back the same CBPeripheral while anything holds it, and the held wrapper does - a
+        // different instance would mean the wrapper is bound to a peripheral the central no longer knows
+        if (!ReferenceEquals(held.Native, native) && held.Native.Handle != native.Handle)
+            return null;
+
+        native.Delegate = held;
+        return held;
+    }
 }

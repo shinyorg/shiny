@@ -89,6 +89,11 @@ public class WindowsBluetoothManager(ILogger<WindowsBluetoothManager> logger) : 
             if (result != null)
                 found.Writer.TryWrite(result);
         };
+        // Windows only reports devices found after the initial enumeration to a watcher that handles Added,
+        // Updated AND Removed - with Added alone, discovery returned the cached (mostly paired) list and nothing
+        // new. Nothing here needs the updates themselves, so the handlers only have to exist.
+        watcher.Updated += (_, _) => { };
+        watcher.Removed += (_, _) => { };
         watcher.Stopped += (_, _) => found.Writer.TryComplete();
 
         // the watcher keeps inquiring until stopped; EnumerationCompleted only marks the end of the first

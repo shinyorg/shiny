@@ -17,7 +17,7 @@ namespace Shiny.Beacons;
 public class BleScanBeaconRangingManager : IBeaconRangingManager
 {
     readonly IBleManager bleManager;
-    readonly Lazy<BleBeaconScanner> scanner;
+    readonly BeaconRangingOptions options;
 
 
     /// <summary>
@@ -28,9 +28,7 @@ public class BleScanBeaconRangingManager : IBeaconRangingManager
     public BleScanBeaconRangingManager(IBleManager bleManager, BeaconRangingOptions options)
     {
         this.bleManager = bleManager;
-        this.scanner = new Lazy<BleBeaconScanner>(
-            () => new BleBeaconScanner(bleManager, options, BeaconScanConfigFactory.Create(false, options))
-        );
+        this.options = options;
     }
 
 
@@ -45,5 +43,10 @@ public class BleScanBeaconRangingManager : IBeaconRangingManager
         => Observable
             .FromAsync(this.RequestAccess)
             .Do(access => access.Assert())
-            .SelectMany(_ => this.scanner.Value.WhenBeaconSeen(region));
+            // the scan is shared with monitoring - the platforms allow only one at a time
+            .SelectMany(_ => BeaconScanFeed
+                .For(this.bleManager, this.options)
+                .WhenBeaconSeen(false)
+                .Where(region.IsBeaconInRegion)
+            );
 }

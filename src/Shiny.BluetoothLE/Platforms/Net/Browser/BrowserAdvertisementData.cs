@@ -9,7 +9,7 @@ public class BrowserAdvertisementData(JsScanResult sr) : IAdvertisementData
     public string? LocalName => sr.DeviceName;
     public bool? IsConnectable => null;
     public string[]? ServiceUuids => sr.ServiceUuids;
-    public int? TxPower => sr.TxPower == 0 ? null : sr.TxPower;
+    public int? TxPower => sr.HasTxPower ? sr.TxPower : null;
 
 
     /// <remarks>

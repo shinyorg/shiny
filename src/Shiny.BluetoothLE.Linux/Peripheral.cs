@@ -58,49 +58,88 @@ public partial class Peripheral : INativePeripheral
     public string Uuid { get; }
     public string? Name { get; internal set; }
     public int Mtu => 512 - BleConstants.AttHeaderSize; // BlueZ negotiates MTU internally; 512 is a safe assumed ATT MTU
-    public ConnectionState Status { get; internal set; } = ConnectionState.Disconnected;
+    public ConnectionState Status { get; private set; } = ConnectionState.Disconnected;
+
+    /// <summary>What the scan last heard from this device - PropertiesChanged updates are merged over it.</summary>
+    internal BluezDeviceProperties Advertisement { get; set; } = new();
 
 
     public void Connect(ConnectionConfig? config = null)
     {
+        // A Connect that downgrades to AutoConnect: false takes the previous subscription with it, and a repeated
+        // Connect no longer stacks a second one
+        this.autoReconnectSub?.Dispose();
+        this.autoReconnectSub = null;
+
+        // BlueZ reports Connected through the device's own PropertiesChanged. That used to be read only by the
+        // scan's match, so once the scan stopped a dropped link was never reported and AutoConnect never fired.
+        this.EnsureConnectionWatch();
+
         var arc = config?.AutoConnect ?? true;
         if (arc)
         {
+            // Skip the value WhenStatusChanged replays on subscribe BEFORE filtering - filtering first dropped a
+            // replayed Connected and swallowed the first real disconnect instead
             this.autoReconnectSub = this
                 .WhenStatusChanged()
-                .Where(x => x == ConnectionState.Disconnected)
                 .Skip(1)
-                .Subscribe(_ => Task.Run(async () =>
-                {
-                    try
-                    {
-                        await this.device.ConnectAsync().ConfigureAwait(false);
-                    }
-                    catch
-                    {
-                        // auto-reconnect failed, will retry on next disconnect event
-                    }
-                }));
+                .Where(x => x == ConnectionState.Disconnected)
+                .Subscribe(_ => this.Reconnect());
         }
 
         _ = Task.Run(async () =>
         {
             try
             {
-                this.Status = ConnectionState.Connecting;
-                this.connSubj.OnNext(ConnectionState.Connecting);
+                this.SetStatus(ConnectionState.Connecting);
                 await this.device.ConnectAsync().ConfigureAwait(false);
-                this.Status = ConnectionState.Connected;
-                this.connSubj.OnNext(ConnectionState.Connected);
+                this.SetStatus(ConnectionState.Connected);
             }
             catch (Exception ex)
             {
-                this.Status = ConnectionState.Disconnected;
-                this.connSubj.OnNext(ConnectionState.Disconnected);
+                this.SetStatus(ConnectionState.Disconnected);
                 this.connFailedSubj.OnNext(new BleException(ex.Message));
             }
         });
     }
+
+
+    int reconnecting;
+
+    // Re-issues Device1.Connect while auto-reconnect is armed. BlueZ answers a device that is out of range with
+    // an error and no further signal, so a failed attempt is retried here rather than waiting for a disconnect
+    // that will never come.
+    void Reconnect()
+    {
+        if (Interlocked.CompareExchange(ref this.reconnecting, 1, 0) != 0)
+            return;
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                while (this.autoReconnectSub != null && this.Status != ConnectionState.Connected)
+                {
+                    try
+                    {
+                        await this.device.ConnectAsync().ConfigureAwait(false);
+                        this.SetStatus(ConnectionState.Connected);
+                    }
+                    catch (Exception ex)
+                    {
+                        this.logger.BluezError(ex, "Auto-reconnect attempt failed");
+                        await Task.Delay(ReconnectRetryDelay).ConfigureAwait(false);
+                    }
+                }
+            }
+            finally
+            {
+                Interlocked.Exchange(ref this.reconnecting, 0);
+            }
+        });
+    }
+
+    static readonly TimeSpan ReconnectRetryDelay = TimeSpan.FromSeconds(2);
 
 
     public void CancelConnection()
@@ -112,19 +151,127 @@ public partial class Peripheral : INativePeripheral
         {
             try
             {
-                this.Status = ConnectionState.Disconnecting;
-                this.connSubj.OnNext(ConnectionState.Disconnecting);
+                this.SetStatus(ConnectionState.Disconnecting);
                 await this.device.DisconnectAsync().ConfigureAwait(false);
-                this.Status = ConnectionState.Disconnected;
-                this.connSubj.OnNext(ConnectionState.Disconnected);
             }
             catch (Exception ex)
             {
                 this.logger.BluezError(ex, "Error disconnecting from device");
-                this.Status = ConnectionState.Disconnected;
-                this.connSubj.OnNext(ConnectionState.Disconnected);
+            }
+            finally
+            {
+                this.SetStatus(ConnectionState.Disconnected);
+                this.StopConnectionWatch();
             }
         });
+    }
+
+
+    readonly object statusLock = new();
+
+    // The connect call, the device's own PropertiesChanged and the scan's can all report the same transition -
+    // only a real change is emitted
+    void SetStatus(ConnectionState state)
+    {
+        lock (this.statusLock)
+        {
+            if (this.Status == state)
+                return;
+
+            this.Status = state;
+        }
+        this.connSubj.OnNext(state);
+    }
+
+
+    readonly object watchLock = new();
+    IDisposable? connectionWatch;
+    bool watchRequested;
+
+    void EnsureConnectionWatch()
+    {
+        lock (this.watchLock)
+        {
+            if (this.watchRequested)
+                return;
+
+            this.watchRequested = true;
+        }
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                var rule = new MatchRule
+                {
+                    Type = MessageType.Signal,
+                    Interface = BluezConstants.PropertiesInterface,
+                    Member = "PropertiesChanged",
+                    Path = this.device.ObjectPath
+                };
+
+                var match = await this.connection.AddMatchAsync(
+                    rule,
+                    static (Message msg, object? _) => msg,
+                    static (MessageNotification n) =>
+                    {
+                        // IsCompletion first: on a value notification, reading Exception throws, and a
+                        // handler that throws makes Tmds disconnect the whole connection.
+                        if (n.IsCompletion) return;
+                        var peripheral = (Peripheral)n.State!;
+                        try
+                        {
+                            var reader = n.Value.GetBodyReader();
+                            var iface = reader.ReadString();
+                            if (iface != BluezConstants.DeviceInterface)
+                                return;
+
+                            var changed = BluezDeviceProperties.Read(ref reader);
+                            if (changed.Connected != null)
+                                peripheral.ReceiveConnectionChange(changed.Connected.Value);
+                        }
+                        catch (Exception ex)
+                        {
+                            peripheral.logger.BluezError(ex, "Error processing device PropertiesChanged");
+                        }
+                    },
+                    emitOnCapturedContext: false,
+                    ObserverFlags.None,
+                    this
+                ).ConfigureAwait(false);
+
+                // CancelConnection may have run (or another watch landed) while the match was being added
+                bool dispose;
+                lock (this.watchLock)
+                {
+                    dispose = !this.watchRequested || this.connectionWatch != null;
+                    if (!dispose)
+                        this.connectionWatch = match;
+                }
+                if (dispose)
+                    match.Dispose();
+            }
+            catch (Exception ex)
+            {
+                lock (this.watchLock)
+                    this.watchRequested = false;
+
+                this.logger.BluezError(ex, "Could not watch the device connection state");
+            }
+        });
+    }
+
+
+    void StopConnectionWatch()
+    {
+        IDisposable? watch;
+        lock (this.watchLock)
+        {
+            this.watchRequested = false;
+            watch = this.connectionWatch;
+            this.connectionWatch = null;
+        }
+        watch?.Dispose();
     }
 
 
@@ -150,7 +297,7 @@ public partial class Peripheral : INativePeripheral
         .GetServices()
         .Select(services =>
         {
-            var svc = services.FirstOrDefault(x => x.Uuid.Equals(serviceUuid, StringComparison.OrdinalIgnoreCase));
+            var svc = services.FirstOrDefault(x => BluezUuid.AreEqual(x.Uuid, serviceUuid));
             return svc ?? throw new InvalidOperationException($"Service '{serviceUuid}' not found");
         });
 
@@ -177,7 +324,7 @@ public partial class Peripheral : INativePeripheral
         .GetCharacteristics(serviceUuid)
         .Select(chars =>
         {
-            var ch = chars.FirstOrDefault(x => x.Uuid.Equals(characteristicUuid, StringComparison.OrdinalIgnoreCase));
+            var ch = chars.FirstOrDefault(x => BluezUuid.AreEqual(x.Uuid, characteristicUuid));
             return ch ?? throw new InvalidOperationException($"Characteristic '{characteristicUuid}' not found in service '{serviceUuid}'");
         });
 
@@ -188,7 +335,7 @@ public partial class Peripheral : INativePeripheral
             throw new InvalidOperationException("GATT is not connected");
 
         var services = await this.DiscoverGattServicesAsync(ct).ConfigureAwait(false);
-        var service = services.FirstOrDefault(s => s.uuid.Equals(serviceUuid, StringComparison.OrdinalIgnoreCase));
+        var service = services.FirstOrDefault(s => BluezUuid.AreEqual(s.uuid, serviceUuid));
         if (service.path == null)
             throw new InvalidOperationException($"Service '{serviceUuid}' not found");
 
@@ -248,15 +395,18 @@ public partial class Peripheral : INativePeripheral
         => Observable.Create<BleCharacteristicResult>(ob =>
     {
         var cts = new CancellationTokenSource();
+        var token = cts.Token;
+        var gate = new object();
+        var disposed = false;
         IDisposable? signalSub = null;
 
         _ = Task.Run(async () =>
         {
             try
             {
-                var charPath = await this.FindCharacteristicPathAsync(serviceUuid, characteristicUuid, cts.Token).ConfigureAwait(false);
+                var charPath = await this.FindCharacteristicPathAsync(serviceUuid, characteristicUuid, token).ConfigureAwait(false);
                 var ch = new BluezGattCharacteristic(this.connection, charPath);
-                var flags = await ch.GetFlagsAsync(cts.Token).ConfigureAwait(false);
+                var flags = await ch.GetFlagsAsync(token).ConfigureAwait(false);
                 var charInfo = new BleCharacteristicInfo(
                     new BleServiceInfo(serviceUuid),
                     characteristicUuid,
@@ -273,7 +423,7 @@ public partial class Peripheral : INativePeripheral
                     Path = charPath
                 };
 
-                signalSub = await this.connection.AddMatchAsync(
+                var match = await this.connection.AddMatchAsync(
                     rule,
                     static (Message msg, object? _) => msg,
                     static (MessageNotification n) =>
@@ -324,19 +474,41 @@ public partial class Peripheral : INativePeripheral
                     new NotifyContext(serviceUuid, characteristicUuid, ob)
                 ).ConfigureAwait(false);
 
-                await ch.StartNotifyAsync(cts.Token).ConfigureAwait(false);
+                // the subscription may have been disposed while the match was being added - assigned afterwards,
+                // the match leaked and kept delivering to a dead observer
+                bool release;
+                lock (gate)
+                {
+                    release = disposed;
+                    if (!release)
+                        signalSub = match;
+                }
+                if (release)
+                {
+                    match.Dispose();
+                    return;
+                }
+
+                await ch.StartNotifyAsync(token).ConfigureAwait(false);
             }
             catch (Exception ex)
             {
-                if (!cts.IsCancellationRequested)
+                if (!token.IsCancellationRequested)
                     ob.OnError(ex);
             }
-        }, cts.Token);
+        }, token);
 
         return () =>
         {
+            IDisposable? sub;
+            lock (gate)
+            {
+                disposed = true;
+                sub = signalSub;
+                signalSub = null;
+            }
             cts.Cancel();
-            signalSub?.Dispose();
+            sub?.Dispose();
             cts.Dispose();
             // best-effort stop notify
             _ = Task.Run(async () =>
@@ -364,7 +536,7 @@ public partial class Peripheral : INativePeripheral
         .GetDescriptors(serviceUuid, characteristicUuid)
         .Select(descs =>
         {
-            var desc = descs.FirstOrDefault(x => x.Uuid.Equals(descriptorUuid, StringComparison.OrdinalIgnoreCase));
+            var desc = descs.FirstOrDefault(x => BluezUuid.AreEqual(x.Uuid, descriptorUuid));
             return desc ?? throw new InvalidOperationException($"Descriptor '{descriptorUuid}' not found");
         });
 
@@ -419,8 +591,7 @@ public partial class Peripheral : INativePeripheral
 
     internal void ReceiveConnectionChange(bool connected)
     {
-        this.Status = connected ? ConnectionState.Connected : ConnectionState.Disconnected;
-        this.connSubj.OnNext(this.Status);
+        this.SetStatus(connected ? ConnectionState.Connected : ConnectionState.Disconnected);
         this.logger.DeviceConnectionChanged(this.device.ObjectPath, connected);
     }
 
@@ -626,12 +797,12 @@ public partial class Peripheral : INativePeripheral
     async Task<string> FindCharacteristicPathAsync(string serviceUuid, string characteristicUuid, CancellationToken ct)
     {
         var services = await this.DiscoverGattServicesAsync(ct).ConfigureAwait(false);
-        var service = services.FirstOrDefault(s => s.uuid.Equals(serviceUuid, StringComparison.OrdinalIgnoreCase));
+        var service = services.FirstOrDefault(s => BluezUuid.AreEqual(s.uuid, serviceUuid));
         if (service.path == null)
             throw new InvalidOperationException($"Service '{serviceUuid}' not found");
 
         var chars = await this.DiscoverGattCharacteristicsAsync(service.path, ct).ConfigureAwait(false);
-        var ch = chars.FirstOrDefault(c => c.uuid.Equals(characteristicUuid, StringComparison.OrdinalIgnoreCase));
+        var ch = chars.FirstOrDefault(c => BluezUuid.AreEqual(c.uuid, characteristicUuid));
         if (ch.path == null)
             throw new InvalidOperationException($"Characteristic '{characteristicUuid}' not found in service '{serviceUuid}'");
 
@@ -643,7 +814,7 @@ public partial class Peripheral : INativePeripheral
     {
         var charPath = await this.FindCharacteristicPathAsync(serviceUuid, characteristicUuid, ct).ConfigureAwait(false);
         var descs = await this.DiscoverGattDescriptorsAsync(charPath, ct).ConfigureAwait(false);
-        var desc = descs.FirstOrDefault(d => d.uuid.Equals(descriptorUuid, StringComparison.OrdinalIgnoreCase));
+        var desc = descs.FirstOrDefault(d => BluezUuid.AreEqual(d.uuid, descriptorUuid));
         if (desc.path == null)
             throw new InvalidOperationException($"Descriptor '{descriptorUuid}' not found");
 

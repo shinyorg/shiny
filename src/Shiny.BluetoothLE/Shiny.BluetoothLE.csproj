@@ -18,6 +18,10 @@
         <ProjectReference Include="..\Shiny.BluetoothLE.Common\Shiny.BluetoothLE.Common.csproj" />
     </ItemGroup>
 
+    <ItemGroup>
+        <InternalsVisibleTo Include="Shiny.BluetoothLE.Tests" />
+    </ItemGroup>
+
     <!--
         The base target framework is also the Blazor WebAssembly build - AddBluetoothLE() registers the
         Web Bluetooth backend (Platforms\Net\Browser) behind an OperatingSystem.IsBrowser() check, which

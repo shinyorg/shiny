@@ -302,7 +302,7 @@ public partial class Peripheral : BluetoothGattCallback, INativePeripheral
 
     void EmitConnectionState(ConnectionState state)
     {
-        // runs on a discarded Task.Run - a throwing subscriber would otherwise surface as an unobserved task exception
+        // runs on the emission chain - a throwing subscriber would otherwise fault every emission after it
         try
         {
             if (this.connSubj.Value != state)
@@ -377,14 +377,48 @@ public partial class Peripheral : BluetoothGattCallback, INativePeripheral
         // the BleDelegate is fired by the BleManager.Start under ShinyBleBroadcastReceiver
         this.logger.ConnectionStateChange(status, newState);
 
+        // A late callback from a client this peripheral already closed (a reconnect replaced it, or
+        // CancelConnection ran) is not about the current link. Acted on, a late disconnect tore the NEW client
+        // down - Gatt nulled, its notifications cleared and its in-flight operations broken. Close() already
+        // reported the old client's Disconnected, so the callback is dropped.
+        var current = this.Gatt;
+        if (gatt != null && current != null && !IsSameGatt(gatt, current))
+        {
+            this.logger.LogDebug("Ignoring a connection state change from a closed GATT client: {Uuid}", this.Uuid);
+            return;
+        }
+
         if (newState == ProfileState.Disconnected)
             this.TearDownConnection(gatt);
 
         // Push subscriber notifications off the GATT callback thread. The Binder
         // callback thread is single-threaded; subscribers that await on a queued
         // operation deadlock further callbacks otherwise.
-        var nextState = newState.ToStatus();
-        Task.Run(() => this.EmitConnectionState(nextState));
+        this.QueueConnectionState(newState.ToStatus());
+    }
+
+
+    static bool IsSameGatt(BluetoothGatt a, BluetoothGatt b)
+        => ReferenceEquals(a, b) || Android.Runtime.JNIEnv.IsSameObject(a.Handle, b.Handle);
+
+
+    // Emissions leave the binder thread through one chain rather than a Task.Run each, which could run them out of
+    // order - a quick Connected/Disconnected pair could land as Disconnected then Connected, leaving the status
+    // stream (and auto-reconnect) believing a dropped link was up.
+    readonly object emitLock = new();
+    Task emitChain = Task.CompletedTask;
+
+    void QueueConnectionState(ConnectionState state)
+    {
+        lock (this.emitLock)
+        {
+            this.emitChain = this.emitChain.ContinueWith(
+                _ => this.EmitConnectionState(state),
+                CancellationToken.None,
+                TaskContinuationOptions.None,
+                TaskScheduler.Default
+            );
+        }
     }
 
 

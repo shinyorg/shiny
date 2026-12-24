@@ -95,5 +95,6 @@ public class AdvertisementData : IAdvertisementData
     readonly Lazy<AdvertisementServiceData[]?> serviceData;
     public AdvertisementServiceData[]? ServiceData => this.serviceData.Value;
 
-    public int? TxPower => this.Native.ScanRecord?.TxPowerLevel;
+    // ScanRecord reports Integer.MIN_VALUE when the advertisement carries no TX power level
+    public int? TxPower => this.Native.ScanRecord?.TxPowerLevel is int tx && tx != Int32.MinValue ? tx : null;
 }

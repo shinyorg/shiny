@@ -20,7 +20,7 @@ public partial class Peripheral : ICanPairPeripherals
         {
             sub = this.manager
                 .PeripheralIntents
-                .Where(x => x.Peripheral.Equals(this))
+                .Where(x => x.Peripheral.Uuid.Equals(this.Uuid, StringComparison.OrdinalIgnoreCase))
                 .Select(x => x.Intent)
                 .Subscribe(intent =>
                 {
@@ -51,7 +51,11 @@ public partial class Peripheral : ICanPairPeripherals
                 });
 
             if (!this.Native.CreateBond())
+            {
+                // throwing out of Subscribe never returns the disposer below, so the intent subscription leaked
+                sub?.Dispose();
                 throw new InvalidOperationException("Could not create bond");
+            }
         }
         return () => sub?.Dispose();
     });

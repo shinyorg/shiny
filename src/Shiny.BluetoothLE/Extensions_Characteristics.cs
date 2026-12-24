@@ -44,37 +44,27 @@ public static partial class Extensions
     {
         var mtu = peripheral.Mtu;
         var buffer = new byte[mtu];
-        var read = stream.Read(buffer, 0, buffer.Length);
-        var pos = read;
         var len = Convert.ToInt32(stream.Length);
-        var remaining = 0;
+        var pos = 0;
         var timeout = packetSendTimeout ?? TimeSpan.FromSeconds(5);
 
+        var read = stream.Read(buffer, 0, buffer.Length);
         while (!ct.IsCancellationRequested && read > 0)
         {
+            // Exactly the bytes this read produced, in a fresh array. Sending the whole buffer wrote whatever the
+            // previous read left past `read` (a short read mid-stream, or the tail of the last chunk) to the
+            // characteristic, and a shared buffer was overwritten under segments already handed to the observer.
+            var chunk = buffer.AsSpan(0, read).ToArray();
+            pos += read;
+
             await peripheral
-                .WriteCharacteristic(serviceUuid, characteristicUuid, buffer)
+                .WriteCharacteristic(serviceUuid, characteristicUuid, chunk)
                 .Timeout(timeout)
                 .ToTask(ct)
                 .ConfigureAwait(false);
 
-            //if (this.Value != buffer)
-            //{
-            //    trans.Abort();
-            //    throw new GattReliableWriteTransactionException("There was a mismatch response");
-            //}
-            var seg = new BleWriteSegment(buffer, pos, len);
-            ob.OnNext(seg);
-
-            remaining = len - pos;
-            if (remaining > 0 && remaining < mtu)
-            {
-                // readjust buffer -- we don't want to send extra garbage
-                buffer = new byte[remaining];
-            }
-
+            ob.OnNext(new BleWriteSegment(chunk, pos, len));
             read = stream.Read(buffer, 0, buffer.Length);
-            pos += read;
         }
         ob.OnCompleted();
 
@@ -255,14 +245,41 @@ public static partial class Extensions
     /// </summary>
     /// <param name="peripheral"></param>
     /// <returns></returns>
-    public static IObservable<int> HeartRateSensor(this IPeripheral peripheral)
-        => StandardIntObservable(peripheral, StandardUuids.HeartRateMeasurementSensor);
+    /// <remarks>
+    /// The Heart Rate Measurement characteristic (0x2A37) is notify-only, so this subscribes to its notifications
+    /// for as long as the subscription lives - one value per measurement the sensor sends.
+    /// </remarks>
+    public static IObservable<int> HeartRateSensor(this IPeripheral peripheral) => peripheral
+        .NotifyCharacteristic(StandardUuids.HeartRateMeasurementSensor.ServiceUuid, StandardUuids.HeartRateMeasurementSensor.CharacteristicUuid)
+        .Select(x => ParseHeartRateMeasurement(x.Data))
+        .Where(x => x != null)
+        .Select(x => x!.Value);
+
+
+    /// <summary>
+    /// Reads the beats per minute from a Heart Rate Measurement (0x2A37) value: bit 0 of the flags byte says whether
+    /// the value is a UINT8 or a little endian UINT16. Null when the value is too short to hold one.
+    /// </summary>
+    internal static int? ParseHeartRateMeasurement(byte[]? data)
+    {
+        if (data == null || data.Length < 2)
+            return null;
+
+        var isUInt16 = (data[0] & 0x01) != 0;
+        if (!isUInt16)
+            return data[1];
+
+        if (data.Length < 3)
+            return null;
+
+        return data[1] | (data[2] << 8);
+    }
 
 
     static IObservable<int> StandardIntObservable(IPeripheral peripheral, (string ServiceUuid, string CharacteristicUuid) uuid) => peripheral
         .ReadCharacteristic(uuid.ServiceUuid, uuid.CharacteristicUuid)
         .Where(x => x.Data != null && x.Data.Length > 0)
-        .Select(x => (int)x.Data[0]);
+        .Select(x => (int)x.Data![0]);
 }
 
 

@@ -102,6 +102,7 @@ public class PairingViewModel(IAccessorySetupManager setup, IBleManager ble)
 - `ShowPicker` returns `null` when the user dismisses the sheet or nothing is found. It throws
   `AccessorySetupException` for a real failure: `PickerAlreadyActive`, `Restricted`, `InvalidRequest` (bad filter, or a
   filter missing from Info.plist), `NotSupported`, `Failed`.
+- `ServiceUuid` takes `180D`, `0x180D` or a full 128-bit UUID on both platforms (iOS normalizes it before `CBUUID`).
 - Filters are validated up front: one of `ServiceUuid` / `CompanyIdentifier` is required; `ServiceData` needs
   `ServiceUuid`; `ManufacturerData` needs `CompanyIdentifier` (bytes after the 2 company-id bytes); masks match their
   data's length. `NameSubstring` narrows further. `RequiresPairing = true` makes the iOS sheet run LE bonding.
