@@ -36,11 +36,33 @@ public class AppleMdnsManager(ILogger<AppleMdnsManager> logger) : IMdnsManager
         var resolving = new Dictionary<string, NSNetService>();
         NSNetServiceBrowser? browser = null;
 
+        // Bonjour reports an instance once per interface it is seen on (Wi-Fi and Ethernet, say), and
+        // removes it once per interface too. Found goes out for the first sighting and Lost only when
+        // the last one is gone - otherwise a service still reachable on one link is reported lost
+        // when it leaves another. The browser's callbacks all run on the main queue.
+        var sightings = new Dictionary<string, int>();
+
         void OnFound(object? sender, NSNetServiceEventArgs args)
-            => this.OnServiceFound(args.Service, serviceType, config, channel, resolving);
+        {
+            var name = args.Service.Name;
+            var count = sightings.GetValueOrDefault(name) + 1;
+            sightings[name] = count;
+
+            if (count == 1)
+                this.OnServiceFound(args.Service, serviceType, config, channel, resolving);
+        }
 
         void OnRemoved(object? sender, NSNetServiceEventArgs args)
         {
+            var name = args.Service.Name;
+            var count = sightings.GetValueOrDefault(name) - 1;
+            if (count > 0)
+            {
+                sightings[name] = count;
+                return;
+            }
+            sightings.Remove(name);
+
             NSNetService? inFlight;
             lock (resolving)
                 resolving.Remove(args.Service.Name, out inFlight);

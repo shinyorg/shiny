@@ -44,6 +44,7 @@ sealed class MulticastSocketSet(MulticastEndpoint endpoint, ILogger logger) : ID
 
     // set once any send succeeds - see SendSafe for why it matters
     volatile bool anySendSucceeded;
+    volatile bool disposed;
 
 
     /// <summary>
@@ -66,6 +67,33 @@ sealed class MulticastSocketSet(MulticastEndpoint endpoint, ILogger logger) : ID
             lock (this.joinLock)
                 return this.joinedV4.Select(x => x.LocalAddress).Concat(this.GetLocalV6Addresses()).ToList();
         }
+    }
+
+
+    /// <summary>
+    /// The unicast addresses a publication should advertise on one interface - RFC 6762 section 15:
+    /// a peer on one link must not be handed the addresses of another, which it may not be able to
+    /// reach (or which collide with its own subnet). Falls back to <see cref="LocalAddresses"/> when
+    /// the interface is unknown (index 0) or has nothing to advertise.
+    /// </summary>
+    public IReadOnlyList<IPAddress> GetInterfaceAddresses(int interfaceIndex)
+    {
+        List<IPAddress>? addresses = null;
+        if (interfaceIndex != 0)
+        {
+            lock (this.joinLock)
+            {
+                if (this.interfaceAddresses.TryGetValue(interfaceIndex, out var known))
+                {
+                    addresses = known
+                        .Where(x => x.AddressFamily == AddressFamily.InterNetwork
+                            ? this.joinedV4.Any(m => m.LocalAddress.Equals(x))
+                            : x.AddressFamily == AddressFamily.InterNetworkV6 && (endpoint.IncludeIPv6LinkLocal || !x.IsIPv6LinkLocal))
+                        .ToList();
+                }
+            }
+        }
+        return addresses is { Count: > 0 } ? addresses : this.LocalAddresses;
     }
 
 
@@ -401,7 +429,7 @@ sealed class MulticastSocketSet(MulticastEndpoint endpoint, ILogger logger) : ID
     /// Multicasts a payload out of every joined interface, from the well known port.
     /// </summary>
     public Task SendMulticast(ReadOnlyMemory<byte> payload, CancellationToken ct = default)
-        => this.SendMulticastCore(_ => payload, this.socketV4, this.socketV6, ct);
+        => this.SendMulticastCore((_, _) => payload, null, this.socketV4, this.socketV6, ct);
 
 
     /// <summary>
@@ -409,7 +437,20 @@ sealed class MulticastSocketSet(MulticastEndpoint endpoint, ILogger logger) : ID
     /// the group being sent to, so the v4 and v6 datagrams are not identical.
     /// </summary>
     public Task SendMulticast(Func<AddressFamily, ReadOnlyMemory<byte>> payload, CancellationToken ct = default)
-        => this.SendMulticastCore(payload, this.socketV4, this.socketV6, ct);
+        => this.SendMulticastCore(PerFamily(payload), null, this.socketV4, this.socketV6, ct);
+
+
+    /// <summary>
+    /// Multicasts a payload built per interface (by index, 0 when unknown) - for responders whose
+    /// answers carry that interface's own addresses. With <paramref name="interfaceIndex"/> set,
+    /// only that interface is sent on.
+    /// </summary>
+    public Task SendMulticastPerInterface(
+        Func<int, AddressFamily, ReadOnlyMemory<byte>> payload,
+        int? interfaceIndex,
+        CancellationToken ct = default
+    )
+        => this.SendMulticastCore(payload, interfaceIndex, this.socketV4, this.socketV6, ct);
 
 
     /// <summary>
@@ -424,11 +465,23 @@ sealed class MulticastSocketSet(MulticastEndpoint endpoint, ILogger logger) : ID
     /// <inheritdoc cref="SendQuery(ReadOnlyMemory{byte}, CancellationToken)"/>
     public Task SendQuery(Func<AddressFamily, ReadOnlyMemory<byte>> payload, CancellationToken ct = default)
         => this.SendMulticastCore(
-            payload,
+            PerFamily(payload),
+            null,
             this.searchV4 ?? this.socketV4,
             this.searchV6 ?? this.socketV6,
             ct
         );
+
+
+    /// <summary>Builds each family's payload once, however many interfaces it goes out of.</summary>
+    static Func<int, AddressFamily, ReadOnlyMemory<byte>> PerFamily(Func<AddressFamily, ReadOnlyMemory<byte>> payload)
+    {
+        ReadOnlyMemory<byte>? v4 = null;
+        ReadOnlyMemory<byte>? v6 = null;
+        return (_, family) => family == AddressFamily.InterNetworkV6
+            ? v6 ??= payload(family)
+            : v4 ??= payload(family);
+    }
 
 
     /// <summary>
@@ -440,7 +493,9 @@ sealed class MulticastSocketSet(MulticastEndpoint endpoint, ILogger logger) : ID
         if (socket == null)
             return;
 
-        await this.sendLock.WaitAsync(ct).ConfigureAwait(false);
+        if (!await this.TryEnterSend(ct).ConfigureAwait(false))
+            return;
+
         try
         {
             await this.SendSafe(socket, payload, destination, ct).ConfigureAwait(false);
@@ -453,7 +508,8 @@ sealed class MulticastSocketSet(MulticastEndpoint endpoint, ILogger logger) : ID
 
 
     async Task SendMulticastCore(
-        Func<AddressFamily, ReadOnlyMemory<byte>> payload,
+        Func<int, AddressFamily, ReadOnlyMemory<byte>> payload,
+        int? onlyInterface,
         Socket? v4Socket,
         Socket? v6Socket,
         CancellationToken ct
@@ -463,32 +519,32 @@ sealed class MulticastSocketSet(MulticastEndpoint endpoint, ILogger logger) : ID
         List<int> v6;
         lock (this.joinLock)
         {
-            v4 = this.joinedV4.ToList();
-            v6 = this.joinedV6.ToList();
+            v4 = this.joinedV4.Where(x => onlyInterface == null || x.InterfaceIndex == onlyInterface).ToList();
+            v6 = this.joinedV6.Where(x => onlyInterface == null || x == onlyInterface).ToList();
         }
 
-        await this.sendLock.WaitAsync(ct).ConfigureAwait(false);
+        if (!await this.TryEnterSend(ct).ConfigureAwait(false))
+            return;
+
         try
         {
             if (v4Socket != null && v4.Count > 0)
             {
-                var v4Payload = payload(AddressFamily.InterNetwork);
                 foreach (var membership in v4)
                 {
                     // the group is joined on many interfaces but a datagram only leaves one, so the
                     // outbound interface has to be reselected before each send
                     if (TrySetOutboundV4(v4Socket, membership.LocalAddress))
-                        await this.SendSafe(v4Socket, v4Payload, this.destinationV4, ct).ConfigureAwait(false);
+                        await this.SendSafe(v4Socket, payload(membership.InterfaceIndex, AddressFamily.InterNetwork), this.destinationV4, ct).ConfigureAwait(false);
                 }
             }
 
             if (v6Socket != null && this.destinationV6 != null && v6.Count > 0)
             {
-                var v6Payload = payload(AddressFamily.InterNetworkV6);
                 foreach (var index in v6)
                 {
                     if (TrySetOutboundV6(v6Socket, index))
-                        await this.SendSafe(v6Socket, v6Payload, this.destinationV6, ct).ConfigureAwait(false);
+                        await this.SendSafe(v6Socket, payload(index, AddressFamily.InterNetworkV6), this.destinationV6, ct).ConfigureAwait(false);
                 }
             }
         }
@@ -496,6 +552,21 @@ sealed class MulticastSocketSet(MulticastEndpoint endpoint, ILogger logger) : ID
         {
             this.sendLock.Release();
         }
+    }
+
+
+    /// <summary>
+    /// Takes the send lock. False once the set is disposed - a send racing shutdown (a fire-and-forget
+    /// answer, a goodbye, a browse tick) has nothing to do rather than an
+    /// <see cref="ObjectDisposedException"/> to surface.
+    /// </summary>
+    async Task<bool> TryEnterSend(CancellationToken ct)
+    {
+        if (this.disposed)
+            return false;
+
+        await this.sendLock.WaitAsync(ct).ConfigureAwait(false);
+        return true;
     }
 
 
@@ -510,6 +581,11 @@ sealed class MulticastSocketSet(MulticastEndpoint endpoint, ILogger logger) : ID
         {
             return false;
         }
+        catch (ObjectDisposedException)
+        {
+            // the lease was released mid-send
+            return false;
+        }
     }
 
 
@@ -522,6 +598,11 @@ sealed class MulticastSocketSet(MulticastEndpoint endpoint, ILogger logger) : ID
         }
         catch (SocketException)
         {
+            return false;
+        }
+        catch (ObjectDisposedException)
+        {
+            // the lease was released mid-send
             return false;
         }
     }
@@ -657,12 +738,15 @@ sealed class MulticastSocketSet(MulticastEndpoint endpoint, ILogger logger) : ID
 
     public void Dispose()
     {
+        // the send lock is deliberately not disposed: a send still in flight (or one that started
+        // just before this) would hit an ObjectDisposedException on Release. SemaphoreSlim holds no
+        // unmanaged resource unless its wait handle is asked for, which it never is here.
+        this.disposed = true;
         lock (this.stateLock)
         {
             this.refCount = 0;
             this.Stop();
         }
-        this.sendLock.Dispose();
     }
 
 

@@ -133,14 +133,29 @@ public abstract class AbstractWifiManager(ILogger logger) : IWifiManager
 
 
     /// <summary>
-    /// Polls <see cref="GetCurrentNetwork"/> until the platform has assigned an address.
+    /// Polls <see cref="GetCurrentNetwork"/> until the device is on <paramref name="ssid"/> and the
+    /// platform has assigned an address.
     /// </summary>
     /// <remarks>
     /// Every platform reports a join the moment association succeeds, which is before DHCP has run.
     /// Handing back a <see cref="WifiNetworkInfo"/> with no address on it would be technically
-    /// accurate and useless, so the connect paths wait here instead.
+    /// accurate and useless, so the connect paths wait here instead. The SSID is checked too: the
+    /// previous network keeps its address until the switch completes, so an address alone would
+    /// report success while still on the old network.
     /// </remarks>
-    protected async Task<WifiNetworkInfo> WaitForAddress(string ssid, TimeSpan timeout, CancellationToken ct)
+    protected Task<WifiNetworkInfo> WaitForAddress(string ssid, TimeSpan timeout, CancellationToken ct)
+        => this.WaitForAddress(ssid, ssid, timeout, ct);
+
+
+    /// <summary>
+    /// Polls <see cref="GetCurrentNetwork"/> until the device is on <paramref name="expectedSsid"/>
+    /// (any network when null) and the platform has assigned an address.
+    /// </summary>
+    /// <param name="expectedSsid">The SSID to wait for, or null when it isn't known (a saved profile whose name may differ from its SSID).</param>
+    /// <param name="displayName">What to call the network in the timeout error.</param>
+    /// <param name="timeout">How long to wait.</param>
+    /// <param name="ct">Cancels the wait.</param>
+    protected async Task<WifiNetworkInfo> WaitForAddress(string? expectedSsid, string displayName, TimeSpan timeout, CancellationToken ct)
     {
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         cts.CancelAfter(timeout);
@@ -150,8 +165,8 @@ public abstract class AbstractWifiManager(ILogger logger) : IWifiManager
             while (true)
             {
                 var current = await this.GetCurrentNetwork(cts.Token).ConfigureAwait(false);
-                if (current?.IpAddresses.Count > 0)
-                    return current;
+                if (IsJoinedTo(current, expectedSsid))
+                    return current!;
 
                 await Task.Delay(500, cts.Token).ConfigureAwait(false);
             }
@@ -159,9 +174,19 @@ public abstract class AbstractWifiManager(ILogger logger) : IWifiManager
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
             // the linked token tripped on our own timeout rather than the caller cancelling
-            throw new WifiConnectionException($"Joined '{ssid}' but no address was assigned within {timeout}");
+            throw new WifiConnectionException($"Joined '{displayName}' but no address was assigned on it within {timeout}");
         }
     }
+
+
+    /// <summary>
+    /// True when <paramref name="current"/> has an address and is the network asked for. A network
+    /// whose SSID the platform withholds (no location permission) can't be told apart, so it counts.
+    /// </summary>
+    internal static bool IsJoinedTo(WifiNetworkInfo? current, string? expectedSsid)
+        => current != null &&
+           current.IpAddresses.Count > 0 &&
+           (String.IsNullOrEmpty(expectedSsid) || current.Ssid == null || current.Ssid == expectedSsid);
 
 
     /// <summary>

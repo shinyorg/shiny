@@ -25,10 +25,31 @@ namespace Shiny.Net.Wifi;
 public class LinuxWifiManager(ILogger<LinuxWifiManager> logger) : AbstractWifiManager(logger), IAsyncDisposable
 {
     readonly NmClient client = new();
-    readonly Lock watcherLock = new();
-    IDisposable? watcher;
-    int listenGeneration;
-    string? activeConnectionPath;
+    readonly INmWifiWatchSource? watchOverride;
+    CancellationTokenSource? listenCancel;
+    int readScheduled;
+
+
+    /// <summary>Watches added on something that is not a real bus - tests only.</summary>
+    internal LinuxWifiManager(ILogger<LinuxWifiManager> logger, INmWifiWatchSource watches) : this(logger)
+        => this.watchOverride = watches;
+
+
+    INmWifiWatchSource Watches => this.watchOverride ?? this.client;
+
+
+    /// <summary>The first wait before subscribing again after the bus dropped; doubles per failed attempt.</summary>
+    internal TimeSpan ResubscribeDelay { get; set; } = TimeSpan.FromSeconds(1);
+
+    /// <summary>The longest wait between attempts to subscribe again while the bus is unavailable.</summary>
+    internal TimeSpan MaxResubscribeDelay { get; set; } = TimeSpan.FromSeconds(30);
+
+    /// <summary>
+    /// How long a burst of signals is gathered into one re-read. NetworkManager emits a
+    /// PropertiesChanged per property and per object - every access point's signal strength included -
+    /// and each re-read is several D-Bus round trips.
+    /// </summary>
+    internal TimeSpan CoalesceDelay { get; set; } = TimeSpan.FromMilliseconds(150);
 
 
     public override WifiCapabilities Capabilities =>
@@ -52,7 +73,9 @@ public class LinuxWifiManager(ILogger<LinuxWifiManager> logger) : AbstractWifiMa
         catch (DBusExceptionBase ex)
         {
             // NetworkManager not being reachable is the same answer as no Wi-Fi device: nothing to
-            // report. A genuine protocol failure still propagates.
+            // report. A genuine protocol failure still propagates. The device path may be what went
+            // stale (a NetworkManager restart renumbers its objects), so the next read looks it up again.
+            this.Watches.ForgetDevice();
             logger.WifiError(ex, "Could not read the current network from NetworkManager");
             return null;
         }
@@ -89,42 +112,135 @@ public class LinuxWifiManager(ILogger<LinuxWifiManager> logger) : AbstractWifiMa
 
 
     protected override void StartListening()
-        => _ = this.StartWatching(Interlocked.Increment(ref this.listenGeneration));
-
-
-    async Task StartWatching(int generation)
     {
-        try
-        {
-            var subscription = await this.client
-                .WatchPropertiesChanged(this.RaiseChangedIfDifferent)
-                .ConfigureAwait(false);
-
-            lock (this.watcherLock)
-            {
-                // the last subscriber may have left while the match was being added - drop it
-                // rather than leave a match nobody will ever dispose
-                if (generation == this.listenGeneration)
-                    this.watcher = subscription;
-                else
-                    subscription.Dispose();
-            }
-            logger.WatcherStarted("NetworkManager PropertiesChanged");
-        }
-        catch (Exception ex)
-        {
-            logger.WifiError(ex, "Could not subscribe to NetworkManager property changes");
-        }
+        var cancel = new CancellationTokenSource();
+        this.listenCancel = cancel;
+        _ = this.Listen(cancel);
     }
 
 
     protected override void StopListening()
     {
-        lock (this.watcherLock)
+        // the loop owns the source and disposes it once it has seen the cancellation
+        var cancel = Interlocked.Exchange(ref this.listenCancel, null);
+        cancel?.Cancel();
+    }
+
+
+    /// <summary>
+    /// Keeps the watch alive for as long as anyone listens. A match rule dies with its D-Bus
+    /// connection, so when the bus drops the dead handles are disposed and the watch added again on a
+    /// new connection - backing off from <see cref="ResubscribeDelay"/> to <see cref="MaxResubscribeDelay"/>
+    /// while the bus is unavailable - and the network is re-read, because a change may have been
+    /// missed in between.
+    /// </summary>
+    async Task Listen(CancellationTokenSource cancel)
+    {
+        var ct = cancel.Token;
+        var delay = this.ResubscribeDelay;
+        var resubscribing = false;
+        try
         {
-            Interlocked.Increment(ref this.listenGeneration);
-            this.watcher?.Dispose();
-            this.watcher = null;
+            while (!ct.IsCancellationRequested)
+            {
+                var watch = await this.TryWatch(ct).ConfigureAwait(false);
+                if (watch != null)
+                {
+                    delay = this.ResubscribeDelay;
+                    if (resubscribing)
+                        this.RaiseChangedIfDifferent();
+
+                    resubscribing = true;
+                    await this.WaitForLoss(watch, ct).ConfigureAwait(false);
+
+                    // whatever dropped the bus may also have restarted NetworkManager
+                    this.Watches.ForgetDevice();
+                }
+                await Task.Delay(delay, ct).ConfigureAwait(false);
+                delay = TimeSpan.FromTicks(Math.Min(delay.Ticks * 2, this.MaxResubscribeDelay.Ticks));
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // StopListening
+        }
+        finally
+        {
+            cancel.Dispose();
+        }
+    }
+
+
+    async Task<NmWatch?> TryWatch(CancellationToken ct)
+    {
+        try
+        {
+            var watch = await this.Watches.Watch(this.OnSignal, ct).ConfigureAwait(false);
+            if (ct.IsCancellationRequested)
+            {
+                // StopListening ran while the subscription was in flight
+                watch.Dispose();
+                return null;
+            }
+            logger.WatcherStarted("NetworkManager PropertiesChanged");
+            return watch;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            return null;
+        }
+        catch (Exception ex)
+        {
+            logger.WifiError(ex, "Could not subscribe to NetworkManager property changes - retrying");
+            return null;
+        }
+    }
+
+
+    /// <summary>Returns once the watch's connection drops or listening stops, with the dead handles disposed either way.</summary>
+    async Task WaitForLoss(NmWatch watch, CancellationToken ct)
+    {
+        var stopped = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var registration = ct.Register(static x => ((TaskCompletionSource)x!).TrySetResult(), stopped);
+        try
+        {
+            var first = await Task.WhenAny(watch.Lost, stopped.Task).ConfigureAwait(false);
+            if (first == watch.Lost)
+                logger.WifiError(watch.Lost.Result ?? new WifiException("The D-Bus connection closed"), "Lost the D-Bus connection - watching NetworkManager again");
+        }
+        finally
+        {
+            watch.Dispose();
+        }
+    }
+
+
+    /// <summary>
+    /// Gathers a burst of signals into one re-read <see cref="CoalesceDelay"/> later. The flag is
+    /// cleared before the read starts, so a signal that lands during the read schedules another and
+    /// nothing is missed.
+    /// </summary>
+    void OnSignal()
+    {
+        if (Interlocked.Exchange(ref this.readScheduled, 1) == 0)
+            _ = this.ReadAfterDelay();
+    }
+
+
+    async Task ReadAfterDelay()
+    {
+        try
+        {
+            await Task.Delay(this.CoalesceDelay).ConfigureAwait(false);
+        }
+        finally
+        {
+            Volatile.Write(ref this.readScheduled, 0);
+
+            // a read after the last subscriber left would leave a stale "last seen" behind, and the
+            // next subscriber's first read would then match it and publish nothing
+            if (Volatile.Read(ref this.listenCancel) != null)
+                this.RaiseChangedIfDifferent();
         }
     }
 
@@ -213,7 +329,7 @@ public class LinuxWifiManager(ILogger<LinuxWifiManager> logger) : AbstractWifiMa
 
         try
         {
-            this.activeConnectionPath = await this.client
+            await this.client
                 .AddAndActivate(settings, device, specific, !request.Remember, ct)
                 .ConfigureAwait(false);
         }
@@ -267,21 +383,37 @@ public class LinuxWifiManager(ILogger<LinuxWifiManager> logger) : AbstractWifiMa
     }
 
 
+    /// <remarks>
+    /// Always asks the device what is active now. A path remembered from the last
+    /// <see cref="Connect(WifiConnectionRequest, CancellationToken)"/> goes stale as soon as anything
+    /// else (the user, autoconnect, a roam to another profile) changes the network.
+    /// </remarks>
     public override async Task Disconnect(CancellationToken ct = default)
     {
-        var path = this.activeConnectionPath;
-        if (path == null)
-        {
-            var device = await this.client.GetWifiDevicePath(ct).ConfigureAwait(false);
-            path = await this.client.GetActiveConnection(device, ct).ConfigureAwait(false);
-        }
+        var device = await this.client.GetWifiDevicePath(ct).ConfigureAwait(false);
+        var path = await this.client.GetActiveConnection(device, ct).ConfigureAwait(false);
 
-        if (path == null || path == NmConstants.NullPath)
+        if (String.IsNullOrEmpty(path) || path == NmConstants.NullPath)
             return;
 
-        await this.client.Deactivate(path, ct).ConfigureAwait(false);
-        this.activeConnectionPath = null;
+        try
+        {
+            await this.client.Deactivate(path, ct).ConfigureAwait(false);
+        }
+        catch (DBusErrorReplyException ex) when (IsAlreadyGone(ex))
+        {
+            // it went down on its own between the read and the call
+        }
+        catch (DBusExceptionBase ex)
+        {
+            throw new WifiPermissionException($"NetworkManager refused to disconnect - {ex.Describe()}. This needs the polkit action org.freedesktop.NetworkManager.network-control", ex);
+        }
     }
+
+
+    /// <summary>True when the connection being deactivated is no longer there to deactivate.</summary>
+    internal static bool IsAlreadyGone(DBusErrorReplyException ex)
+        => ex.ErrorName is NmClient.ConnectionNotActiveError or "org.freedesktop.DBus.Error.UnknownObject";
 
 
     /// <remarks>
@@ -301,7 +433,7 @@ public class LinuxWifiManager(ILogger<LinuxWifiManager> logger) : AbstractWifiMa
 
         try
         {
-            this.activeConnectionPath = await this.client
+            await this.client
                 .Activate(known.Path, device, ct)
                 .ConfigureAwait(false);
         }

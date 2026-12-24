@@ -452,7 +452,24 @@ public class AndroidMdnsManager(ILogger<AndroidMdnsManager> logger) : IMdnsManag
             : info.Host;
 #pragma warning restore CA1422
 
-        return host?.HostName;
+        return host == null ? null : HostNameWithoutLookup(host.ToString(), host.HostAddress);
+    }
+
+
+    /// <summary>
+    /// The host name an <c>InetAddress</c> was created with, or its address literal when it has none.
+    /// </summary>
+    /// <remarks>
+    /// <c>getHostName()</c> does a blocking reverse DNS lookup when the address was built from a
+    /// literal - which is how NsdManager builds them - stalling the NSD callback for as long as the
+    /// network's DNS takes to fail, and never returning the mDNS name anyway. <c>toString()</c> is
+    /// "name/literal" with an empty name when none was set, and never looks anything up.
+    /// </remarks>
+    internal static string? HostNameWithoutLookup(string? description, string? literal)
+    {
+        var slash = description?.IndexOf('/') ?? -1;
+        var name = slash > 0 ? description![..slash] : null;
+        return String.IsNullOrEmpty(name) ? literal : name;
     }
 
 

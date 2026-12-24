@@ -115,10 +115,10 @@ class LinuxHotspotSession(
     ILogger logger
 ) : IHotspotSession
 {
-    bool stopped;
+    int stopped;
 
     public HotspotInfo Info => info;
-    public bool IsRunning => !this.stopped;
+    public bool IsRunning => Volatile.Read(ref this.stopped) == 0;
 
 
     /// <remarks>
@@ -140,15 +140,43 @@ class LinuxHotspotSession(
 
     public async Task Stop(CancellationToken ct = default)
     {
-        if (this.stopped)
+        if (!this.IsRunning)
             return;
 
-        this.stopped = true;
-        await client.Deactivate(activeConnectionPath, ct).ConfigureAwait(false);
-        logger.HotspotStopped();
-        onEnded(this);
+        try
+        {
+            await client.Deactivate(activeConnectionPath, ct).ConfigureAwait(false);
+        }
+        catch (DBusErrorReplyException ex) when (LinuxWifiManager.IsAlreadyGone(ex))
+        {
+            // the access point already went down (the radio was switched off, another connection
+            // took the device, NetworkManager restarted) - stopped is what the caller wanted
+        }
+        catch (DBusExceptionBase ex)
+        {
+            // still up, so the session stays running and Stop can be called again
+            throw new WifiException($"NetworkManager could not take the access point down - {ex.Describe()}. The polkit action org.freedesktop.NetworkManager.network-control may be denied", ex);
+        }
+
+        // two overlapping Stops both get here (the second finds it already gone) - end it once
+        if (Interlocked.Exchange(ref this.stopped, 1) == 0)
+        {
+            logger.HotspotStopped();
+            onEnded(this);
+        }
     }
 
 
-    public async ValueTask DisposeAsync() => await this.Stop().ConfigureAwait(false);
+    public async ValueTask DisposeAsync()
+    {
+        try
+        {
+            await this.Stop().ConfigureAwait(false);
+        }
+        catch (WifiException ex)
+        {
+            // dispose must not throw - the access point is left to NetworkManager
+            logger.WifiError(ex, "Could not stop the hotspot while disposing it");
+        }
+    }
 }
