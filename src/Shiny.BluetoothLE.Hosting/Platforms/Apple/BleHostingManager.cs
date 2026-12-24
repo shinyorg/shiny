@@ -202,6 +202,8 @@ public partial class BleHostingManager : IBleHostingManager
             throw;
         }
 
+        // CoreBluetooth keeps the PSM published until it is unpublished, so the listener only ends when disposed
+        var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         return new L2CapInstance(
             psm,
             () =>
@@ -209,7 +211,9 @@ public partial class BleHostingManager : IBleHostingManager
                 manager.UnpublishL2CapChannel(psm);
                 manager.DidOpenL2CapChannel -= handler;
                 this.ReleaseL2CapManager(manager);
-            }
+                completion.TrySetResult();
+            },
+            completion.Task
         );
     }
 
@@ -310,10 +314,11 @@ public partial class BleHostingManager : IBleHostingManager
     public IReadOnlyList<IGattService> Services => this.services.Values.Cast<IGattService>().ToList();
 
 
-    // CoreBluetooth hands every write of one central's batch - several characteristics at once, or the parts of a
-    // long (queued) write - to a single didReceiveWriteRequests, and wants exactly one answer: respond(to:withResult:)
-    // with the first request and the result for the whole batch. Each characteristic used to subscribe on its own and
-    // answer every request it owned, so a long write was answered once per part and a batch several times over.
+    // CoreBluetooth hands every write of one central's batch - several characteristics at once, the parts of a long
+    // (queued) write, or several write-without-response packets - to a single didReceiveWriteRequests, and wants
+    // exactly one answer: respond(to:withResult:) with the first request and the result for the whole batch. Each
+    // characteristic used to subscribe on its own and answer every request it owned, so a long write was answered
+    // once per part and a batch several times over.
     async void OnWriteRequests(object? sender, CBATTRequestsEventArgs args)
     {
         var requests = args.Requests;
@@ -330,23 +335,29 @@ public partial class BleHostingManager : IBleHostingManager
                 .OfType<GattCharacteristic>()
                 .ToList();
 
-            // the parts of a long write are assembled per characteristic, so each handler runs once with the whole value
-            var queue = new PreparedWriteQueue<GattCharacteristic>();
+            var parts = new List<(GattCharacteristic Target, int Offset, byte[] Value)>(requests.Length);
             foreach (var request in requests)
             {
                 var target = characteristics.FirstOrDefault(x => x.HandlesWrite(request.Characteristic));
                 if (target == null)
                     result = CBATTError.WriteNotPermitted;
-                else if (!queue.Add(target, (int)request.Offset, request.Value?.ToArray() ?? []))
-                    result = CBATTError.InvalidAttributeValueLength;
+                else
+                    parts.Add((target, (int)request.Offset, request.Value?.ToArray() ?? []));
             }
 
+            // only the parts of a long write are joined - write-without-response packets each reach the handler, in order
+            var writes = result == CBATTError.Success ? WriteBatch.Assemble(parts) : null;
+            if (result == CBATTError.Success && writes == null)
+                result = CBATTError.InvalidAttributeValueLength;
+
             // a batch with any bad request is refused whole, as CoreBluetooth asks - none of it is applied
-            if (result == CBATTError.Success)
+            if (writes != null)
             {
                 var central = requests[0].Central;
-                // applied in order until a handler refuses its part - the rest of the batch is then left unapplied
-                foreach (var write in queue.Drain())
+                // applied in order until a handler refuses its part - the rest of the batch is then left unapplied.
+                // ApplyWrite completes once the handler has responded (or finished), so the batch is answered without
+                // waiting on work a handler does after calling Respond
+                foreach (var write in writes)
                 {
                     if (result == CBATTError.Success)
                         result = await write.Target.ApplyWrite(central, write.Offset, write.Value).ConfigureAwait(false);

@@ -5,6 +5,7 @@ using System.Reactive.Linq;
 using System.Reactive.Threading.Tasks;
 using System.Threading;
 using System.Threading.Tasks;
+using Android.Bluetooth;
 using Android.Bluetooth.LE;
 using Android.OS;
 using Java.Util;
@@ -92,7 +93,16 @@ public partial class BleHostingManager(AndroidPlatform platform) : IBleHostingMa
 
 
     public bool IsAdvertising => this.adCallbacks != null;
-    public IReadOnlyList<IGattService> Services => this.services.Values.Cast<IGattService>().ToArray();
+    public IReadOnlyList<IGattService> Services
+    {
+        get
+        {
+            // AddService writes the dictionary from the thread pool - every access takes its lock
+            lock (this.services)
+                return this.services.Values.Cast<IGattService>().ToArray();
+        }
+    }
+
 
     public async Task<IGattService> AddService(string uuid, bool primary, Action<IGattServiceBuilder> serviceBuilder)
     {
@@ -102,26 +112,60 @@ public partial class BleHostingManager(AndroidPlatform platform) : IBleHostingMa
         // Android adds one service at a time: until OnServiceAdded reports the last one, BluetoothGattServer.addService
         // refuses the next, so adding several services back to back failed. Adds are queued and each waits for its callback
         await this.serviceLock.WaitAsync().ConfigureAwait(false);
+        BluetoothGattServer? addedTo = null;
         try
         {
+            // checked before the native add: a duplicate used to be published, then refused by the dictionary, and
+            // stayed on the GATT server with no handlers - every request to it went unanswered
+            lock (this.services)
+            {
+                if (this.services.ContainsKey(uuid))
+                    throw new InvalidOperationException($"A service with UUID '{uuid}' has already been added");
+            }
+
+            // ClearServices closes the server under an add - the callback then never comes, so the wait ends there too
+            var closed = this.context
+                .ServerClosed
+                .Take(1)
+                .SelectMany(_ => System.Reactive.Linq.Observable.Throw<(GattStatus Status, BluetoothGattService Service)>(
+                    new InvalidOperationException($"The GATT server was closed while service '{uuid}' was being added")
+                ));
+
             var task = this.context
                 .WhenServiceAdded
                 .Where(x => x.Service.Uuid?.Equals(service.Native.Uuid) ?? false)
                 .Take(1)
+                .Amb(closed)
                 .Timeout(TimeSpan.FromSeconds(5))
                 .ToTask();
 
-            if (!this.context.Server.AddService(service.Native))
+            var server = this.context.Server;
+            if (!server.AddService(service.Native))
                 throw new InvalidOperationException("Service operation did not complete - look at logs");
 
+            addedTo = server;
             var (status, _) = await task.ConfigureAwait(false);
-            if (status != Android.Bluetooth.GattStatus.Success)
+            if (status != GattStatus.Success)
                 throw new InvalidOperationException($"Android could not add service '{uuid}' - status {status}");
 
-            this.services.Add(uuid, service);
+            lock (this.services)
+                this.services.Add(uuid, service);
         }
         catch
         {
+            // a timed out or failed add may still be (or become) published - take it off the server it went to, or it
+            // stays there with no handlers
+            if (addedTo != null)
+            {
+                try
+                {
+                    addedTo.RemoveService(service.Native);
+                }
+                catch
+                {
+                    // the server may have been closed meanwhile
+                }
+            }
             service.Dispose();
             throw;
         }
@@ -145,17 +189,20 @@ public partial class BleHostingManager(AndroidPlatform platform) : IBleHostingMa
     public void RemoveService(string serviceUuid)
     {
         var uuid = UUID.FromString(serviceUuid);
-        var s = this.services.ContainsKey(serviceUuid)
-            ? this.services[serviceUuid].Native
-            : this.context.Server.Services?.FirstOrDefault(x => x.Uuid?.Equals(uuid) ?? false);
+        GattService? removed;
+        bool empty;
+        lock (this.services)
+        {
+            this.services.Remove(serviceUuid, out removed);
+            empty = this.services.Count == 0;
+        }
 
-        if (s != null)
-            this.context.Server.RemoveService(s);
+        var native = removed?.Native ?? this.context.Server.Services?.FirstOrDefault(x => x.Uuid?.Equals(uuid) ?? false);
+        if (native != null)
+            this.context.Server.RemoveService(native);
 
-        if (this.services.Remove(serviceUuid, out var removed))
-            removed.Dispose();
-
-        if (this.services.Count == 0)
+        removed?.Dispose();
+        if (empty)
             this.Cleanup();
     }
 
@@ -236,7 +283,8 @@ public partial class BleHostingManager(AndroidPlatform platform) : IBleHostingMa
         var psm = Convert.ToUInt16(serverSocket!.Psm);
         var cts = new CancellationTokenSource();
 
-        _ = Task.Run(() => AcceptLoop.Run(
+        // giving up closes the server socket and faults Completion, so a holder of the PSM can open a new one
+        var completion = AcceptLoop.Start(
             () =>
             {
                 var socket = serverSocket.Accept();
@@ -269,8 +317,9 @@ public partial class BleHostingManager(AndroidPlatform platform) : IBleHostingMa
                     ? $"L2Cap accept on PSM {psm} failed {failures} times in a row - no longer accepting: {ex}"
                     : $"Error accepting L2Cap connection on PSM {psm}: {ex}"
             ),
+            () => serverSocket.Dispose(),
             cts.Token
-        ));
+        );
 
         return new L2CapInstance(
             psm,
@@ -278,7 +327,8 @@ public partial class BleHostingManager(AndroidPlatform platform) : IBleHostingMa
             {
                 cts.Cancel();
                 serverSocket.Dispose();
-            }
+            },
+            completion
         );
     }
 
@@ -306,10 +356,16 @@ public partial class BleHostingManager(AndroidPlatform platform) : IBleHostingMa
 
     void Cleanup()
     {
-        foreach (var service in this.services)
-            service.Value.Dispose();
+        List<GattService> removed;
+        lock (this.services)
+        {
+            removed = this.services.Values.ToList();
+            this.services.Clear();
+        }
 
-        this.services.Clear();
+        foreach (var service in removed)
+            service.Dispose();
+
         this.context.CloseServer();
     }
 

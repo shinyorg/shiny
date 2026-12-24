@@ -95,7 +95,8 @@ public static class L2CapFileServerExtensions
             {
                 cts.Cancel();
                 instance.Dispose();
-            }
+            },
+            instance.Completion
         );
     }
 

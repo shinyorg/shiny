@@ -47,6 +47,7 @@ public class GattCharacteristic : IGattCharacteristic, IGattCharacteristicBuilde
     public IGattCharacteristicBuilder SetWrite(Func<WriteRequest, Task> request, WriteOptions options = WriteOptions.Write)
     {
         this.onWrite = request;
+        options = options.Normalize();
 
         var enc = options.HasFlag(WriteOptions.EncryptionRequired);
         var auth = options.HasFlag(WriteOptions.AuthenticatedSignedWrites);
@@ -71,6 +72,7 @@ public class GattCharacteristic : IGattCharacteristic, IGattCharacteristicBuilde
     public IGattCharacteristicBuilder SetNotification(Func<CharacteristicSubscription, Task>? onSubscribe = null, NotificationOptions options = NotificationOptions.Notify)
     {
         this.onSubscribe = onSubscribe;
+        options = options.Normalize();
 
         if (options.HasFlag(NotificationOptions.Indicate))
             this.properties |= GattCharacteristicProperties.Indicate;

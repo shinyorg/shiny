@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using Shiny.BluetoothLE.Hosting.Infrastructure;
 
 namespace Shiny.BluetoothLE.Hosting;
 
@@ -62,6 +63,7 @@ public class GattCharacteristic : IGattCharacteristic, IGattCharacteristicBuilde
     public IGattCharacteristicBuilder SetWrite(Func<WriteRequest, Task> request, WriteOptions options = WriteOptions.Write)
     {
         this.OnWriteHandler = request;
+        options = options.Normalize();
         this.WriteOptions = options;
 
         if (options.HasFlag(WriteOptions.Write))
@@ -80,11 +82,13 @@ public class GattCharacteristic : IGattCharacteristic, IGattCharacteristicBuilde
     public IGattCharacteristicBuilder SetNotification(Func<CharacteristicSubscription, Task>? onSubscribe = null, NotificationOptions options = NotificationOptions.Notify)
     {
         this.OnSubscribeHandler = onSubscribe;
+        options = options.Normalize();
         this.NotifyOptions = options;
 
         if (options.HasFlag(NotificationOptions.Indicate))
             this.NativeProperties |= CharacteristicProperties.Indicate;
-        else
+
+        if (options.HasFlag(NotificationOptions.Notify))
             this.NativeProperties |= CharacteristicProperties.Notify;
 
         return this;

@@ -196,6 +196,28 @@ public class L2CapTicketBrokerTests : IDisposable
 
 
     [Fact]
+    public async Task AListenerThatGaveUpIsReopenedByTheNextReservation()
+    {
+        await this.broker.Reserve("a", TimeSpan.FromMinutes(1), (_, _) => Task.CompletedTask);
+        Assert.Equal(1, this.hosting.OpenCount);
+
+        this.hosting.FailListener();
+
+        // the broker lets go of the dead listener off the thread pool
+        var deadline = DateTime.UtcNow + Wait;
+        while (this.broker.Psm != 0 && DateTime.UtcNow < deadline)
+            await Task.Delay(10);
+
+        Assert.Equal(0, this.broker.Psm);
+        Assert.True(this.hosting.IsClosed);
+
+        await this.broker.Reserve("b", TimeSpan.FromMinutes(1), (_, _) => Task.CompletedTask);
+        Assert.Equal(2, this.hosting.OpenCount);
+        Assert.False(this.hosting.IsClosed);
+    }
+
+
+    [Fact]
     public async Task DisposingTheBrokerClosesTheListener()
     {
         await this.broker.Reserve("x", TimeSpan.FromMinutes(1), (_, _) => Task.CompletedTask);
@@ -254,12 +276,28 @@ public class L2CapTicketBrokerTests : IDisposable
         public void Connect(L2CapChannel channel)
             => (this.onOpen ?? throw new InvalidOperationException("No listener is open")).Invoke(channel);
 
+        TaskCompletionSource? completion;
+
+        /// <summary>Ends the open listener the way an accept loop that gave up does.</summary>
+        public void FailListener() => this.completion!.TrySetException(new IOException("adapter gone"));
+
         public Task<L2CapInstance> OpenL2Cap(bool secure, Action<L2CapChannel> onOpen)
         {
             this.OpenCount++;
             this.Secure = secure;
             this.onOpen = onOpen;
-            return Task.FromResult(new L2CapInstance(AssignedPsm, () => this.IsClosed = true));
+            this.IsClosed = false;
+            var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            this.completion = completion;
+            return Task.FromResult(new L2CapInstance(
+                AssignedPsm,
+                () =>
+                {
+                    this.IsClosed = true;
+                    completion.TrySetResult();
+                },
+                completion.Task
+            ));
         }
 
         public Task<AccessState> RequestAccess(bool advertise = true, bool connect = true) => Task.FromResult(AccessState.Available);
