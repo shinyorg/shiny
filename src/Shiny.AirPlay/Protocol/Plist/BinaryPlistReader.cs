@@ -16,6 +16,13 @@ internal ref struct BinaryPlistReader
     readonly int objectCount;
     readonly int offsetTableOffset;
 
+    // Objects can be shared, so a few hundred bytes of arrays that each reference the next one twice expand
+    // exponentially. Every object read, container slot and data byte copied out is charged against a budget
+    // proportional to the input: a plist whose containers are not shared (what CoreFoundation writes) uses a few
+    // units per input byte. Strings are immutable, so a shared one is decoded (and charged) once and reused.
+    readonly string?[] strings;
+    long budget;
+
 
     BinaryPlistReader(ReadOnlySpan<byte> data)
     {
@@ -40,7 +47,13 @@ internal ref struct BinaryPlistReader
         this.objectCount = (int)objects;
         this.offsetTableOffset = (int)table;
         this.TopObject = (int)top;
+        this.budget = BudgetFor(data.Length);
+        this.strings = new string?[this.objectCount];
     }
+
+
+    /// <summary>The work allowed for a plist of <paramref name="length"/> bytes.</summary>
+    internal static long BudgetFor(int length) => 8L * length + 4096;
 
 
     int TopObject { get; }
@@ -57,6 +70,8 @@ internal ref struct BinaryPlistReader
     {
         if (depth > MaxDepth)
             throw new FormatException("Binary plist nests too deeply (or contains a reference cycle)");
+
+        this.Charge(1);
 
         var offset = this.ObjectOffset(index);
         var marker = this.data[offset];
@@ -93,20 +108,13 @@ internal ref struct BinaryPlistReader
             case 0x4:
             {
                 var length = this.ReadCount(ref position, info);
+                this.Charge(length);
                 return this.Slice(position, length).ToArray();
             }
 
             case 0x5:
-            {
-                var length = this.ReadCount(ref position, info);
-                return Encoding.ASCII.GetString(this.Slice(position, length));
-            }
-
             case 0x6:
-            {
-                var length = this.ReadCount(ref position, info);
-                return Encoding.BigEndianUnicode.GetString(this.Slice(position, checked(length * 2)));
-            }
+                return this.ReadString(index, type, position, info);
 
             case 0x8:
             {
@@ -124,6 +132,7 @@ internal ref struct BinaryPlistReader
             {
                 var count = this.ReadCount(ref position, info);
                 var refs = this.Slice(position, checked(count * this.refSize));
+                this.Charge(count);
                 var list = new List<object>(count);
                 for (var i = 0; i < count; i++)
                     list.Add(this.ReadObject(this.ReadRef(refs, i), depth + 1));
@@ -134,6 +143,7 @@ internal ref struct BinaryPlistReader
             {
                 var count = this.ReadCount(ref position, info);
                 var refs = this.Slice(position, checked(count * 2 * this.refSize));
+                this.Charge(count);
                 var dictionary = new Dictionary<string, object>(count);
                 for (var i = 0; i < count; i++)
                 {
@@ -148,6 +158,30 @@ internal ref struct BinaryPlistReader
             default:
                 throw new FormatException($"Unsupported binary plist object marker 0x{marker:X2}");
         }
+    }
+
+
+    string ReadString(int index, int type, int position, int info)
+    {
+        var cached = this.strings[index];
+        if (cached == null)
+        {
+            var length = this.ReadCount(ref position, info);
+            this.Charge(length);
+            cached = type == 0x5
+                ? Encoding.ASCII.GetString(this.Slice(position, length))
+                : Encoding.BigEndianUnicode.GetString(this.Slice(position, checked(length * 2)));
+            this.strings[index] = cached;
+        }
+        return cached;
+    }
+
+
+    void Charge(int units)
+    {
+        this.budget -= units;
+        if (this.budget < 0)
+            throw new FormatException("Binary plist expands too far (shared objects referenced too many times)");
     }
 
 

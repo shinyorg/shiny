@@ -16,6 +16,12 @@ namespace Shiny.AirPlay.Protocol.Dacp;
 /// </summary>
 internal sealed class DacpServer : IAsyncDisposable
 {
+    // a receiver sends one bodiless GET per button press - nothing here needs more
+    internal const int MaxConnections = 8;
+    internal const int MaxBodyBytes = 4 * 1024;
+    internal static readonly TimeSpan IdleTimeout = TimeSpan.FromSeconds(30);
+    internal static readonly TimeSpan MessageTimeout = TimeSpan.FromSeconds(10);
+
     readonly TcpListener listener;
     readonly ILogger logger;
     readonly CancellationTokenSource cts = new();
@@ -42,7 +48,7 @@ internal sealed class DacpServer : IAsyncDisposable
         listener.Start();
 
         var server = new DacpServer(listener, logger);
-        _ = server.AcceptLoop(server.cts.Token);
+        _ = new RtspAcceptor(listener, MaxConnections, server.Handle, logger).Run(server.cts.Token);
 
         try
         {
@@ -71,32 +77,12 @@ internal sealed class DacpServer : IAsyncDisposable
     public void Unregister(string activeRemote) => this.handlers.TryRemove(activeRemote, out _);
 
 
-    async Task AcceptLoop(CancellationToken ct)
-    {
-        try
-        {
-            while (!ct.IsCancellationRequested)
-            {
-                var client = await this.listener.AcceptTcpClientAsync(ct).ConfigureAwait(false);
-                _ = this.Handle(new RtspConnection(client), ct);
-            }
-        }
-        catch (OperationCanceledException)
-        {
-        }
-        catch (ObjectDisposedException)
-        {
-        }
-        catch (Exception ex)
-        {
-            this.logger.LogDebug(ex, "DACP accept loop ended");
-        }
-    }
-
-
     async Task Handle(RtspConnection connection, CancellationToken ct)
     {
         await using var _ = connection;
+        connection.MaxBodyBytes = MaxBodyBytes;
+        connection.IdleTimeout = IdleTimeout;
+        connection.MessageTimeout = MessageTimeout;
         try
         {
             while (!ct.IsCancellationRequested)

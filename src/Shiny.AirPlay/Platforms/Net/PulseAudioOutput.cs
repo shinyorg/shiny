@@ -4,7 +4,11 @@ using Shiny.AirPlay.Infrastructure;
 namespace Shiny.AirPlay;
 
 
-/// <summary>Receiver speaker output on Linux. pa_simple_write blocks while the server buffer is full, which paces playout.</summary>
+/// <summary>
+/// Receiver speaker output on Linux. pa_simple_write blocks while the server buffer is full, which paces playout.
+/// Every call that uses the handle holds the gate, so Stop cannot free it under a Write or Flush in progress (Stop
+/// waits at most for one blocked write, a fraction of the 150 ms buffer).
+/// </summary>
 internal sealed class PulseAudioOutput(ILogger logger) : IAudioOutput
 {
     readonly object gate = new();
@@ -25,21 +29,23 @@ internal sealed class PulseAudioOutput(ILogger logger) : IAudioOutput
 
     public unsafe void Write(ReadOnlySpan<byte> pcm)
     {
-        var h = this.handle;
-        if (h == IntPtr.Zero)
-            return;
-
-        if (this.scratch.Length < pcm.Length)
-            this.scratch = new byte[pcm.Length];
-
-        var buffer = this.scratch.AsSpan(0, pcm.Length);
-        pcm.CopyTo(buffer);
-        AudioConvert.ApplyGain(buffer, this.volume);
-
-        fixed (byte* p = buffer)
+        lock (this.gate)
         {
-            if (PulseSimple.Write(h, p, (nuint)buffer.Length, out var error) < 0)
-                NetAirPlayLog.PulseWriteFailed(logger, PulseSimple.Describe(error));
+            if (this.handle == IntPtr.Zero)
+                return;
+
+            if (this.scratch.Length < pcm.Length)
+                this.scratch = new byte[pcm.Length];
+
+            var buffer = this.scratch.AsSpan(0, pcm.Length);
+            pcm.CopyTo(buffer);
+            AudioConvert.ApplyGain(buffer, this.volume);
+
+            fixed (byte* p = buffer)
+            {
+                if (PulseSimple.Write(this.handle, p, (nuint)buffer.Length, out var error) < 0)
+                    NetAirPlayLog.PulseWriteFailed(logger, PulseSimple.Describe(error));
+            }
         }
     }
 
@@ -49,9 +55,11 @@ internal sealed class PulseAudioOutput(ILogger logger) : IAudioOutput
 
     public void Flush()
     {
-        var h = this.handle;
-        if (h != IntPtr.Zero)
-            PulseSimple.Flush(h, out _);
+        lock (this.gate)
+        {
+            if (this.handle != IntPtr.Zero)
+                PulseSimple.Flush(this.handle, out _);
+        }
     }
 
 

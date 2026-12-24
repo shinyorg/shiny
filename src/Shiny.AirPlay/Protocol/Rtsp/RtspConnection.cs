@@ -14,7 +14,10 @@ namespace Shiny.AirPlay.Protocol.Rtsp;
 internal sealed class RtspConnection : IAsyncDisposable
 {
     const int MaxHeaderBytes = 64 * 1024;
-    const int MaxBodyBytes = 16 * 1024 * 1024;
+    const int InitialBodyBytes = 64 * 1024;
+
+    /// <summary>The default body cap, for responses read by our own sender.</summary>
+    public const int DefaultMaxBodyBytes = 16 * 1024 * 1024;
 
     readonly TcpClient? client;
     readonly SemaphoreSlim writeLock = new(1, 1);
@@ -46,6 +49,18 @@ internal sealed class RtspConnection : IAsyncDisposable
     public IPEndPoint LocalEndPoint { get; }
     public IPEndPoint RemoteEndPoint { get; }
     public bool IsEncrypted { get; private set; }
+
+    /// <summary>
+    /// The largest body <see cref="Read"/> accepts. Servers lower it for peers that have not authenticated. The body
+    /// buffer grows as bytes arrive, so a large Content-Length alone never allocates.
+    /// </summary>
+    public int MaxBodyBytes { get; set; } = DefaultMaxBodyBytes;
+
+    /// <summary>How long <see cref="Read"/> waits for the next message to start (null waits forever).</summary>
+    public TimeSpan? IdleTimeout { get; set; }
+
+    /// <summary>How long a message may take to arrive once it has started (null waits forever).</summary>
+    public TimeSpan? MessageTimeout { get; set; }
 
 
     public static async Task<RtspConnection> Connect(IPEndPoint endPoint, TimeSpan timeout, CancellationToken ct)
@@ -100,8 +115,31 @@ internal sealed class RtspConnection : IAsyncDisposable
     }
 
 
-    /// <summary>Reads the next whole message, or null when the peer closed the connection cleanly.</summary>
+    /// <summary>
+    /// Reads the next whole message, or null when the peer closed the connection cleanly. Throws
+    /// <see cref="TimeoutException"/> when <see cref="IdleTimeout"/> or <see cref="MessageTimeout"/> runs out.
+    /// </summary>
     public async Task<RtspMessage?> Read(CancellationToken ct)
+    {
+        if (this.IdleTimeout == null && this.MessageTimeout == null)
+            return await this.ReadCore(null, ct).ConfigureAwait(false);
+
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        if (this.IdleTimeout is { } idle)
+            timeout.CancelAfter(idle);
+
+        try
+        {
+            return await this.ReadCore(timeout, timeout.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            throw new TimeoutException($"Timed out reading from {this.RemoteEndPoint}");
+        }
+    }
+
+
+    async Task<RtspMessage?> ReadCore(CancellationTokenSource? timeout, CancellationToken ct)
     {
         string? startLine;
         do
@@ -111,6 +149,9 @@ internal sealed class RtspConnection : IAsyncDisposable
                 return null;
         }
         while (startLine.Length == 0);  // tolerate stray CRLFs between messages
+
+        // the message has started - the rest of it gets the (usually shorter) message timeout instead of the idle one
+        timeout?.CancelAfter(this.MessageTimeout ?? Timeout.InfiniteTimeSpan);
 
         var message = RtspMessage.FromStartLine(startLine)
             ?? throw new AirPlayException($"Malformed RTSP start line '{startLine}'");
@@ -138,7 +179,7 @@ internal sealed class RtspConnection : IAsyncDisposable
         if (lengthHeader != null && !int.TryParse(lengthHeader, NumberStyles.Integer, CultureInfo.InvariantCulture, out length))
             throw new AirPlayException($"Bad Content-Length '{lengthHeader}'");
 
-        if (length < 0 || length > MaxBodyBytes)
+        if (length < 0 || length > this.MaxBodyBytes)
             throw new AirPlayException($"Content-Length {length} out of range");
 
         if (length > 0)
@@ -176,10 +217,14 @@ internal sealed class RtspConnection : IAsyncDisposable
 
     async Task<byte[]> ReadExact(int count, CancellationToken ct)
     {
-        var result = new byte[count];
+        // grow with what actually arrives - allocating Content-Length up front lets a peer pin memory for free
+        var result = new byte[Math.Min(count, InitialBodyBytes)];
         var offset = 0;
         while (offset < count)
         {
+            if (offset == result.Length)
+                Array.Resize(ref result, (int)Math.Min(count, result.Length * 2L));
+
             if (this.bufferEnd == this.bufferStart)
             {
                 this.bufferStart = this.bufferEnd = 0;
@@ -188,7 +233,7 @@ internal sealed class RtspConnection : IAsyncDisposable
                     throw new AirPlayException("Connection closed in the middle of a body");
             }
 
-            var take = Math.Min(count - offset, this.bufferEnd - this.bufferStart);
+            var take = Math.Min(result.Length - offset, this.bufferEnd - this.bufferStart);
             Buffer.BlockCopy(this.buffer, this.bufferStart, result, offset, take);
             this.bufferStart += take;
             offset += take;
