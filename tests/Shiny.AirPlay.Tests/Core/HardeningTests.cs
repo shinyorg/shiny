@@ -289,6 +289,38 @@ public class HardeningTests
 
 
     [Fact]
+    public async Task Receiver_SetupFromAnotherConnection_ClosesTheReplacedConnection()
+    {
+        var (host, port) = await StartReceiver();
+        await using var _ = host;
+
+        await using var first = await Open(port);
+        Assert.Equal(200, (await Exchange(first, Announce("L16/44100/2", 1))).StatusCode);
+        Assert.Equal(200, (await Exchange(first, Setup(2))).StatusCode);
+
+        // the first connection's session is playing, so the server reads it with no idle timeout
+        await using var second = await Open(port);
+        Assert.Equal(200, (await Exchange(second, Announce("L16/44100/2", 1))).StatusCode);
+        Assert.Equal(200, (await Exchange(second, Setup(2))).StatusCode);
+
+        // the replaced sender is closed rather than left holding a connection slot
+        RtspMessage? read;
+        try
+        {
+            read = await first.Read(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(5));
+        }
+        catch (IOException)
+        {
+            read = null;
+        }
+        Assert.Null(read);
+
+        var options = await Exchange(second, RtspMessage.Request("OPTIONS", "*").WithCSeq(3));
+        Assert.Equal(200, options.StatusCode);
+    }
+
+
+    [Fact]
     public async Task Receiver_RefusesConnectionsOverTheCap_ThenAcceptsAgain()
     {
         var (host, port) = await StartReceiver();

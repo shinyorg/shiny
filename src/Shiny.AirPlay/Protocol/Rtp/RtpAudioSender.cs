@@ -54,9 +54,9 @@ internal sealed class RtpAudioSender : IDisposable
     public RtpAudioSender(AddressFamily family, ILogger logger)
     {
         this.logger = logger;
-        this.dataSocket = Bind(family);
-        this.controlSocket = Bind(family);
-        this.timingSocket = Bind(family);
+        this.dataSocket = UdpSockets.Bind(family);
+        this.controlSocket = UdpSockets.Bind(family);
+        this.timingSocket = UdpSockets.Bind(family);
         this.Ssrc = (uint)Random.Shared.Next();
         this.sequence = (ushort)Random.Shared.Next(ushort.MaxValue);
         this.timestamp = (uint)Random.Shared.Next();
@@ -263,15 +263,6 @@ internal sealed class RtpAudioSender : IDisposable
         {
             this.logger.LogDebug(ex, "RTP timing loop ended");
         }
-    }
-
-
-    static UdpClient Bind(AddressFamily family)
-    {
-        var any = family == AddressFamily.InterNetworkV6 ? IPAddress.IPv6Any : IPAddress.Any;
-        var client = new UdpClient(family);
-        client.Client.Bind(new IPEndPoint(any, 0));
-        return client;
     }
 
 

@@ -178,7 +178,16 @@ internal sealed class AirPlayAudioSession : IAirPlayAudioSession
                 await capture.DisposeAsync().ConfigureAwait(false);
                 throw;
             }
-            this.capture = capture;
+
+            // Close doesn't take captureLock (Start can wait seconds on a consent dialog), so it may have run while
+            // Start was pending: publish the capture, then check. Close sets disposed before it takes the capture,
+            // so one side or the other always sees it - and the exchange in StopCaptureCore stops it once.
+            Interlocked.Exchange(ref this.capture, capture);
+            if (Volatile.Read(ref this.disposed) == 1)
+            {
+                await this.StopCaptureCore().ConfigureAwait(false);
+                throw new AirPlayException($"The session to '{this.Device.Name}' closed while system audio capture was starting");
+            }
             this.logger.LogInformation("Streaming system audio to '{Device}'", this.Device.Name);
         }
         finally
@@ -204,11 +213,10 @@ internal sealed class AirPlayAudioSession : IAirPlayAudioSession
 
     async Task StopCaptureCore()
     {
-        var capture = this.capture;
+        var capture = Interlocked.Exchange(ref this.capture, null);
         if (capture == null)
             return;
 
-        this.capture = null;
         capture.Ended -= this.OnCaptureEnded;
         try
         {

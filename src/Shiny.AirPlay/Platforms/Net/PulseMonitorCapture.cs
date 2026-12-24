@@ -11,44 +11,49 @@ namespace Shiny.AirPlay;
 internal sealed class PulseMonitorCapture(ILogger logger) : ISystemAudioCapture
 {
     Thread? thread;
-    volatile bool running;
-    IntPtr handle;
+    Run? run;
 
     public event EventHandler<Exception?>? Ended;
 
 
     public Task Start(Action<ReadOnlySpan<byte>> onPcm, CancellationToken ct)
     {
-        if (this.running)
+        if (this.run is { Active: true })
             return Task.CompletedTask;
 
-        this.handle = PulseSimple.Open(PulseSimple.StreamRecord, PulseSimple.DefaultMonitor, "AirPlay system audio", AirPlayAudioFormat.Default, TimeSpan.FromMilliseconds(20));
-        this.running = true;
-        this.thread = new Thread(() => this.Loop(onPcm)) { IsBackground = true, Name = "AirPlay Pulse capture" };
+        var handle = PulseSimple.Open(PulseSimple.StreamRecord, PulseSimple.DefaultMonitor, "AirPlay system audio", AirPlayAudioFormat.Default, TimeSpan.FromMilliseconds(20));
+        var run = new Run();
+        this.run = run;
+        this.thread = new Thread(() => this.Loop(run, handle, onPcm)) { IsBackground = true, Name = "AirPlay Pulse capture" };
         this.thread.Start();
         return Task.CompletedTask;
     }
 
 
-    unsafe void Loop(Action<ReadOnlySpan<byte>> onPcm)
+    /// <summary>
+    /// The capture thread owns the handle and frees it once its last read has returned. Each start gets its own
+    /// <see cref="Run"/>, so a thread still stuck in a read after Stop never picks up a later start's flag.
+    /// </summary>
+    unsafe void Loop(Run run, IntPtr handle, Action<ReadOnlySpan<byte>> onPcm)
     {
         var buffer = new byte[352 * 4];
         Exception? failure = null;
         fixed (byte* p = buffer)
         {
-            while (this.running)
+            while (run.Active)
             {
-                if (PulseSimple.Read(this.handle, p, (nuint)buffer.Length, out var error) < 0)
+                if (PulseSimple.Read(handle, p, (nuint)buffer.Length, out var error) < 0)
                 {
                     failure = new AirPlayException($"PulseAudio capture failed - {PulseSimple.Describe(error)}");
-                    this.running = false;
+                    run.Active = false;
                 }
-                else
+                else if (run.Active)
                 {
                     onPcm(buffer);
                 }
             }
         }
+        PulseSimple.Free(handle);
 
         if (failure != null)
         {
@@ -60,18 +65,23 @@ internal sealed class PulseMonitorCapture(ILogger logger) : ISystemAudioCapture
 
     public Task Stop()
     {
-        this.running = false;
+        // the capture thread frees the handle when its read returns - freeing it here could pull it out from under
+        // a pa_simple_read that a stalled sound server keeps blocked for longer than we wait
+        if (this.run != null)
+            this.run.Active = false;
+
         if (this.thread != null && Thread.CurrentThread != this.thread)
             this.thread.Join(TimeSpan.FromSeconds(1));
 
-        if (this.handle != IntPtr.Zero)
-        {
-            PulseSimple.Free(this.handle);
-            this.handle = IntPtr.Zero;
-        }
         return Task.CompletedTask;
     }
 
 
     public async ValueTask DisposeAsync() => await this.Stop().ConfigureAwait(false);
+
+
+    sealed class Run
+    {
+        public volatile bool Active = true;
+    }
 }

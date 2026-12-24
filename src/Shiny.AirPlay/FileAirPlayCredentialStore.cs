@@ -7,10 +7,14 @@ namespace Shiny.AirPlay;
 
 /// <summary>
 /// Stores the pairing identity and paired devices as JSON in the app's data directory. Written with
-/// Utf8JsonWriter / read with JsonDocument so nothing depends on reflection-based serialization.
+/// Utf8JsonWriter / read with JsonDocument so nothing depends on reflection-based serialization. The file holds the
+/// controller's private key, so on Unix it is owner-only (0600, in a 0700 folder).
 /// </summary>
 internal sealed class FileAirPlayCredentialStore : IAirPlayCredentialStore
 {
+    const UnixFileMode OwnerOnlyFile = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+    const UnixFileMode OwnerOnlyDirectory = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
+
     readonly string path;
     readonly SemaphoreSlim gate = new(1, 1);
     State? state;
@@ -105,6 +109,10 @@ internal sealed class FileAirPlayCredentialStore : IAirPlayCredentialStore
         var loaded = new State();
         if (File.Exists(this.path))
         {
+            // files written by earlier versions were created with the default (often world-readable) mode
+            if (!OperatingSystem.IsWindows())
+                File.SetUnixFileMode(this.path, OwnerOnlyFile);
+
             using var doc = JsonDocument.Parse(File.ReadAllBytes(this.path));
             var root = doc.RootElement;
             if (root.TryGetProperty("identity", out var id))
@@ -135,7 +143,12 @@ internal sealed class FileAirPlayCredentialStore : IAirPlayCredentialStore
 
     void Save(State state)
     {
-        Directory.CreateDirectory(Path.GetDirectoryName(this.path)!);
+        var directory = Path.GetDirectoryName(this.path)!;
+        if (OperatingSystem.IsWindows())
+            Directory.CreateDirectory(directory);
+        else
+            Directory.CreateDirectory(directory, OwnerOnlyDirectory);
+
         using var stream = new MemoryStream();
         using (var writer = new Utf8JsonWriter(stream, new JsonWriterOptions { Indented = true }))
         {
@@ -162,7 +175,14 @@ internal sealed class FileAirPlayCredentialStore : IAirPlayCredentialStore
         }
 
         var temp = this.path + ".tmp";
-        File.WriteAllBytes(temp, stream.ToArray());
+        File.Delete(temp);   // the create mode below only applies to a new file
+        var options = new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write };
+        if (!OperatingSystem.IsWindows())
+            options.UnixCreateMode = OwnerOnlyFile;
+
+        using (var file = new FileStream(temp, options))
+            stream.WriteTo(file);
+
         File.Move(temp, this.path, overwrite: true);
     }
 }

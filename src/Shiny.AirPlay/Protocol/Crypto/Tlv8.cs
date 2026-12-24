@@ -52,35 +52,39 @@ internal static class Tlv8
     {
         var result = new Dictionary<byte, byte[]>();
         var offset = 0;
-        int previousType = -1;
 
         while (offset < data.Length)
         {
-            if (offset + 2 > data.Length)
-                throw new FormatException("TLV8 item is missing its length byte");
-
+            // measure the whole run of consecutive items of this type first, so a value split into many fragments
+            // is allocated and copied once rather than once per fragment
             var type = data[offset];
-            var length = data[offset + 1];
-            offset += 2;
-            if (offset + length > data.Length)
-                throw new FormatException($"TLV8 item 0x{type:X2} claims {length} bytes but only {data.Length - offset} remain");
-
-            var value = data.Slice(offset, length);
-            offset += length;
-
-            if (type == previousType && result.TryGetValue(type, out var existing))
+            var end = offset;
+            var total = 0;
+            do
             {
-                var merged = new byte[existing.Length + value.Length];
-                existing.CopyTo(merged, 0);
-                value.CopyTo(merged.AsSpan(existing.Length));
-                result[type] = merged;
-            }
-            else
-            {
-                result[type] = value.ToArray();
-            }
+                if (end + 2 > data.Length)
+                    throw new FormatException("TLV8 item is missing its length byte");
 
-            previousType = type;
+                var length = data[end + 1];
+                end += 2;
+                if (end + length > data.Length)
+                    throw new FormatException($"TLV8 item 0x{type:X2} claims {length} bytes but only {data.Length - end} remain");
+
+                end += length;
+                total += length;
+            }
+            while (end < data.Length && data[end] == type);
+
+            var value = new byte[total];
+            var position = 0;
+            while (offset < end)
+            {
+                var length = data[offset + 1];
+                data.Slice(offset + 2, length).CopyTo(value.AsSpan(position));
+                position += length;
+                offset += 2 + length;
+            }
+            result[type] = value;
         }
 
         return result;
