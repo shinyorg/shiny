@@ -30,8 +30,10 @@ internal static partial class L2CapSocket
     public const byte BDADDR_LE_PUBLIC = 1;
     public const byte BDADDR_LE_RANDOM = 2;
 
-    // Default MTU for LE CoC is 23, but with negotiation can grow to 65535. 4096 covers the common case.
-    const int ReadBufferSize = 4096;
+    // One read returns one SDU on a SOCK_SEQPACKET socket, and the kernel silently drops whatever does not fit the
+    // buffer. An LE CoC SDU can be up to 65535 bytes (the negotiated MTU), so a 4096-byte buffer truncated any larger
+    // SDU the peer sent.
+    const int ReadBufferSize = 65535;
 
 
     [LibraryImport("libc", EntryPoint = "socket", SetLastError = true)]

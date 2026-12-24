@@ -106,6 +106,77 @@ public class SharedBeaconScanTests
     }
 
 
+    [Fact]
+    public async Task EddystoneWhileRanging_SharesTheScan()
+    {
+        var ranging = new BleScanBeaconRangingManager(this.ble, this.options);
+        var eddystone = new BleEddystoneScanner(this.ble, this.options);
+        var ranged = new List<Beacon>();
+        var frames = new List<EddystoneFrame>();
+        var errors = new List<Exception>();
+
+        using var rangingSub = ranging.WhenBeaconRanged(new BeaconRegion("range", Uuid)).Subscribe(ranged.Add, errors.Add);
+        await WaitFor(() => this.ble.ActiveScans == 1);
+
+        using (eddystone.WhenFrameReceived().Subscribe(frames.Add, errors.Add))
+        {
+            // restarted once with a configuration that covers both - still exactly one scan
+            await WaitFor(() => this.ble.Subscriptions == 2);
+            Assert.Equal(1, this.ble.ActiveScans);
+            Assert.Equal(0, this.ble.Rejected);
+            Assert.Empty(errors);
+
+            // iBeacons advertise no service UUID, so a filtered scan would hide them
+            Assert.Empty(this.ble.LastConfig!.ServiceUuids);
+
+            this.ble.Advertise(Uuid, 1, 2);
+            this.ble.AdvertiseEddystone("https://shinylib.net/");
+            Assert.Single(ranged);
+            var url = Assert.IsType<EddystoneUrlFrame>(Assert.Single(frames));
+            Assert.Equal("https://shinylib.net/", url.Url);
+        }
+
+        // Eddystone gone - ranging carries on alone
+        await WaitFor(() => this.ble.Subscriptions == 3);
+        Assert.Equal(1, this.ble.ActiveScans);
+        Assert.Empty(errors);
+    }
+
+
+    [Fact]
+    public async Task EddystoneAlone_FiltersOnItsServiceUuid()
+    {
+        var eddystone = new BleEddystoneScanner(this.ble, this.options);
+        using var sub = eddystone.WhenFrameReceived().Subscribe();
+        await WaitFor(() => this.ble.ActiveScans == 1);
+
+        Assert.Contains(EddystoneParser.ServiceUuid, this.ble.LastConfig!.ServiceUuids);
+    }
+
+
+    [Fact]
+    public async Task EddystoneScanError_IsNotReplayedToLaterSubscribers()
+    {
+        var eddystone = new BleEddystoneScanner(this.ble, this.options);
+        this.ble.FailNextScanWith = new InvalidOperationException("adapter off");
+
+        var first = new List<Exception>();
+        using (eddystone.WhenFrameReceived().Subscribe(_ => { }, first.Add))
+            await WaitFor(() => first.Count == 1);
+
+        // a later subscriber gets a new scan, not the old error
+        var frames = new List<EddystoneFrame>();
+        var second = new List<Exception>();
+        using var sub = eddystone.WhenFrameReceived().Subscribe(frames.Add, second.Add);
+        await WaitFor(() => this.ble.ActiveScans == 1);
+
+        this.ble.AdvertiseEddystone("https://shinylib.net/");
+        Assert.Empty(second);
+        Assert.Single(frames);
+        Assert.Equal(2, this.ble.Subscriptions);
+    }
+
+
     static async Task WaitFor(Func<bool> condition)
     {
         for (var i = 0; i < 100 && !condition(); i++)
@@ -131,8 +202,18 @@ public class SharedBeaconScanTests
             => this.current.OnNext(new ScanResult(
                 this.peripheral,
                 -60,
-                new Advertisement(new ManufacturerData(IBeaconPacket.AppleCompanyId, IBeaconPacket.Build(uuid, major, minor)))
+                new Advertisement(new ManufacturerData(IBeaconPacket.AppleCompanyId, IBeaconPacket.Build(uuid, major, minor)), null)
             ));
+
+        public void AdvertiseEddystone(string url)
+            => this.current.OnNext(new ScanResult(
+                this.peripheral,
+                -60,
+                new Advertisement(null, [new AdvertisementServiceData("FEAA", EddystoneBuilder.BuildUrl(url))])
+            ));
+
+        public ScanConfig? LastConfig { get; private set; }
+        public Exception? FailNextScanWith { get; set; }
 
         public AccessState CurrentAccess => AccessState.Available;
         public IObservable<AccessState> RequestAccess() => Observable.Return(AccessState.Available);
@@ -151,6 +232,16 @@ public class SharedBeaconScanTests
                 throw new InvalidOperationException("There is already an active scan");
             }
             Interlocked.Increment(ref this.subscriptions);
+            this.LastConfig = scanConfig;
+
+            var fail = this.FailNextScanWith;
+            if (fail != null)
+            {
+                this.FailNextScanWith = null;
+                Interlocked.Decrement(ref this.active);
+                ob.OnError(fail);
+                return () => { };
+            }
 
             var subject = new Subject<ScanResult>();
             this.current = subject;
@@ -164,11 +255,10 @@ public class SharedBeaconScanTests
     }
 
 
-    sealed record Advertisement(ManufacturerData? ManufacturerData) : IAdvertisementData
+    sealed record Advertisement(ManufacturerData? ManufacturerData, AdvertisementServiceData[]? ServiceData) : IAdvertisementData
     {
         public string? LocalName => null;
         public bool? IsConnectable => false;
-        public AdvertisementServiceData[]? ServiceData => null;
         public string[]? ServiceUuids => null;
         public int? TxPower => null;
     }

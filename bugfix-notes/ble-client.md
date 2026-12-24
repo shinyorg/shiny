@@ -32,16 +32,14 @@ None of the code touched here has changed since v7.3.2, so every user-visible fi
 | T4 AccessorySetup 0x180D vs CBUUID | fixed | `AccessoryFilterValidator.cs`, `Platforms/iOS/AccessorySetupManager.cs` | `ToCBUuidString` normalizes (strip `0x`/braces/whitespace) before `CBUUID.FromString`. |
 | T4 Windows hard-coded -80 dBm filter | fixed | `Platforms/Windows/BleManager.cs` | SignalStrengthFilter thresholds removed. |
 | T4 Linux advertising registration race | skipped | - | Advertising is BLE Hosting (`Shiny.BluetoothLE.Hosting.Linux`); the Linux client has no advertising code. Left for the hosting agent. |
+| Follow-up: Eddystone shares the beacon scan | fixed | `Shiny.Beacons/Platforms/Shared/BeaconScanFeed.cs`, `BleEddystoneScanner.cs`, `BeaconScanConfigFactory.cs` (`CreateShared`), `IBeaconConverter.cs` + `EddystoneConverter.cs` (new, parsing moved out of the scanners) | The feed now fans out raw scan results to three consumer kinds (ranging, monitoring, Eddystone), each converting with its own RSSI filter set. Scan config covers what is subscribed: Eddystone alone filters on FEAA as before; with iBeacon it is the union of the filters (Android: Apple manufacturer filter + FEAA; elsewhere unfiltered unless `ServiceUuids` are set, since a service filter would hide iBeacons). `BleEddystoneScanner` keeps its public ctor/API but no longer caches a `Publish().RefCount()`: `IBleManager.Scan` is cold and the feed forgets a failed scan, so a later `WhenFrameReceived()` starts a new scan instead of receiving the old error. `BleBeaconScanner` (public) is unchanged in behaviour, now uses `IBeaconConverter`. |
+| Follow-up: Linux client L2CAP read buffer | fixed | `Shiny.BluetoothLE.Linux/Bluez/L2CapSocket.cs` | `ReadBufferSize` 4096 -> 65535 (max LE CoC SDU), matching the hosting side; a SOCK_SEQPACKET read silently drops what does not fit the buffer. |
 | T4 ManagedBeaconScan list race | fixed | `Shiny.Beacons/Managed/ManagedBeaconScan.cs` | List mutations (batch apply, stale sweep, clear) under one lock. |
 
 Also: fixed a pre-existing CS8602 in `Extensions_Characteristics.StandardIntObservable` (`x.Data!`), and `IsScanning`
 tidy-ups in the touched scan paths.
 
 Not done / for the lead:
-- `BleEddystoneScanner` still starts its own scan, so Eddystone scanning + iBeacon ranging/monitoring conflict on
-  Android/Linux the same way #12 did. It also caches a `Publish().RefCount()` forever, so after one scan error every
-  later `WhenFrameReceived()` subscriber gets the error immediately. Not in my item list; the shared feed could take
-  it as a third consumer kind.
 - Linux: `StopDiscovery` after a stop is fire-and-forget and can race a scan started right after it (pre-existing).
 
 ## 2. Release notes
@@ -64,6 +62,8 @@ Not done / for the lead:
 - type=fix platform=Windows: Scans no longer silently drop peripherals weaker than -80 dBm.
 - type=fix platform=Windows: `WhenStatusChanged()` no longer emits the same state twice in a row.
 - type=fix: `HeartRateSensor()` now subscribes to Heart Rate Measurement notifications and returns the beats per minute (8 or 16-bit); before, it tried to read the notify-only characteristic and returned the flags byte.
+- type=fix: MCUmgr: the rest of a late multi-fragment SMP response no longer breaks framing for the next request, which used to time out.
+- type=fix platform=Linux: L2CAP channels no longer cut incoming packets (SDUs) larger than 4096 bytes short; the read buffer now holds the largest LE credit-based SDU (65535 bytes).
 - type=fix: `WriteCharacteristicBlob()` no longer writes leftover bytes from the previous chunk when the stream returns a short read or at the end of the stream.
 - type=fix platform=Blazor: Short UUIDs such as `180D` now work for chooser filters, services, characteristics and descriptors - Web Bluetooth rejected them before.
 - type=fix platform=Blazor: Two subscribers to the same characteristic's notifications no longer receive every value twice, and the first to unsubscribe no longer stops notifications for the other.
@@ -71,17 +71,17 @@ Not done / for the lead:
 
 #### Beacons
 - type=fix: Ranging and monitoring now share one BLE scan on Android, Windows, Linux and Blazor - ranging used to throw "There is already an active scan" while monitoring ran, and monitoring kept failing while ranging ran.
+- type=fix: Eddystone scanning (`IEddystoneScanner.WhenFrameReceived()`) now shares the same BLE scan as ranging and monitoring, so reading Eddystone while ranging or monitoring no longer fails with "There is already an active scan" on Android and Linux; and after one scan error, later subscribers start a new scan instead of failing immediately with the old error.
 - type=fix: `ManagedBeaconScan` no longer corrupts its beacon list when a batch of sightings and the stale-beacon sweep run at the same time.
 
 #### Accessory Setup
 - type=fix platform=iOS: A `ServiceUuid` written as `0x180D` (accepted by validation) no longer fails the picker - it is normalized before it reaches `CBUUID`.
 
-#### MCUmgr
-(no `#### MCUmgr` heading exists yet - create it, or file under `#### BluetoothLE`)
-- type=fix: The rest of a late multi-fragment SMP response no longer breaks framing for the next request, which used to time out.
-
 #### Classic Bluetooth
 - type=fix platform=Windows: `Discover()` now finds devices that appear during the inquiry, not only the ones Windows had cached.
+
+Note: the MCUmgr note is filed under `#### BluetoothLE` (prefixed "MCUmgr:") at the coordinator's request - there is
+no `#### MCUmgr` heading in `client/release-notes.mdx`.
 
 ## 3. Docs changes
 
@@ -90,7 +90,7 @@ Not done / for the lead:
   Mention that `ReadRssi()` throws `NotSupportedException` on Windows and Blazor, that `TxPower` is null when absent,
   and that Windows no longer applies a -80 dBm scan filter. Linux page/section: short UUIDs work, scan results include
   manufacturer/service data, disconnects are reported after a scan stops.
-- `src/content/docs/client/beacons/`: ranging and monitoring share one BLE scan (Android/Windows/Linux/Blazor) - ranging
+- `src/content/docs/client/beacons/`: ranging, monitoring and Eddystone scanning share one BLE scan (Android/Windows/Linux/Blazor) - ranging
   while monitoring is supported; Linux beacons now work (they returned nothing before).
 - `src/content/docs/client/accessorysetup/` (if it lists accepted UUID forms): `0x180D` accepted on both platforms.
 
@@ -120,6 +120,14 @@ Tests (all passed):
 - `tests/Shiny.BluetoothLE.Common.Tests` - 117 passed; `tests/Shiny.Bluetooth.Tests` - 39 passed.
 - `tests/Shiny.TrimTests/run.sh` - 18/18 passed trimmed, including 3 new BLE scenarios (no-TX-power advertisement,
   StopScan stops the browser scan, two notify subscribers share one browser subscription).
+
+Follow-up commit (Eddystone on the shared feed, Linux L2CAP buffer, MCUmgr note moved):
+- Builds: `src/Shiny.Beacons` all 6 TFMs (net11.0, -android, -ios, -maccatalyst, -macos, -windows with
+  `-p:EnableWindowsTargeting=true`) and `src/Shiny.BluetoothLE.Linux` - 0 errors, no IL warnings, no new warnings.
+- Tests: `Shiny.Beacons.Tests` 90 passed (3 new: Eddystone + ranging share one scan with a config that keeps iBeacons;
+  Eddystone alone filters on FEAA; a scan error is not replayed to a later `WhenFrameReceived()` subscriber),
+  `Shiny.BluetoothLE.Tests` 18 passed, `Shiny.BluetoothLE.Linux.Tests` 24 passed. No browser code changed, so
+  TrimTests were not rerun.
 
 Not verified: anything needing hardware - Linux/BlueZ (the CLAUDE.md "verify on a real bus" step was not run),
 Android GATT callback ordering, Apple delegate re-take, Windows watcher behaviour.

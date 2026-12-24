@@ -23,16 +23,9 @@ namespace Shiny.Beacons;
 /// </remarks>
 public class BleBeaconScanner
 {
-    // A monitoring scan can run for days in a busy environment, and every distinct beacon identity
-    // it has ever heard owns a filter. The samples inside each one age out on their own, but the
-    // dictionary itself does not - so empty filters are swept periodically rather than never.
-    const int PruneEvery = 500;
-
     readonly IBleManager bleManager;
-    readonly BeaconRangingOptions options;
-    readonly RssiFilterSet filters;
+    readonly IBeaconConverter converter;
     readonly IObservable<Beacon> scanner;
-    int sinceLastPrune;
 
 
     /// <summary>
@@ -46,15 +39,14 @@ public class BleBeaconScanner
     public BleBeaconScanner(IBleManager bleManager, BeaconRangingOptions options, ScanConfig? scanConfig = null)
     {
         this.bleManager = bleManager;
-        this.options = options;
-        this.filters = new RssiFilterSet(options);
+        this.converter = new IBeaconConverter(options);
 
         this.scanner = this.bleManager
             .Scan(scanConfig)
-            .Select(this.ToBeacon)
+            .Select(this.converter.Convert)
             .Where(x => x != null)
             .Select(x => x!)
-            .Finally(() => this.filters.Clear())
+            .Finally(this.converter.Clear)
             .Publish()
             .RefCount();
     }
@@ -72,49 +64,4 @@ public class BleBeaconScanner
     /// <param name="region">The region to filter to.</param>
     public IObservable<Beacon> WhenBeaconSeen(BeaconRegion region)
         => this.scanner.Where(region.IsBeaconInRegion);
-
-
-    Beacon? ToBeacon(ScanResult result)
-    {
-        var manufacturerData = result.AdvertisementData?.ManufacturerData;
-        if (manufacturerData?.Data == null)
-            return null;
-
-        var isBeacon = this.options.AllowNonAppleCompanyId
-            ? IBeaconPacket.IsIBeacon(manufacturerData.Data)
-            : IBeaconPacket.IsIBeacon(manufacturerData.CompanyId, manufacturerData.Data);
-
-        if (!isBeacon)
-            return null;
-
-        var parsed = IBeaconPacket.Read(manufacturerData.Data);
-        if (parsed == null)
-            return null;
-
-        var (uuid, major, minor, advertisedTxPower) = parsed.Value;
-        var identity = new BeaconIdentity(uuid, major, minor);
-
-        // a beacon that calibrates itself at 0 dBm is not calibrated at all
-        var txPower = advertisedTxPower == 0 ? this.options.DefaultTxPower : advertisedTxPower;
-
-        var filtered = this.filters.Add(identity.ToString(), result.Rssi);
-        var distance = this.options.DistanceEstimator.Estimate(filtered, txPower);
-
-        if (++this.sinceLastPrune >= PruneEvery)
-        {
-            this.sinceLastPrune = 0;
-            this.filters.PruneIdle();
-        }
-
-        return new Beacon(
-            uuid,
-            major,
-            minor,
-            result.Rssi,
-            this.options.ToProximity(distance),
-            distance,
-            advertisedTxPower,
-            this.options.TimeProvider.GetUtcNow()
-        );
-    }
 }

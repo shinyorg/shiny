@@ -1,9 +1,7 @@
 using System;
-using System.Linq;
 using System.Reactive.Linq;
 using System.Reactive.Threading.Tasks;
 using System.Threading.Tasks;
-using Shiny.Beacons.Infrastructure;
 using Shiny.BluetoothLE;
 
 namespace Shiny.Beacons;
@@ -14,18 +12,14 @@ namespace Shiny.Beacons;
 /// </summary>
 /// <remarks>
 /// Eddystone is service data under UUID 0xFEAA rather than manufacturer data, so CoreBluetooth
-/// passes it through untouched - unlike iBeacon. The scan filters on that service UUID, which also
-/// happens to be what iOS requires before it will deliver scan results to a backgrounded app.
+/// passes it through untouched - unlike iBeacon. On its own the scan filters on that service UUID, which also
+/// happens to be what iOS requires before it will deliver scan results to a backgrounded app; while iBeacon
+/// ranging or monitoring shares the scan it is widened to cover both.
 /// </remarks>
 public class BleEddystoneScanner : IEddystoneScanner
 {
-    // see BleBeaconScanner - the filter dictionary needs sweeping on a long-running scan
-    const int PruneEvery = 500;
-
     readonly IBleManager bleManager;
     readonly BeaconRangingOptions options;
-    readonly Lazy<IObservable<EddystoneFrame>> scanner;
-    int sinceLastPrune;
 
 
     /// <summary>
@@ -37,19 +31,6 @@ public class BleEddystoneScanner : IEddystoneScanner
     {
         this.bleManager = bleManager;
         this.options = options;
-        this.scanner = new Lazy<IObservable<EddystoneFrame>>(() =>
-        {
-            var filters = new RssiFilterSet(options);
-
-            return this.bleManager
-                .Scan(BeaconScanConfigFactory.CreateEddystone(false))
-                .Select(result => this.ToFrame(result, filters))
-                .Where(x => x != null)
-                .Select(x => x!)
-                .Finally(filters.Clear)
-                .Publish()
-                .RefCount();
-        });
     }
 
 
@@ -61,32 +42,13 @@ public class BleEddystoneScanner : IEddystoneScanner
 
 
     /// <inheritdoc />
+    /// <remarks>
+    /// Shares one scan with BLE-scan iBeacon ranging and monitoring (Android and Linux allow only one scan at a
+    /// time). A scan error ends every current subscription; a later subscription starts a new scan.
+    /// </remarks>
     public IObservable<EddystoneFrame> WhenFrameReceived()
         => Observable
             .FromAsync(this.RequestAccess)
             .Do(access => access.Assert())
-            .SelectMany(_ => this.scanner.Value);
-
-
-    EddystoneFrame? ToFrame(ScanResult result, RssiFilterSet filters)
-    {
-        var serviceData = result.AdvertisementData?.ServiceData;
-        if (serviceData == null || serviceData.Length == 0)
-            return null;
-
-        var eddystone = serviceData.FirstOrDefault(x => EddystoneParser.IsEddystoneServiceUuid(x.Uuid));
-        if (eddystone?.Data == null || eddystone.Data.Length == 0)
-            return null;
-
-        var peripheralId = result.Peripheral.Uuid;
-        var filtered = filters.Add(peripheralId, result.Rssi);
-
-        if (++this.sinceLastPrune >= PruneEvery)
-        {
-            this.sinceLastPrune = 0;
-            filters.PruneIdle();
-        }
-
-        return EddystoneParser.Parse(eddystone.Data, peripheralId, result.Rssi, this.options, filtered);
-    }
+            .SelectMany(_ => BeaconScanFeed.For(this.bleManager, this.options).WhenEddystoneFrame());
 }

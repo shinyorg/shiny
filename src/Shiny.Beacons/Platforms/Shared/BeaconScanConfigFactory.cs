@@ -1,3 +1,4 @@
+using System.Linq;
 using Shiny.BluetoothLE;
 
 namespace Shiny.Beacons;
@@ -72,6 +73,63 @@ static class BeaconScanConfigFactory
         );
 #else
         return new ScanConfig(EddystoneParser.ServiceUuid);
+#endif
+    }
+
+
+    /// <summary>
+    /// The configuration for the one scan <see cref="BeaconScanFeed"/> runs for every consumer at once.
+    /// </summary>
+    /// <param name="lowPower">True when every consumer is monitoring (low power), false when anything ranges or reads Eddystone.</param>
+    /// <param name="iBeacon">Whether an iBeacon consumer (ranging or monitoring) is subscribed.</param>
+    /// <param name="eddystone">Whether an Eddystone consumer is subscribed.</param>
+    /// <param name="options">Supplies the iBeacon scan filter.</param>
+    /// <remarks>
+    /// Filters on every platform are OR'ed, so the shared scan filters on the union of what each consumer needs -
+    /// except that a consumer that needs no filter at all (an iBeacon consumer with no service UUIDs, which advertise
+    /// none themselves) makes the scan unfiltered, since adding any filter would hide its beacons.
+    /// </remarks>
+    public static ScanConfig CreateShared(bool lowPower, bool iBeacon, bool eddystone, BeaconRangingOptions options)
+    {
+        if (!eddystone)
+            return Create(lowPower, options);
+
+        if (!iBeacon)
+            return CreateEddystone(lowPower);
+
+#if ANDROID
+        var mode = lowPower
+            ? Android.Bluetooth.LE.ScanMode.LowPower
+            : Android.Bluetooth.LE.ScanMode.LowLatency;
+
+        // AllowNonAppleCompanyId with no service UUIDs is an unfiltered iBeacon scan - which already sees Eddystone
+        if (options.ServiceUuids.Length == 0 && options.AllowNonAppleCompanyId)
+            return new AndroidScanConfig(mode, UseScanBatching: false, IncludeExtendedAdvertisements: true);
+
+        var config = new AndroidScanConfig(
+            mode,
+            UseScanBatching: false,
+            IncludeExtendedAdvertisements: true,
+            ServiceUuids: options.ServiceUuids.Append(EddystoneParser.ServiceUuid).Distinct().ToArray()
+        );
+
+        if (options.ServiceUuids.Length == 0)
+        {
+            config = config with
+            {
+                ManufacturerData = [new AndroidManufacturerDataFilter(
+                    IBeaconPacket.AppleCompanyId,
+                    [IBeaconPacket.BeaconType, IBeaconPacket.BeaconLength]
+                )]
+            };
+        }
+        return config;
+#else
+        // a service UUID filter would hide every iBeacon, which advertise none
+        if (options.ServiceUuids.Length == 0)
+            return new ScanConfig();
+
+        return new ScanConfig(options.ServiceUuids.Append(EddystoneParser.ServiceUuid).Distinct().ToArray());
 #endif
     }
 }
