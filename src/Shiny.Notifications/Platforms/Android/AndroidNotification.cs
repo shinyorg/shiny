@@ -1,4 +1,5 @@
 ﻿using System;
+using System.Text.Json.Serialization;
 using Android.Content;
 using AndroidX.Core.App;
 
@@ -26,7 +27,26 @@ public class AndroidNotification : Notification
     /// The activity a tap opens. Null uses <see cref="AndroidConfiguration.LaunchActivityType"/>, and when that is null
     /// too, the package's launcher activity.
     /// </summary>
-    public Type? LaunchActivityType { get; set; }
+    /// <remarks>
+    /// A <see cref="Type"/> can't be persisted, so a scheduled, repeating or geofence notification stores the activity's
+    /// Java class name instead and opens it by that name when it fires.
+    /// </remarks>
+    [JsonIgnore]
+    public Type? LaunchActivityType
+    {
+        get;
+        set
+        {
+            field = value;
+            this.LaunchActivityClassName = value == null ? null : Java.Lang.Class.FromType(value).Name;
+        }
+    }
+
+    /// <summary>
+    /// The Java class name of <see cref="LaunchActivityType"/> - what is persisted with a stored notification.
+    /// </summary>
+    [JsonInclude]
+    internal string? LaunchActivityClassName { get; set; }
 
     /// <summary>
     /// The intent flags of the activity a tap opens. Null uses <see cref="AndroidConfiguration.LaunchActivityFlags"/>

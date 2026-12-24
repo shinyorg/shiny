@@ -1017,8 +1017,9 @@ public static partial class ConfigurationBuilderExtensions
     // Await GetRemoteConfigurationProvider().LoadAsync() yourself when you need the error.
     // The remote provider serves the cached/fetched values itself, so with waitForRemoteLoad they are readable as
     // soon as Build() returns, and each later load raises the configuration's reload token.
-    // RemoteConfig.CurrentConfiguration (for getData) is the ConfigurationManager itself (MAUI / generic host), or
-    // the sources added before this call, built only when getData reads it.
+    // RemoteConfig.CurrentConfiguration (for getData) is the configuration added before this call (the
+    // ConfigurationManager itself under MAUI / the generic host) with the last remote payload - the cache file or the
+    // previous load - on top, so getData can send a cached ETag/token. Built only when getData reads it.
     // Replaces AddRemote(configurationFilePath, configurationUri, ...), which was ambiguous on iOS/Android;
     // that overload is gone there and [Obsolete] elsewhere - never generate it.
     public static IConfigurationBuilder AddRemoteWithCacheFile(

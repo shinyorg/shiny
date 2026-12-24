@@ -170,7 +170,40 @@ class CallDirectoryStore(string path, bool trackChanges = true)
     }
 
 
-    Task Write(Action<Sqlite.Connection> work, CancellationToken cancelToken) => this.Read<bool>(db =>
+    async Task Write(Action<Sqlite.Connection> work, CancellationToken cancelToken)
+    {
+#if IOS
+        // a long write (ReplaceAll with a large list) holds the file lock - if the user backgrounds the app meanwhile,
+        // iOS suspends it holding the lock on a shared-container file and kills it (0xdead10cc). A background task
+        // keeps it running until the transaction is done
+        using var background = new BackgroundTask();
+        await this.WriteTransaction(work, cancelToken).ConfigureAwait(false);
+#else
+        await this.WriteTransaction(work, cancelToken).ConfigureAwait(false);
+#endif
+    }
+
+
+#if IOS
+    sealed class BackgroundTask : IDisposable
+    {
+        nint id;
+
+        public BackgroundTask()
+            => this.id = UIKit.UIApplication.SharedApplication.BeginBackgroundTask("Shiny.CallDirectory", this.Dispose);
+
+        // ends once: when the write is done, or when iOS says the time is up
+        public void Dispose()
+        {
+            var current = Interlocked.Exchange(ref this.id, UIKit.UIApplication.BackgroundTaskInvalid);
+            if (current != UIKit.UIApplication.BackgroundTaskInvalid)
+                UIKit.UIApplication.SharedApplication.EndBackgroundTask(current);
+        }
+    }
+#endif
+
+
+    Task WriteTransaction(Action<Sqlite.Connection> work, CancellationToken cancelToken) => this.Read<bool>(db =>
     {
         // IMMEDIATE takes the write lock up front, so a read-then-write never deadlocks against the extension
         db.Execute("BEGIN IMMEDIATE");

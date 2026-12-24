@@ -85,8 +85,9 @@ public class AndroidNotificationProcessor
 
 
     /// <summary>
-    /// Runs after a reboot, which clears every AlarmManager alarm: shows the scheduled notifications that came due while
-    /// the device was off and sets the alarm again for the ones still in the future.
+    /// Runs after a reboot, at app start and when exact alarm access is granted - Android clears an app's AlarmManager
+    /// alarms on reboot, force-stop and when exact alarm access is revoked: shows the scheduled notifications that came
+    /// due meanwhile and sets the alarm again for the ones still in the future.
     /// </summary>
     public void ProcessPending()
     {

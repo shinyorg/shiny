@@ -127,6 +127,58 @@ public class RemoteConfigurationTests : IDisposable
     }
 
 
+    [Fact]
+    public void CurrentConfiguration_SeesCachedPayload()
+    {
+        File.WriteAllText(this.path, """{"ETag":"v1"}""");
+        File.SetLastWriteTime(this.path, DateTime.Now.AddHours(-1));
+
+        string? seen = null;
+        string? apiKey = null;
+        new ConfigurationBuilder()
+            .AddInMemoryCollection([new("ApiKey", "secret")])
+            .AddRemoteWithCacheFile(
+                "https://unused.example",
+                this.path,
+                (cfg, _) =>
+                {
+                    seen = cfg.CurrentConfiguration["ETag"];
+                    apiKey = cfg.CurrentConfiguration["ApiKey"];
+                    return Task.FromResult<JsonNode>(new JsonObject { ["ETag"] = "v2" });
+                },
+                waitForRemoteLoad: true
+            )
+            .Build();
+
+        Assert.Equal("v1", seen);
+        Assert.Equal("secret", apiKey);
+    }
+
+
+    [Fact]
+    public void CurrentConfiguration_SeesCachedPayload_ConfigurationManager()
+    {
+        File.WriteAllText(this.path, """{"ETag":"v1"}""");
+        File.SetLastWriteTime(this.path, DateTime.Now.AddHours(-1));
+
+        string? seen = null;
+        var manager = new ConfigurationManager();
+        manager.AddRemoteWithCacheFile(
+            "https://unused.example",
+            this.path,
+            (cfg, _) =>
+            {
+                seen = cfg.CurrentConfiguration["ETag"];
+                return Task.FromResult<JsonNode>(new JsonObject { ["ETag"] = "v2" });
+            },
+            waitForRemoteLoad: true
+        );
+
+        Assert.Equal("v1", seen);
+        Assert.Equal("v2", manager["ETag"]);
+    }
+
+
     class CountingSource : IConfigurationSource
     {
         public int Builds { get; private set; }

@@ -163,18 +163,20 @@ public class PushManager(
             if (provider != null)
                 regToken = await provider.Register(deviceToken);
 
-            if (regToken != null && this.RegistrationToken != regToken)
+            // stored before the delegates run, so OnNewToken can read both tokens from the push manager
+            var changed = regToken != null && this.RegistrationToken != regToken;
+            this.NativeRegistrationToken = nativeToken;
+            this.RegistrationToken = regToken;
+
+            if (changed)
             {
                 await services
                     .RunDelegates<IPushDelegate>(
-                        x => x.OnNewToken(regToken),
+                        x => x.OnNewToken(regToken!),
                         logger
                     )
                     .ConfigureAwait(false);
             }
-
-            this.NativeRegistrationToken = nativeToken;
-            this.RegistrationToken = regToken;
 
             return new PushAccessState(AccessState.Available, this.RegistrationToken);
         }
@@ -197,25 +199,41 @@ public class PushManager(
 
     public async Task UnRegister()
     {
-        await platform
-            .InvokeOnMainThreadAsync(UIApplication
-                .SharedApplication
-                .UnregisterForRemoteNotifications
-            )
-            .ConfigureAwait(false);
+        // one at a time with RequestAccess (the startup restart included)
+        await this.semaphore.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            var oldToken = this.RegistrationToken;
+            if (oldToken == null && this.NativeRegistrationToken == null)
+                return;
 
-        if (provider != null)
-            await provider.UnRegister().ConfigureAwait(false);
+            await platform
+                .InvokeOnMainThreadAsync(UIApplication
+                    .SharedApplication
+                    .UnregisterForRemoteNotifications
+                )
+                .ConfigureAwait(false);
 
-        await services
-            .RunDelegates<IPushDelegate>(
-                x => x.OnUnRegistered(this.RegistrationToken!),
-                logger
-            )
-            .ConfigureAwait(false);
+            if (provider != null)
+                await provider.UnRegister().ConfigureAwait(false);
 
-        this.NativeRegistrationToken = null;
-        this.RegistrationToken = null;
+            this.NativeRegistrationToken = null;
+            this.RegistrationToken = null;
+
+            if (oldToken != null)
+            {
+                await services
+                    .RunDelegates<IPushDelegate>(
+                        x => x.OnUnRegistered(oldToken),
+                        logger
+                    )
+                    .ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            this.semaphore.Release();
+        }
     }
 
 
@@ -245,6 +263,16 @@ public class PushManager(
     // This is called when notification is received in the app.
     public void OnWillPresentNotification(UNNotification notification, Action<UNNotificationPresentationOptions> completionHandler)
     {
+        // a local notification - Shiny.Notifications completes it when installed, otherwise nobody would and it would
+        // never be presented
+        if (notification?.Request?.Trigger is not UNPushNotificationTrigger)
+        {
+            if (this.IsOnlyNotificationHandler())
+                platform.InvokeOnMainThread(() => completionHandler.Invoke(UNNotificationPresentationOptions.List | UNNotificationPresentationOptions.Banner));
+
+            return;
+        }
+
         this.TryProcessIncomingNotification(
             notification,
             "Foreground remote notification received",
@@ -283,7 +311,13 @@ public class PushManager(
     {
         // if this errors, high level event hub will catch
         if (response?.Notification?.Request?.Trigger is not UNPushNotificationTrigger push)
+        {
+            // a local notification (see OnWillPresentNotification)
+            if (this.IsOnlyNotificationHandler())
+                platform.InvokeOnMainThread(() => completionHandler.Invoke());
+
             return;
+        }
 
         logger.LogDebug("OnDidReceiveNotificationResponse - Background remote notification entry detected");
         var data = this.ToPushNotification(response.Notification);
@@ -301,6 +335,40 @@ public class PushManager(
             });
     }
 #endif
+
+
+#if !TVOS
+    bool IsOnlyNotificationHandler() => services
+        .GetServices<IIosLifecycle.INotificationHandler>()
+        .All(x => x is PushManager);
+#endif
+
+
+    // a foreground alert push with content-available reaches both willPresent and didReceiveRemoteNotification -
+    // whichever comes second is not raised to OnReceived again
+    readonly Dictionary<string, DateTimeOffset> recentPushes = new();
+
+    bool IsDuplicate(IDictionary<string, string> data)
+    {
+        var key = String.Join("\n", data.OrderBy(x => x.Key, StringComparer.Ordinal).Select(x => x.Key + "=" + x.Value));
+        var now = DateTimeOffset.UtcNow;
+
+        lock (this.recentPushes)
+        {
+            var expired = this.recentPushes
+                .Where(x => now - x.Value > TimeSpan.FromSeconds(10))
+                .Select(x => x.Key)
+                .ToList();
+            foreach (var item in expired)
+                this.recentPushes.Remove(item);
+
+            if (this.recentPushes.ContainsKey(key))
+                return true;
+
+            this.recentPushes[key] = now;
+            return false;
+        }
+    }
 
 
     public void OnRegistered(NSData deviceToken) => this.tokenSource?.TrySetResult(deviceToken);
@@ -340,6 +408,9 @@ public class PushManager(
     // an IPushMessageHandler that claims the push keeps it from the push delegates
     async Task DispatchBackground(PushNotification data)
     {
+        if (this.IsDuplicate(data.Data))
+            return;
+
         if (await services.TryClaim(data, logger).ConfigureAwait(false))
             return;
 
@@ -394,6 +465,12 @@ public class PushManager(
         logger.LogDebug(logMessage);
 
         var data = this.ToPushNotification(notification);
+        if (this.IsDuplicate(data.Data))
+        {
+            completionHandler.Invoke(data);
+            return;
+        }
+
         services
             .RunDelegates<IPushDelegate>(
                 x => x.OnReceived(data),

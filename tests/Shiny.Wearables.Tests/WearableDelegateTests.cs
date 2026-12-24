@@ -57,6 +57,36 @@ public class WearableDelegateTests
     }
 
 
+    [Fact]
+    public async Task RunAll_AllSucceed_IsTrue()
+    {
+        var calls = new List<string>();
+        var ok = await WearableDelegates.RunAll(
+            [new Replying("a", null, calls), new Replying("b", null, calls)],
+            x => x.OnMessageReceived(Message),
+            NullLogger.Instance
+        );
+
+        Assert.True(ok);
+        Assert.Equal(["a", "b"], calls);
+    }
+
+
+    [Fact]
+    public async Task RunAll_AFailure_IsFalse_AndTheRestStillRun()
+    {
+        var calls = new List<string>();
+        var ok = await WearableDelegates.RunAll(
+            [new Throwing(), new Replying("after", null, calls)],
+            x => x.OnMessageReceived(Message),
+            NullLogger.Instance
+        );
+
+        Assert.False(ok);
+        Assert.Equal(["after"], calls);
+    }
+
+
     sealed class Replying(string name, byte[]? reply, List<string> calls) : WearableDelegate
     {
         public override Task<byte[]?> OnMessageReceived(WearableMessage message)

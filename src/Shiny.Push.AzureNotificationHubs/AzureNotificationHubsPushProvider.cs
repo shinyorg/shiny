@@ -107,6 +107,9 @@ public class AzureNotificationHubsPushProvider(
         else
             install.Tags = tags.ToList();
 
+        // CreateOrUpdate replaces the whole installation - without the installation events, the templates and tags
+        // they add would be wiped by every tag change
+        await this.RunInstallEvents(install).ConfigureAwait(false);
         await this.client
             .CreateOrUpdateInstallationAsync(install)
             .ConfigureAwait(false);

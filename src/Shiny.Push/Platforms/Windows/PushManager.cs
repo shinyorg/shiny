@@ -67,11 +67,12 @@ public class PushManager(
         if (this.RegistrationToken.IsEmpty())
             return;
 
-        this.RequestAccess().ContinueWith(x =>
+        this.DoRequestAccess(true, default).ContinueWith(x =>
         {
             if (x.Exception != null)
                 this.logger.LogWarning(x.Exception, "Failed to restart push");
-            else if (x.Result.Status != AccessState.Available)
+            // Unknown: unregistered while the reopen waited its turn
+            else if (x.Result.Status != AccessState.Available && x.Result.Status != AccessState.Unknown)
                 this.logger.LogWarning("Push could not be restarted - " + x.Result.Status);
         });
     }
@@ -81,77 +82,111 @@ public class PushManager(
         => Task.FromResult(this.channel == null ? AccessState.Unknown : AccessState.Available);
 
 
-    public async Task<PushAccessState> RequestAccess(CancellationToken cancelToken = default)
+    // RequestAccess (including the startup reopen) and UnRegister run one at a time - an unregister that overtook the
+    // startup reopen was undone when the reopen registered the device again
+    readonly SemaphoreSlim semaphore = new(1, 1);
+
+    public Task<PushAccessState> RequestAccess(CancellationToken cancelToken = default)
+        => this.DoRequestAccess(false, cancelToken);
+
+
+    async Task<PushAccessState> DoRequestAccess(bool restart, CancellationToken cancelToken)
     {
+        await this.semaphore.WaitAsync(cancelToken).ConfigureAwait(false);
         try
         {
-            this.channel = await PushNotificationChannelManager
-                .GetDefault()
-                .CreatePushNotificationChannelForApplicationAsync()
-                .AsTask(cancelToken)
-                .ConfigureAwait(false);
+            // the startup reopen only re-registers a device that is still registered
+            if (restart && this.RegistrationToken.IsEmpty())
+                return new PushAccessState(AccessState.Unknown, null);
+
+            PushNotificationChannel newChannel;
+            try
+            {
+                newChannel = await PushNotificationChannelManager
+                    .GetDefault()
+                    .CreatePushNotificationChannelForApplicationAsync()
+                    .AsTask(cancelToken)
+                    .ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                this.logger.LogError(ex, "Failed to create push notification channel");
+                return new PushAccessState(AccessState.Denied, null);
+            }
+
+            // each call hands back a new channel object - the previous one is unhooked (not closed: it is the same
+            // channel, and Close would invalidate it) so a push isn't dispatched once per RequestAccess
+            if (this.channel != null)
+                this.channel.PushNotificationReceived -= this.OnPushReceived;
+
+            this.channel = newChannel;
+            this.channel.PushNotificationReceived += this.OnPushReceived;
+
+            var nativeToken = this.channel.Uri;
+            var regToken = nativeToken;
+
+            if (this.provider != null)
+                regToken = await this.provider.Register(nativeToken).ConfigureAwait(false);
+
+            if (this.RegistrationToken != regToken)
+            {
+                this.NativeRegistrationToken = nativeToken;
+                this.RegistrationToken = regToken;
+
+                await this.services
+                    .RunDelegates<IPushDelegate>(
+                        x => x.OnNewToken(regToken),
+                        this.logger
+                    )
+                    .ConfigureAwait(false);
+            }
+
+            return new PushAccessState(AccessState.Available, this.RegistrationToken);
         }
-        catch (Exception ex)
+        finally
         {
-            this.logger.LogError(ex, "Failed to create push notification channel");
-            return new PushAccessState(AccessState.Denied, null);
+            this.semaphore.Release();
         }
-
-        this.channel.PushNotificationReceived -= this.OnPushReceived;
-        this.channel.PushNotificationReceived += this.OnPushReceived;
-
-        var nativeToken = this.channel.Uri;
-        var regToken = nativeToken;
-
-        if (this.provider != null)
-            regToken = await this.provider.Register(nativeToken).ConfigureAwait(false);
-
-        if (this.RegistrationToken != regToken)
-        {
-            this.NativeRegistrationToken = nativeToken;
-            this.RegistrationToken = regToken;
-
-            await this.services
-                .RunDelegates<IPushDelegate>(
-                    x => x.OnNewToken(regToken),
-                    this.logger
-                )
-                .ConfigureAwait(false);
-        }
-
-        return new PushAccessState(AccessState.Available, this.RegistrationToken);
     }
 
 
     public async Task UnRegister()
     {
-        // the channel only exists once this process opened it - a device registered in an earlier run (whose startup
-        // reopen failed or hasn't finished) still has a stored token and a provider registration to remove
-        var oldToken = this.RegistrationToken;
-        if (this.channel == null && oldToken == null && this.NativeRegistrationToken == null)
-            return;
-
-        if (this.channel != null)
+        await this.semaphore.WaitAsync().ConfigureAwait(false);
+        try
         {
-            this.channel.PushNotificationReceived -= this.OnPushReceived;
-            this.channel.Close();
-            this.channel = null;
+            // the channel only exists once this process opened it - a device registered in an earlier run (whose
+            // startup reopen failed) still has a stored token and a provider registration to remove
+            var oldToken = this.RegistrationToken;
+            if (this.channel == null && oldToken == null && this.NativeRegistrationToken == null)
+                return;
+
+            if (this.channel != null)
+            {
+                this.channel.PushNotificationReceived -= this.OnPushReceived;
+                this.channel.Close();
+                this.channel = null;
+            }
+
+            if (this.provider != null)
+                await this.provider.UnRegister().ConfigureAwait(false);
+
+            this.RegistrationToken = null;
+            this.NativeRegistrationToken = null;
+
+            if (oldToken != null)
+            {
+                await this.services
+                    .RunDelegates<IPushDelegate>(
+                        x => x.OnUnRegistered(oldToken),
+                        this.logger
+                    )
+                    .ConfigureAwait(false);
+            }
         }
-
-        if (this.provider != null)
-            await this.provider.UnRegister().ConfigureAwait(false);
-
-        this.RegistrationToken = null;
-        this.NativeRegistrationToken = null;
-
-        if (oldToken != null)
+        finally
         {
-            await this.services
-                .RunDelegates<IPushDelegate>(
-                    x => x.OnUnRegistered(oldToken),
-                    this.logger
-                )
-                .ConfigureAwait(false);
+            this.semaphore.Release();
         }
     }
 

@@ -31,6 +31,27 @@ public class NotificationImagesTests : IDisposable
 
 
     [Fact]
+    public void DeleteExcept_KeepsOnlyTheNamedImages()
+    {
+        Directory.CreateDirectory(this.Store);
+        File.WriteAllBytes(Path.Combine(this.Store, "1.png"), [1]);
+        File.WriteAllBytes(Path.Combine(this.Store, "2.jpg"), [1]);
+        File.WriteAllBytes(Path.Combine(this.Store, "3.png"), [1]);
+
+        NotificationImages.DeleteExcept(this.Store, ["2", "3"]);
+
+        Assert.False(File.Exists(Path.Combine(this.Store, "1.png")));
+        Assert.True(File.Exists(Path.Combine(this.Store, "2.jpg")));
+        Assert.True(File.Exists(Path.Combine(this.Store, "3.png")));
+    }
+
+
+    [Fact]
+    public void DeleteExcept_NoDirectory_DoesNothing()
+        => NotificationImages.DeleteExcept(Path.Combine(this.root, "missing"), []);
+
+
+    [Fact]
     public async Task FileUri_IsCopied()
     {
         var source = this.CreateFile("source.jpg", 16);

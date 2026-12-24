@@ -40,6 +40,45 @@ public class WearableManager(
     {
         ShinyWearableListenerService.Manager = this;
         _ = this.AdvertiseAsync();
+        _ = this.ReceivePendingAsync();
+    }
+
+
+    // inbound transfers a delegate failed on (or the process died during) are not acknowledged - they stay in the Data
+    // Layer and are delivered again here, on the next start
+    async Task ReceivePendingAsync()
+    {
+        try
+        {
+            var local = await this.GetLocalNodeId(CancellationToken.None).ConfigureAwait(false);
+            var transfers = await this.GetItems(WearableProtocol.TransferPrefix, true, CancellationToken.None).ConfigureAwait(false);
+            var files = await this.GetItems(WearableProtocol.FilePrefix, true, CancellationToken.None).ConfigureAwait(false);
+
+            var pending = transfers
+                .Concat(files)
+                .Where(x => x.NodeId != local)
+                .ToList();
+
+            foreach (var item in pending)
+            {
+                try
+                {
+                    await this.Receive(item.NodeId, item.Path, item.Map).ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    logger.LogError(ex, "Failed to process wearable data at {Path}", item.Path);
+                }
+            }
+        }
+        catch (Exception ex) when (IsUnavailable(ex) || ex.InnerException != null && IsUnavailable(ex.InnerException))
+        {
+            // no Data Layer on this device
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "Could not read pending wearable transfers");
+        }
     }
 
 
@@ -85,9 +124,12 @@ public class WearableManager(
             var connected = await this.Nodes.GetConnectedNodesAsync().WaitAsync(cancelToken).ConfigureAwait(false);
             var capable = await this.GetCapableNodes(cancelToken).ConfigureAwait(false);
 
+            // this device advertises the capability too - FilterAll can list it, and it is not a watch
+            var local = await this.GetLocalNodeId(cancelToken).ConfigureAwait(false);
+
             return WearableNodeMerge.Build(
-                connected.Where(x => x?.Id != null).Select(x => new RawWearableNode(x.Id, x.DisplayName, x.IsNearby)),
-                capable.Where(x => x?.Id != null).Select(x => new RawWearableNode(x.Id, x.DisplayName, false))
+                connected.Where(x => x?.Id != null && x.Id != local).Select(x => new RawWearableNode(x.Id, x.DisplayName, x.IsNearby)),
+                capable.Where(x => x?.Id != null && x.Id != local).Select(x => new RawWearableNode(x.Id, x.DisplayName, false))
             );
         }
         catch (Exception ex) when (IsUnavailable(ex))
@@ -291,7 +333,7 @@ public class WearableManager(
         {
             var item = ev.DataItem;
             var uri = item.Uri;
-            var map = ev.Type == DataEvent.TypeChanged ? DataMapItem.FromDataItem(item).DataMap : null;
+            var map = ev.Type == DataEvent.TypeChanged ? this.TryGetMap(item) : null;
             changes.Add((ev.Type, uri.Host ?? "", uri.Path ?? "", map));
         }
         _ = this.ProcessChangesAsync(changes);
@@ -350,8 +392,15 @@ public class WearableManager(
                 map.GetByteArray(WearableProtocol.DataKey) ?? [],
                 nodeId
             );
-            await services.RunDelegates<IWearableDelegate>(x => x.OnTransferReceived(transfer), logger).ConfigureAwait(false);
-            await this.Delete(nodeId, path).ConfigureAwait(false);
+            if (!this.TryBeginReceive(nodeId, path))
+                return;
+
+            // deleting the item is the sender's delivery receipt - only once every delegate has it
+            var delivered = await WearableDelegates
+                .RunAll(services.GetServices<IWearableDelegate>(), x => x.OnTransferReceived(transfer), logger)
+                .ConfigureAwait(false);
+
+            await this.EndReceive(nodeId, path, delivered).ConfigureAwait(false);
         }
         else if (path.StartsWith(WearableProtocol.FilePrefix, StringComparison.Ordinal))
         {
@@ -363,29 +412,63 @@ public class WearableManager(
                 logger.LogWarning("Wearable file {Id} arrived without its asset", id);
                 return;
             }
+            if (!this.TryBeginReceive(nodeId, path))
+                return;
 
-            var target = WearableProtocol.GetInboxPath(platform.AppData.FullName, id, name);
-            Directory.CreateDirectory(Path.GetDirectoryName(target)!);
-
-            var fd = await this.Data.GetFdForAsset(asset).AsAsync<DataClient.GetFdForAssetResponse>().ConfigureAwait(false);
-            using (var input = fd.InputStream)
-            await using (var output = File.Create(target))
-                await input.CopyToAsync(output).ConfigureAwait(false);
-            fd.Release();
-
-            var metadata = new Dictionary<string, string>();
-            if (map.GetDataMap(WearableProtocol.MetadataKey) is { } meta)
+            var delivered = false;
+            try
             {
-                foreach (var key in meta.KeySet())
-                {
-                    if (meta.GetString(key) is { } value)
-                        metadata[key] = value;
-                }
-            }
+                var target = WearableProtocol.GetInboxPath(platform.AppData.FullName, id, name);
+                Directory.CreateDirectory(Path.GetDirectoryName(target)!);
 
-            var file = new WearableFile(id, map.GetString(WearableProtocol.PathKey) ?? "", name, target, metadata, nodeId);
-            await services.RunDelegates<IWearableDelegate>(x => x.OnFileReceived(file), logger).ConfigureAwait(false);
+                var fd = await this.Data.GetFdForAsset(asset).AsAsync<DataClient.GetFdForAssetResponse>().ConfigureAwait(false);
+                using (var input = fd.InputStream)
+                await using (var output = File.Create(target))
+                    await input.CopyToAsync(output).ConfigureAwait(false);
+                fd.Release();
+
+                var metadata = new Dictionary<string, string>();
+                if (map.GetDataMap(WearableProtocol.MetadataKey) is { } meta)
+                {
+                    foreach (var key in meta.KeySet())
+                    {
+                        if (meta.GetString(key) is { } value)
+                            metadata[key] = value;
+                    }
+                }
+
+                var file = new WearableFile(id, map.GetString(WearableProtocol.PathKey) ?? "", name, target, metadata, nodeId);
+                delivered = await WearableDelegates
+                    .RunAll(services.GetServices<IWearableDelegate>(), x => x.OnFileReceived(file), logger)
+                    .ConfigureAwait(false);
+            }
+            finally
+            {
+                await this.EndReceive(nodeId, path, delivered).ConfigureAwait(false);
+            }
+        }
+    }
+
+
+    // the startup pass and a Data Layer event can both hand over the same item - it is delivered once per process
+    readonly System.Collections.Concurrent.ConcurrentDictionary<string, bool> received = new();
+
+    bool TryBeginReceive(string nodeId, string path)
+        => this.received.TryAdd(nodeId + path, false);
+
+
+    async Task EndReceive(string nodeId, string path, bool delivered)
+    {
+        if (delivered)
+        {
+            this.received[nodeId + path] = true;
             await this.Delete(nodeId, path).ConfigureAwait(false);
+        }
+        else
+        {
+            // not acknowledged: the sender isn't told it was delivered, and the next start delivers it again
+            this.received.TryRemove(nodeId + path, out _);
+            logger.LogWarning("Wearable data at {Path} was not delivered to every delegate - it is kept and delivered again on the next start", path);
         }
     }
 
@@ -508,8 +591,11 @@ public class WearableManager(
                 .WaitAsync(cancelToken)
                 .ConfigureAwait(false);
 
-            foreach (var item in buffer)
-                list.Add(new(item.Uri.Host ?? "", item.Uri.Path ?? "", DataMapItem.FromDataItem(item).DataMap));
+            var entries = buffer
+                .Select(x => (Item: x, Map: this.TryGetMap(x)))
+                .Where(x => x.Map != null)
+                .Select(x => new DataItemEntry(x.Item.Uri.Host ?? "", x.Item.Uri.Path ?? "", x.Map!));
+            list.AddRange(entries);
 
             buffer.Release();
         }
@@ -522,6 +608,22 @@ public class WearableManager(
 
 
     sealed record DataItemEntry(string NodeId, string Path, DataMap Map);
+
+
+    // an item under /shiny written by something other than Shiny (raw bytes, not a DataMap) - FromDataItem throws on it,
+    // and an exception in a Data Layer callback ends the process
+    DataMap? TryGetMap(IDataItem item)
+    {
+        try
+        {
+            return DataMapItem.FromDataItem(item).DataMap;
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "Ignoring wearable data at {Path} - it is not a DataMap", item.Uri?.Path);
+            return null;
+        }
+    }
 
 
     static AndroidUri ItemUri(string nodeId, string path)

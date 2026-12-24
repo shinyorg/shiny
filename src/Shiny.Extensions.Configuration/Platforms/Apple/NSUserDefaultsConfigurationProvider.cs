@@ -17,7 +17,8 @@ public class NSUserDefaultsConfigurationProvider : ConfigurationProvider
 
     public override void Set(string key, string value)
     {
-        using var native = NSUserDefaults.StandardUserDefaults;
+        // never disposed: StandardUserDefaults is one shared peer
+        var native = NSUserDefaults.StandardUserDefaults;
         native.SetString(value, key);
         native.Synchronize();
         
@@ -28,8 +29,8 @@ public class NSUserDefaultsConfigurationProvider : ConfigurationProvider
 
     protected virtual void DoLoad()
     {
-        using var native = NSUserDefaults.StandardUserDefaults;
-        var dict = native.ToDictionary();
+        var native = NSUserDefaults.StandardUserDefaults;
+        using var dict = native.ToDictionary();
 
         foreach (var pair in dict)
         {

@@ -38,13 +38,13 @@ public class SharedPreferencesConfigurationProvider : ConfigurationProvider
 
     public override void Set(string key, string value)
     {
-        using (var prefs = PreferenceManager.GetDefaultSharedPreferences(Application.Context))
+        // not disposed: the default preferences come back as one shared, cached peer that the change listener's
+        // DoLoad may be reading on another thread
+        var prefs = PreferenceManager.GetDefaultSharedPreferences(Application.Context)!;
+        using (var editor = prefs.Edit()!)
         {
-            using (var editor = prefs!.Edit()!)
-            {
-                editor.PutString(key, value);
-                editor.Apply();
-            }
+            editor.PutString(key, value);
+            editor.Apply();
         }
         base.Set(key, value);
     }
@@ -52,14 +52,13 @@ public class SharedPreferencesConfigurationProvider : ConfigurationProvider
 
     protected virtual void DoLoad()
     {
-        using (var prefs = PreferenceManager.GetDefaultSharedPreferences(Application.Context))
+        // not disposed - a shared, cached peer (see Set)
+        var all = PreferenceManager.GetDefaultSharedPreferences(Application.Context)?.All;
+        if (all != null)
         {
-            if (prefs?.All != null)
-            {
-                // the indexer, not Add - configuration keys are case-insensitive and preference keys are not
-                foreach (var pair in prefs.All)
-                    this.Data[pair.Key] = pair.Value?.ToString();
-            }
+            // the indexer, not Add - configuration keys are case-insensitive and preference keys are not
+            foreach (var pair in all)
+                this.Data[pair.Key] = pair.Value?.ToString();
         }
     }
 }

@@ -1,5 +1,7 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Net.Http;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
@@ -86,6 +88,33 @@ static class NotificationImages
         catch
         {
             // a leftover image file is harmless and is replaced the next time the id is used
+        }
+    }
+
+
+    /// <summary>
+    /// Deletes every stored image whose name isn't in <paramref name="keep"/> (images of notifications that are neither
+    /// pending nor still on screen).
+    /// </summary>
+    public static void DeleteExcept(string directory, IEnumerable<string> keep)
+    {
+        try
+        {
+            if (!Directory.Exists(directory))
+                return;
+
+            var names = new HashSet<string>(keep, StringComparer.OrdinalIgnoreCase);
+            var stale = Directory
+                .EnumerateFiles(directory)
+                .Where(x => !names.Contains(Path.GetFileNameWithoutExtension(x)))
+                .ToList();
+
+            foreach (var file in stale)
+                File.Delete(file);
+        }
+        catch
+        {
+            // tried again the next time
         }
     }
 

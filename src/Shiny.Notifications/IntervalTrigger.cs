@@ -1,4 +1,5 @@
 using System;
+using System.Text.Json.Serialization;
 
 namespace Shiny.Notifications;
 
@@ -27,6 +28,8 @@ public class IntervalTrigger
     /// Clock source used by <see cref="CalculateNextAlarm()"/>. Defaults to <see cref="TimeProvider.System"/>;
     /// tests can substitute a <see cref="FakeTimeProvider"/> for deterministic alarm calculation.
     /// </summary>
+    /// <remarks>Not persisted - a stored notification's trigger uses <see cref="TimeProvider.System"/>.</remarks>
+    [JsonIgnore]
     public TimeProvider TimeProvider { get; set; } = TimeProvider.System;
 
 

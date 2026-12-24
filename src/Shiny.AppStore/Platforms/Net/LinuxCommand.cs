@@ -9,6 +9,7 @@ namespace Shiny.AppStore;
 static class LinuxCommand
 {
     static readonly TimeSpan DefaultTimeout = TimeSpan.FromSeconds(15);
+    static readonly TimeSpan OpenTimeout = TimeSpan.FromSeconds(10);
 
     /// <summary>
     /// True when the process is running inside a Flatpak sandbox. The <c>flatpak</c> CLI itself lives on
@@ -87,7 +88,7 @@ static class LinuxCommand
     /// <see cref="Uri"/> lower-cases the host, which would corrupt case-sensitive AppStream
     /// component IDs such as <c>appstream://org.gnome.Calculator</c>.
     /// </summary>
-    public static Task<bool> Open(string uri)
+    public static async Task<bool> Open(string uri)
     {
         var psi = new ProcessStartInfo("xdg-open")
         {
@@ -106,14 +107,50 @@ static class LinuxCommand
         }
         psi.ArgumentList.Add(uri);
 
+        Process? process;
         try
         {
-            using var process = Process.Start(psi);
-            return Task.FromResult(process != null);
+            process = Process.Start(psi);
         }
         catch (Exception)
         {
-            return Task.FromResult(false);
+            return false;
+        }
+        if (process == null)
+            return false;
+
+        // the pipes are drained until the process exits - closing them early can kill an opener that writes
+        // output with SIGPIPE
+        var output = Task.WhenAll(
+            process.StandardOutput.ReadToEndAsync(),
+            process.StandardError.ReadToEndAsync()
+        );
+        var exited = process.WaitForExitAsync();
+        var completed = await Task.WhenAny(exited, Task.Delay(OpenTimeout)).ConfigureAwait(false);
+
+        if (completed != exited)
+        {
+            // still running: the handler was started in the foreground, so it has the URI
+            _ = Task
+                .WhenAll(exited, output)
+                .ContinueWith(_ => process.Dispose(), TaskScheduler.Default);
+            return true;
+        }
+
+        try
+        {
+            await output.ConfigureAwait(false);
+
+            // xdg-open exits 3 when nothing handles the scheme and 4 when the handler failed
+            return process.ExitCode == 0;
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+        finally
+        {
+            process.Dispose();
         }
     }
 

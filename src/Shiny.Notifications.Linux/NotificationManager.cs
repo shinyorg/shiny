@@ -436,8 +436,15 @@ public class NotificationManager(
     }
 
 
+    int schedulerRunning;
+
     async Task RunScheduledAsync()
     {
+        // the timer doesn't wait for the previous tick - a hung notification daemon (Notify taking longer than a tick)
+        // would otherwise send the same due one-shot again
+        if (Interlocked.CompareExchange(ref this.schedulerRunning, 1, 0) != 0)
+            return;
+
         try
         {
             var now = DateTimeOffset.UtcNow;
@@ -470,6 +477,10 @@ public class NotificationManager(
         catch (Exception ex)
         {
             logger.LogError(ex, "Scheduled notifications run failed");
+        }
+        finally
+        {
+            Interlocked.Exchange(ref this.schedulerRunning, 0);
         }
     }
 

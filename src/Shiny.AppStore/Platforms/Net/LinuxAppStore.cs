@@ -29,7 +29,11 @@ public sealed class LinuxAppStore : IAppStore
         if (String.IsNullOrWhiteSpace(appId))
             return null;
 
-        var packageFormat = this.format ??= await this.ResolveFormat(appId, cancellationToken).ConfigureAwait(false);
+        // only a format that was found is kept: None may just be a tool that timed out or failed this time
+        var packageFormat = this.format ?? await this.ResolveFormat(appId, cancellationToken).ConfigureAwait(false);
+        if (packageFormat != LinuxPackageFormat.None)
+            this.format = packageFormat;
+
         return packageFormat switch
         {
             LinuxPackageFormat.Flatpak => await this.GetFlatpak(appId, cancellationToken).ConfigureAwait(false),

@@ -95,7 +95,11 @@ public class NotificationManager(
 
 
     public Task<Notification>? GetNotification(int notificationId)
-        => Task.FromResult(repository.Get<Notification>(notificationId.ToString())!);
+    {
+        // a delivered one-shot is no longer pending (as GetPendingNotifications reports)
+        this.RemoveDelivered();
+        return Task.FromResult(repository.Get<Notification>(notificationId.ToString())!);
+    }
 
 
     public void Start()
@@ -120,6 +124,34 @@ public class NotificationManager(
         catch (Exception ex)
         {
             logger.LogWarning(ex, "Failed to top up repeating notifications");
+        }
+        this.PruneImages();
+    }
+
+
+    // a delivered toast keeps its image while it is in the action center - once it is gone from there (and the
+    // notification isn't pending), so is the reason to keep the file
+    void PruneImages()
+    {
+        try
+        {
+            _ = this.Notifier; // sets the AUMID of an unpackaged app
+            var history = this.aumid != null
+                ? ToastNotificationManager.History.GetHistory(this.aumid)
+                : ToastNotificationManager.History.GetHistory();
+
+            var keep = history
+                .Where(x => x.Group == ToastGroup)
+                .Select(x => x.Tag)
+                .Concat(repository.GetAll<Notification>().Select(x => x.Id.ToString()))
+                .ToList();
+
+            NotificationImages.DeleteExcept(this.ImageDirectory, keep);
+        }
+        catch (Exception ex)
+        {
+            // without the history nothing is known to be unused - keep every image
+            logger.LogDebug(ex, "Failed to prune notification images");
         }
     }
 

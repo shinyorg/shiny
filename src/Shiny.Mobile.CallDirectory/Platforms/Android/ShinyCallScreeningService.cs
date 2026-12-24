@@ -42,7 +42,9 @@ public class ShinyCallScreeningService : CallScreeningService
         }
         catch (Exception ex)
         {
-            Host.GetService<ILogger<ShinyCallScreeningService>>()?.LogError(ex, "Call screening failed - allowing the call");
+            // the host may be what failed (not initialized) - logging must not stop the response below
+            if (Host.IsInitialized)
+                Host.GetService<ILogger<ShinyCallScreeningService>>()?.LogError(ex, "Call screening failed - allowing the call");
             action = CallScreeningAction.Allow;
         }
 

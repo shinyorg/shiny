@@ -24,7 +24,8 @@ public static class ApplePlatformExtensions
         };
 
 
-        if (OperatingSystem.IsMacOSVersionAtLeast(16))
+        // RelevanceScore is macOS 12, FilterCriteria macOS 13 (iOS 15 / 16)
+        if (OperatingSystem.IsMacOSVersionAtLeast(13))
         {
             if (native.Content?.RelevanceScore > 0)
                 shiny.RelevanceScore = native.Content!.RelevanceScore!;
@@ -58,11 +59,17 @@ public static class ApplePlatformExtensions
         }
         else if (native.Trigger is UNTimeIntervalNotificationTrigger interval)
         {
-            shiny.RepeatInterval = new IntervalTrigger
+            // a one-shot interval trigger (scheduled by app code or another library) has no next date once delivered
+            if (interval.Repeats)
             {
-                Interval = TimeSpan.FromSeconds(interval.TimeInterval)
-            };
-            shiny.ScheduleDate = interval.NextTriggerDate!.ToDateTime();
+                shiny.RepeatInterval = new IntervalTrigger
+                {
+                    Interval = TimeSpan.FromSeconds(interval.TimeInterval)
+                };
+            }
+            var next = interval.NextTriggerDate;
+            if (next != null)
+                shiny.ScheduleDate = next.ToDateTime();
         }
         return shiny;
     }
