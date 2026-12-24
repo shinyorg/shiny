@@ -35,6 +35,10 @@ internal static partial class L2CapSocket
     // larger SDU short without an error.
     internal const int ReadBufferSize = 65535;
 
+    const int EINTR = 4;
+    const int EBADF = 9;
+    const int EINVAL = 22;
+
 
     [LibraryImport("libc", EntryPoint = "socket", SetLastError = true)]
     private static partial int socket(int domain, int type, int protocol);
@@ -157,15 +161,26 @@ internal static partial class L2CapSocket
     /// </summary>
     public static (L2CapHandle Client, string PeerAddress)? Accept(L2CapHandle listener)
     {
-        var addr = default(SockAddrL2);
-        var len = Marshal.SizeOf<SockAddrL2>();
-        var fd = accept(listener.Fd, ref addr, ref len);
+        SockAddrL2 addr;
+        int fd;
+        int errno;
+
+        // EINTR is a signal landing mid-call, not a closed listener - it used to end the accept loop for good
+        do
+        {
+            addr = default;
+            var len = Marshal.SizeOf<SockAddrL2>();
+            fd = accept(listener.Fd, ref addr, ref len);
+            errno = fd < 0 ? Marshal.GetLastPInvokeError() : 0;
+        }
+        while (fd < 0 && errno == EINTR && !listener.IsClosed);
+
         if (fd < 0)
         {
-            var errno = Marshal.GetLastPInvokeError();
-            // EBADF/EINVAL after close, EINTR on signal — treat as listener stopped.
-            if (errno is 9 or 22 or 4)
+            // EBADF/EINVAL after close - the listener stopped
+            if (listener.IsClosed || errno is EBADF or EINVAL)
                 return null;
+
             throw new IOException($"L2CAP accept failed (errno {errno})");
         }
         return (new L2CapHandle(fd), ReadBdAddr(ref addr));
@@ -255,14 +270,22 @@ internal static partial class L2CapSocket
 
             var buffer = this.readBuffer ??= new byte[ReadBufferSize];
             nint rc;
-            fixed (byte* p = buffer)
+            int errno;
+
+            // EINTR on a channel that is still open is a signal, not a close - read again. It used to close a healthy channel
+            do
             {
-                rc = read(this.fd, (IntPtr)p, (nuint)buffer.Length);
+                fixed (byte* p = buffer)
+                {
+                    rc = read(this.fd, (IntPtr)p, (nuint)buffer.Length);
+                }
+                errno = rc < 0 ? Marshal.GetLastPInvokeError() : 0;
             }
+            while (rc < 0 && errno == EINTR && !this.IsClosed);
+
             if (rc < 0)
             {
-                var errno = Marshal.GetLastPInvokeError();
-                if (errno is 9 or 4) return null; // EBADF / EINTR after close
+                if (this.IsClosed || errno == EBADF) return null;
                 throw new IOException($"L2CAP read failed (errno {errno})");
             }
             if (rc == 0)

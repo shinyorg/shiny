@@ -29,8 +29,8 @@ public class BleHostingManager : IBleHostingManager, IBluezGattHost, IAsyncDispo
     DBusConnection? connection;
     Task? connecting;
     LEAdvertisement? advertisement;
-    string? registeringPath;
-    bool registrationCancelled;
+    AdvertisementRegistration? registering;
+    Task? cancelledRegistration;
     Task? pendingUnregister;
     Task? pendingGattUpdate;
     IDisposable? deviceWatch;
@@ -38,6 +38,16 @@ public class BleHostingManager : IBleHostingManager, IBluezGattHost, IAsyncDispo
     bool applicationRegistered;
     int advertisementCounter;
     int serviceCounter;
+    bool disposed;
+
+
+    // one RegisterAdvertisement round trip to BlueZ - cancelled when StopAdvertising runs while it is in flight
+    sealed class AdvertisementRegistration(string path)
+    {
+        public string Path { get; } = path;
+        public bool Cancelled { get; set; }
+        public TaskCompletionSource Done { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    }
 
 
     public BleHostingManager(ILogger<BleHostingManager> logger)
@@ -110,11 +120,8 @@ public class BleHostingManager : IBleHostingManager, IBluezGattHost, IAsyncDispo
             // removing one drops the whole application. Any change is unregister, change the tree, register again
             await this.UnregisterApplication().ConfigureAwait(false);
 
-            if (!this.applicationExported)
-            {
-                this.connection!.AddMethodHandler(new GattApplicationObject(BluezConstants.ApplicationRootPath, this.GetServiceSnapshot));
-                this.applicationExported = true;
-            }
+            // a connection made after the last one was lost has none of the objects - export the running services again
+            this.EnsureExported();
 
             var handlers = this.CreateHandlers(service);
             this.connection!.AddMethodHandlers(handlers);
@@ -236,9 +243,14 @@ public class BleHostingManager : IBleHostingManager, IBluezGattHost, IAsyncDispo
         lock (this.advertisementLock)
         {
             // a registration still in flight is undone as soon as BlueZ answers it - it used to finish after this
-            // call and leave the advertisement running with IsAdvertising true
-            if (this.registeringPath != null)
-                this.registrationCancelled = true;
+            // call and leave the advertisement running with IsAdvertising true. It is let go of here too, so a
+            // StartAdvertising straight after this is not refused as "already running"; that start waits for it
+            if (this.registering != null)
+            {
+                this.registering.Cancelled = true;
+                this.cancelledRegistration = this.registering.Done.Task;
+                this.registering = null;
+            }
 
             current = this.advertisement;
             this.advertisement = null;
@@ -264,19 +276,27 @@ public class BleHostingManager : IBleHostingManager, IBluezGattHost, IAsyncDispo
 
         // claimed before the first await: the check used to look only at a finished registration, so two starts at
         // once both passed it and both registered with BlueZ
+        var registration = new AdvertisementRegistration(path);
+        Task? cancelled;
         lock (this.advertisementLock)
         {
-            if (this.advertisement != null || this.registeringPath != null)
+            if (this.advertisement != null || this.registering != null)
                 throw new InvalidOperationException("An advertisement is already running - call StopAdvertising first");
 
-            this.registeringPath = path;
-            this.registrationCancelled = false;
+            this.registering = registration;
+            cancelled = this.cancelledRegistration;
+            this.cancelledRegistration = null;
         }
 
         var exported = false;
         var registered = false;
         try
         {
+            // a registration StopAdvertising cancelled mid-flight finishes first (it never faults) - it queues its own
+            // unregister, which is awaited next
+            if (cancelled != null)
+                await cancelled.ConfigureAwait(false);
+
             // let a Stop that is still in flight finish, so BlueZ is not holding the old registration
             // when the new one arrives
             var pending = this.pendingUnregister;
@@ -312,15 +332,15 @@ public class BleHostingManager : IBleHostingManager, IBluezGattHost, IAsyncDispo
             await this.connection.CallMethodAsync(writer.CreateMessage()).ConfigureAwait(false);
             registered = true;
 
-            bool cancelled;
+            bool stopped;
             lock (this.advertisementLock)
             {
-                cancelled = this.registrationCancelled;
-                if (!cancelled)
+                stopped = registration.Cancelled;
+                if (!stopped)
                     this.advertisement = export;
             }
 
-            if (cancelled)
+            if (stopped)
             {
                 // StopAdvertising ran while BlueZ was registering it
                 this.connection.RemoveMethodHandler(path);
@@ -345,9 +365,10 @@ public class BleHostingManager : IBleHostingManager, IBluezGattHost, IAsyncDispo
         {
             lock (this.advertisementLock)
             {
-                if (this.registeringPath == path)
-                    this.registeringPath = null;
+                if (this.registering == registration)
+                    this.registering = null;
             }
+            registration.Done.TrySetResult();
         }
     }
 
@@ -403,8 +424,9 @@ public class BleHostingManager : IBleHostingManager, IBluezGattHost, IAsyncDispo
         var (listener, psm) = L2CapSocket.Listen(secure);
         var cts = new CancellationTokenSource();
 
-        // a listener that fails every time (the adapter gone, say) used to be retried straight away, forever, at 100% CPU
-        _ = Task.Run(() => AcceptLoop.Run(
+        // a listener that fails every time (the adapter gone, say) used to be retried straight away, forever, at 100% CPU.
+        // Giving up closes it and faults Completion, so a holder of the PSM can open a new one
+        var completion = AcceptLoop.Start(
             () =>
             {
                 var accepted = L2CapSocket.Accept(listener);
@@ -424,8 +446,9 @@ public class BleHostingManager : IBleHostingManager, IBluezGattHost, IAsyncDispo
                 else
                     this.logger.LogWarning(ex, "L2CAP accept failed on PSM {Psm}", psm);
             },
+            () => listener.Dispose(),
             cts.Token
-        ));
+        );
 
         return Task.FromResult(new L2CapInstance(
             psm,
@@ -433,56 +456,66 @@ public class BleHostingManager : IBleHostingManager, IBluezGattHost, IAsyncDispo
             {
                 cts.Cancel();
                 listener.Dispose();
-            }
+            },
+            completion
         ));
     }
 
 
     void OnL2CapAccepted(ushort psm, L2CapSocket.L2CapHandle connected, string peer, Action<L2CapChannel> onOpen)
     {
-        var connectionCts = new CancellationTokenSource();
-        var rxSubj = new System.Reactive.Subjects.Subject<byte[]>();
-
-        _ = Task.Run(() =>
-        {
-            try
-            {
-                while (!connectionCts.IsCancellationRequested)
-                {
-                    var frame = connected.Receive();
-                    if (frame == null) break;
-                    rxSubj.OnNext(frame);
-                }
-                rxSubj.OnCompleted();
-            }
-            catch (Exception ex)
-            {
-                rxSubj.OnError(ex);
-            }
-        });
-
         try
         {
             onOpen(new L2CapChannel(
                 psm,
                 peer,
                 data => ObservableTask.FromAsync(ct => connected.SendAsync(data, ct)),
-                rxSubj,
-                () =>
-                {
-                    connectionCts.Cancel();
-                    connected.Dispose();
-                }
+                ListenForData(connected),
+                () => connected.Dispose()
             ));
         }
         catch (Exception ex)
         {
             // a throwing callback used to end the accept loop, so the PSM stopped taking channels
             this.logger.LogWarning(ex, "L2CAP channel handler threw on PSM {Psm}", psm);
-            connectionCts.Cancel();
             connected.Dispose();
         }
     }
+
+
+    // Cold, like Android's and Apple's ListenForData: the socket is read only once something subscribes, so whatever
+    // the central sends first waits in the kernel's receive queue. The reader used to start before onOpen ran and
+    // push into a hot subject, so a hello that arrived before the consumer subscribed was dropped (the ticket broker's
+    // handshake then timed out). One reader per subscription - subscribe once, as on the other platforms.
+    static IObservable<byte[]> ListenForData(L2CapSocket.L2CapHandle connected) => System.Reactive.Linq.Observable.Create<byte[]>(ob =>
+    {
+        var cts = new CancellationTokenSource();
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                var open = true;
+                while (open && !cts.IsCancellationRequested)
+                {
+                    var frame = connected.Receive();
+                    if (frame == null)
+                        open = false;
+                    else
+                        ob.OnNext(frame);
+                }
+                ob.OnCompleted();
+            }
+            catch (Exception ex)
+            {
+                // closing the channel unblocks the read - that is not an error worth reporting
+                if (!cts.IsCancellationRequested && !connected.IsClosed)
+                    ob.OnError(ex);
+                else
+                    ob.OnCompleted();
+            }
+        });
+        return () => cts.Cancel();
+    });
 
 
     // ---- GATT application --------------------------------------------------------------------
@@ -521,6 +554,23 @@ public class BleHostingManager : IBleHostingManager, IBluezGattHost, IAsyncDispo
     {
         lock (this.services)
             return this.services.Values.ToList();
+    }
+
+
+    void EnsureExported()
+    {
+        if (this.applicationExported)
+            return;
+
+        // the services already in the dictionary are those a lost connection took with it; a new one is added after
+        this.connection!.AddMethodHandler(new GattApplicationObject(BluezConstants.ApplicationRootPath, this.GetServiceSnapshot));
+        foreach (var existing in this.GetServiceSnapshot())
+        {
+            this.connection.AddMethodHandlers(this.CreateHandlers(existing));
+            foreach (var characteristic in existing.NativeCharacteristics)
+                characteristic.NotifyDispatcher = data => this.EmitValueChanged(characteristic, data);
+        }
+        this.applicationExported = true;
     }
 
 
@@ -564,8 +614,13 @@ public class BleHostingManager : IBleHostingManager, IBluezGattHost, IAsyncDispo
         try
         {
             await this.UnregisterApplication().ConfigureAwait(false);
-            this.connection?.RemoveMethodHandlers(removedPaths);
-            await this.TryRegisterApplication().ConfigureAwait(false);
+
+            // after a lost connection nothing is exported (or registered) - the next AddService exports what is left
+            if (this.connection != null && this.applicationExported)
+            {
+                this.connection.RemoveMethodHandlers(removedPaths);
+                await this.TryRegisterApplication().ConfigureAwait(false);
+            }
         }
         finally
         {
@@ -781,6 +836,9 @@ public class BleHostingManager : IBleHostingManager, IBluezGattHost, IAsyncDispo
         // could each create one (leaking the other), and a connect that failed stayed assigned for good
         lock (this.connectionLock)
         {
+            if (this.disposed)
+                throw new ObjectDisposedException(nameof(BleHostingManager));
+
             if (this.connection != null)
                 return Task.CompletedTask;
 
@@ -806,7 +864,93 @@ public class BleHostingManager : IBleHostingManager, IBluezGattHost, IAsyncDispo
         }
 
         lock (this.connectionLock)
+        {
+            // DisposeAsync ran while this was connecting - the connection used to be assigned anyway, resurrected
+            // after dispose and never closed
+            if (this.disposed)
+            {
+                connection.Dispose();
+                throw new ObjectDisposedException(nameof(BleHostingManager));
+            }
             this.connection = connection;
+        }
+
+        _ = this.WatchDisconnect(connection);
+    }
+
+
+    async Task WatchDisconnect(DBusConnection watched)
+    {
+        // A dropped system bus connection (dbus-daemon restarted, say) used to stay assigned, so every later call failed
+        // on it until the process restarted. Everything tied to it is let go: the next call connects again, and the next
+        // AddService exports and registers the services again on the new connection
+        Exception? reason;
+        try
+        {
+            reason = await watched.DisconnectedAsync().ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            reason = ex;
+        }
+
+        lock (this.connectionLock)
+        {
+            if (!ReferenceEquals(this.connection, watched))
+                return; // disposed or already replaced
+
+            this.connection = null;
+            this.connecting = null;
+        }
+
+        this.logger.LogWarning(reason, "The system D-Bus connection was lost - BlueZ dropped the GATT application and advertisement");
+
+        lock (this.advertisementLock)
+        {
+            this.advertisement = null;
+            this.pendingUnregister = null;
+        }
+
+        // a GATT change in flight fails on the dead connection - it lets go of the lock quickly
+        await this.gattLock.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            this.deviceWatch?.Dispose();
+            this.deviceWatch = null;
+            this.applicationExported = false;
+            this.applicationRegistered = false;
+        }
+        finally
+        {
+            this.gattLock.Release();
+        }
+
+        List<string> devices;
+        lock (this.connectedDevices)
+        {
+            devices = this.connectedDevices.ToList();
+            this.connectedDevices.Clear();
+        }
+        foreach (var service in this.GetServiceSnapshot())
+        {
+            foreach (var characteristic in service.NativeCharacteristics)
+                characteristic.SetNotifying(false, []);
+        }
+        foreach (var device in devices)
+            this.OnDeviceDisconnectedAfterBusLoss(device);
+
+        watched.Dispose();
+    }
+
+
+    void OnDeviceDisconnectedAfterBusLoss(string devicePath)
+    {
+        var peripheral = this.GetPeripheral(devicePath);
+        foreach (var service in this.GetServiceSnapshot())
+        {
+            foreach (var characteristic in service.NativeCharacteristics)
+                characteristic.OnDeviceConnectionChanged(peripheral, false);
+        }
     }
 
 
@@ -886,6 +1030,7 @@ public class BleHostingManager : IBleHostingManager, IBluezGattHost, IAsyncDispo
 
         lock (this.connectionLock)
         {
+            this.disposed = true;
             this.connection?.Dispose();
             this.connection = null;
             this.connecting = null;

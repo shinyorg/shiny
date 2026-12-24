@@ -64,9 +64,21 @@ public class GattService : IGattService, IGattServiceBuilder, IDisposable
 
     public void Dispose()
     {
-        // unpublishes the service - it used to stay visible to centrals after RemoveService / ClearServices
-        if (this.serviceProvider?.AdvertisementStatus is GattServiceProviderAdvertisementStatus.Started or GattServiceProviderAdvertisementStatus.StartedWithoutAllAdvertisementData)
-            this.serviceProvider.StopAdvertising();
+        // unpublishes the service - it used to stay visible to centrals after RemoveService / ClearServices. Build
+        // always starts publishing, and that completes asynchronously: the status can still read Created, so anything
+        // but an already stopped (or aborted) provider is stopped - checking for Started left a just-added service up
+        var status = this.serviceProvider?.AdvertisementStatus;
+        if (this.serviceProvider != null && status is not (GattServiceProviderAdvertisementStatus.Stopped or GattServiceProviderAdvertisementStatus.Aborted))
+        {
+            try
+            {
+                this.serviceProvider.StopAdvertising();
+            }
+            catch
+            {
+                // nothing left to stop
+            }
+        }
 
         foreach (var ch in this.characteristics)
             ch.Dispose();

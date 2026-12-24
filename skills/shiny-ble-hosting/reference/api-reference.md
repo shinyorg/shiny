@@ -299,10 +299,14 @@ Disposable handle bound to a listening PSM. Dispose to unpublish the PSM and sto
 public struct L2CapInstance : IDisposable
 {
     public L2CapInstance(ushort psm, Action onDispose);
+    public L2CapInstance(ushort psm, Action onDispose, Task completion);
     public ushort Psm { get; }
+    public Task Completion { get; }   // completes when disposed; faults when the accept loop gave up (Android / Linux)
     public void Dispose();
 }
 ```
+
+`Completion` faults when the listener stops accepting on its own - the Android / Linux accept loop gives up after 5 consecutive failures (Bluetooth switched off, say) and closes the socket. That PSM is dead: open a new listener and hand centrals the new PSM. `L2CapTicketBroker` does this for you - the next `Reserve` opens a new listener.
 
 Disposing the instance does **not** close already-open per-central channels — dispose each `L2CapChannel` explicitly if you need to terminate active connections. The one exception is the L2CAP file server below: its instance also cancels the per-channel serve loops, which closes their channels.
 
@@ -638,32 +642,34 @@ public enum GattState
 
 ### NotificationOptions
 
-Flags enum for notification configuration.
+Flags enum for notification configuration. Combine with `|`. `EncryptionRequired` is a modifier: on its own it means `Notify | EncryptionRequired`. `Indicate` alone is indicate-only (no notify property).
 
 ```csharp
 [Flags]
 public enum NotificationOptions
 {
-    Notify,
-    Indicate,
-    EncryptionRequired
+    Notify = 1,
+    Indicate = 2,
+    EncryptionRequired = 4
 }
 ```
 
 ### WriteOptions
 
-Flags enum for write configuration.
+Flags enum for write configuration. Combine with `|` (e.g. `WriteOptions.Write | WriteOptions.WriteWithoutResponse`). `EncryptionRequired` is a modifier: on its own it means `Write | EncryptionRequired`. `WriteWithoutResponse` alone accepts write-without-response only.
 
 ```csharp
 [Flags]
 public enum WriteOptions
 {
-    Write,
-    WriteWithoutResponse,
-    AuthenticatedSignedWrites,
-    EncryptionRequired
+    Write = 1,
+    WriteWithoutResponse = 2,
+    AuthenticatedSignedWrites = 4,
+    EncryptionRequired = 8
 }
 ```
+
+Before 7.4 these enums had the implicit values 0, 1, 2, 3, so `Write` / `Notify` were 0 and matched every value: `WriteWithoutResponse` also offered write-with-response, `Indicate` also offered notify, and `EncryptionRequired` (3) also turned on write-without-response and signed writes (and on Android replaced the read permission). Pass exactly the modes you want.
 
 ### CharacteristicProperties
 

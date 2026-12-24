@@ -109,4 +109,33 @@ public class AcceptLoopTests
         Assert.Equal(1, attempts);
         Assert.True(DateTime.UtcNow - started < TimeSpan.FromSeconds(10));
     }
+
+
+    [Fact]
+    public async Task Start_GivingUp_ClosesTheListenerAndFaults()
+    {
+        var closed = false;
+        var task = AcceptLoop.Start(
+            () => throw new IOException("adapter gone"),
+            (_, _, _) => { },
+            () => closed = true,
+            CancellationToken.None,
+            NoDelay
+        );
+
+        var ex = await Assert.ThrowsAsync<IOException>(() => task);
+        Assert.Equal("adapter gone", ex.Message);
+        Assert.True(closed);
+    }
+
+
+    [Fact]
+    public async Task Start_ListenerClosed_Completes()
+    {
+        var closed = false;
+        var task = AcceptLoop.Start(() => false, (_, _, _) => { }, () => closed = true, CancellationToken.None, NoDelay);
+
+        await task;
+        Assert.False(closed);
+    }
 }

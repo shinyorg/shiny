@@ -138,6 +138,7 @@ public class GattCharacteristic : IGattCharacteristic, IGattCharacteristicBuilde
     public IGattCharacteristicBuilder SetNotification(Func<CharacteristicSubscription, Task>? onSubscribe = null, NotificationOptions options = NotificationOptions.Notify)
     {
         this.onSubscribe = onSubscribe;
+        options = options.Normalize();
         if (options.HasFlag(NotificationOptions.Indicate))
             this.properties |= GattProperty.Indicate;
 
@@ -151,22 +152,24 @@ public class GattCharacteristic : IGattCharacteristic, IGattCharacteristicBuilde
     public IGattCharacteristicBuilder SetWrite(Func<WriteRequest, Task> onWrite, WriteOptions options = WriteOptions.Write)
     {
         this.onWrite = onWrite;
-        if (options.HasFlag(WriteOptions.EncryptionRequired))
-        {
-            this.permissions = GattPermission.WriteEncrypted;
-        }
-        else if (options.HasFlag(WriteOptions.AuthenticatedSignedWrites))
+        options = options.Normalize();
+
+        // permissions are added to, never assigned - an assignment wiped the read permission SetRead had set
+        var encrypted = options.HasFlag(WriteOptions.EncryptionRequired);
+        if (options.HasFlag(WriteOptions.Write))
+            this.properties |= GattProperty.Write;
+
+        if (options.HasFlag(WriteOptions.WriteWithoutResponse))
+            this.properties |= GattProperty.WriteNoResponse;
+
+        if (options.HasFlag(WriteOptions.Write) || options.HasFlag(WriteOptions.WriteWithoutResponse))
+            this.permissions |= encrypted ? GattPermission.WriteEncrypted : GattPermission.Write;
+
+        if (options.HasFlag(WriteOptions.AuthenticatedSignedWrites))
         {
             this.properties |= GattProperty.SignedWrite;
             this.permissions |= GattPermission.WriteSigned;
         }
-        else
-        {
-            this.properties |= GattProperty.Write;
-            this.permissions |= GattPermission.Write;
-        }
-        if (options.HasFlag(WriteOptions.WriteWithoutResponse))
-            this.properties |= GattProperty.WriteNoResponse;
 
         return this;
     }

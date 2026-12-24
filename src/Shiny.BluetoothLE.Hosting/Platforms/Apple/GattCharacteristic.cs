@@ -111,6 +111,7 @@ public class GattCharacteristic : IGattCharacteristic, IGattCharacteristicBuilde
     public IGattCharacteristicBuilder SetNotification(Func<CharacteristicSubscription, Task>? onSubscribe = null, NotificationOptions options = NotificationOptions.Notify)
     {
         this.onSubscribe = onSubscribe;
+        options = options.Normalize();
         var enc = options.HasFlag(NotificationOptions.EncryptionRequired);
 
         if (options.HasFlag(NotificationOptions.Indicate))
@@ -146,6 +147,7 @@ public class GattCharacteristic : IGattCharacteristic, IGattCharacteristicBuilde
     public IGattCharacteristicBuilder SetWrite(Func<WriteRequest, Task> onWrite, WriteOptions options = WriteOptions.Write)
     {
         this.onWrite = onWrite;
+        options = options.Normalize();
         this.permissions |= options.HasFlag(WriteOptions.EncryptionRequired)
             ? CBAttributePermissions.WriteEncryptionRequired
             : CBAttributePermissions.Writeable;
@@ -234,14 +236,22 @@ public class GattCharacteristic : IGattCharacteristic, IGattCharacteristicBuilde
 
 
     /// <summary>
-    /// Runs the write handler for one (assembled) write of a batch and returns the status it chose - the batch is
-    /// answered once, by BleHostingManager, so <see cref="WriteRequest.Respond"/> only records the status.
+    /// Runs the write handler for one (assembled) write of a batch. The task completes with the status the handler
+    /// chose as soon as it calls <see cref="WriteRequest.Respond"/> - or, if it never does, when it finishes - so the
+    /// batch, answered once by BleHostingManager, is not held back by work the handler does after responding.
     /// </summary>
-    internal async Task<CBATTError> ApplyWrite(CBCentral central, int offset, byte[] value)
+    internal Task<CBATTError> ApplyWrite(CBCentral central, int offset, byte[] value)
+    {
+        var decided = new TaskCompletionSource<CBATTError>(TaskCreationOptions.RunContinuationsAsynchronously);
+        this.RunWriteHandler(central, offset, value, decided);
+        return decided.Task;
+    }
+
+
+    async void RunWriteHandler(CBCentral central, int offset, byte[] value, TaskCompletionSource<CBATTError> decided)
     {
         try
         {
-            var status = GattState.Success;
             var peripheral = this.cache.GetOrAdd(central);
             await this.onWrite!.Invoke(new WriteRequest(
                 this,
@@ -249,15 +259,16 @@ public class GattCharacteristic : IGattCharacteristic, IGattCharacteristicBuilde
                 value,
                 offset,
                 true,
-                x => status = x
+                x => decided.TrySetResult(ToNative(x))
             )).ConfigureAwait(false);
 
-            return ToNative(status);
+            decided.TrySetResult(CBATTError.Success);
         }
         catch
         {
-            // the handler threw - the batch is answered with a generic error rather than crashing the app
-            return CBATTError.UnlikelyError;
+            // async void - the handler threw: the batch is answered with a generic error (unless it had already
+            // responded) rather than crashing the app
+            decided.TrySetResult(CBATTError.UnlikelyError);
         }
     }
 
@@ -277,7 +288,9 @@ public class GattCharacteristic : IGattCharacteristic, IGattCharacteristicBuilde
             );
             if (result.Status == GattState.Success)
             {
-                args.Request.Value = NSData.FromArray(result.Data!);
+                // a successful read with no data is an empty value - NSData.FromArray(null) threw, and the read was
+                // answered UnlikelyError
+                args.Request.Value = NSData.FromArray(result.Data ?? []);
                 this.manager.RespondToRequest(args.Request, CBATTError.Success);
             }
             else

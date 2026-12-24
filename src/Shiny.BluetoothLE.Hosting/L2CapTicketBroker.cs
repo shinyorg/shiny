@@ -122,10 +122,72 @@ public sealed class L2CapTicketBroker : IDisposable
             var instance = await this.hosting.OpenL2Cap(this.options.Secure, this.OnChannelOpened).ConfigureAwait(false);
             this.listener = instance;
             this.logger.LogInformation("L2CAP ticket listener open on PSM {Psm}", instance.Psm);
+
+            // A listener that stops accepting (the accept loop gave up after Bluetooth was switched off and on) used to
+            // stay assigned, so every later Reserve handed out its dead PSM until the app restarted
+            _ = instance.Completion.ContinueWith(
+                t => this.OnListenerEnded(instance, t.Exception?.GetBaseException()),
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default
+            );
         }
         finally
         {
             this.gate.Release();
+        }
+    }
+
+
+    void OnListenerEnded(L2CapInstance ended, Exception? error)
+    {
+        if (this.disposed == 1)
+            return;
+
+        var dropped = false;
+        try
+        {
+            this.gate.Wait();
+        }
+        catch (ObjectDisposedException)
+        {
+            return; // disposed meanwhile
+        }
+
+        try
+        {
+            // only the listener that ended - a newer one stays. L2CapInstance is a struct, so the PSM and the
+            // completion task identify it
+            var current = this.listener;
+            if (current != null && current.Value.Psm == ended.Psm && ReferenceEquals(current.Value.Completion, ended.Completion))
+            {
+                this.listener = null;
+                dropped = true;
+            }
+        }
+        finally
+        {
+            try
+            {
+                this.gate.Release();
+            }
+            catch (ObjectDisposedException)
+            {
+                // the broker was disposed while this held the gate
+            }
+        }
+
+        if (!dropped)
+            return;
+
+        this.logger.LogWarning(error, "L2CAP ticket listener on PSM {Psm} stopped accepting - the next reservation opens a new one", ended.Psm);
+        try
+        {
+            ended.Dispose();
+        }
+        catch (Exception ex)
+        {
+            this.logger.LogDebug(ex, "Closing the ended L2CAP ticket listener failed");
         }
     }
 
