@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
+using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -73,6 +74,27 @@ public class HttpClientDataSyncProcessTests
 
     static HttpRequestException ServerUnavailable()
         => new("unavailable", null, HttpStatusCode.ServiceUnavailable);
+
+
+    [Fact]
+    public async Task CanceledLoop_StopsWithoutSending_AndLeavesOpsQueued()
+    {
+        // the Android service cancels its loop when it stops or times out - a loop left running raced the
+        // next service start's loop and both sent the same op
+        var (process, transport, repo, _, endpoint) = Build();
+        repo.Set(Op(endpoint, "op1", "a", SyncVerb.Create, """{"identifier":"a"}""", 1));
+
+        using var cancelSrc = new CancellationTokenSource();
+        cancelSrc.Cancel();
+
+        var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        process.Run(() => tcs.TrySetResult(), cancelSrc.Token);
+        var finished = await Task.WhenAny(tcs.Task, Task.Delay(LoopTimeout));
+
+        Assert.True(finished == tcs.Task, "outbox loop did not stop");
+        Assert.Empty(transport.SendCalls);
+        Assert.Single(repo.GetAll<SyncOperation>());
+    }
 
 
     [Fact]

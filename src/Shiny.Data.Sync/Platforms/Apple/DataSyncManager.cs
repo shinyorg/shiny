@@ -46,6 +46,10 @@ public partial class DataSyncManager(
     // ops this process has started a native task for - Start() must not treat them as stranded while their
     // task is still being created (Queue awaits interceptors before the task exists)
     readonly ConcurrentDictionary<string, byte> startedThisProcess = new(StringComparer.InvariantCultureIgnoreCase);
+
+    // ops a CancelAll is removing - removing one makes the next op of its entity sendable, and that op must not be
+    // sent while it is about to be canceled too
+    readonly ConcurrentDictionary<string, byte> canceling = new(StringComparer.InvariantCultureIgnoreCase);
     bool subscribed;
 
     public event EventHandler<int>? PendingCountChanged;
@@ -79,10 +83,10 @@ public partial class DataSyncManager(
             // or any other path that loses the task) can't be in flight - mark them ready so this pass sends them.
             this.MarkUntrackedReady(running);
 
-            var stranded = repository
-                .GetAll<SyncOperation>()
+            // only the oldest op of each entity goes - the rest follow it in order as each one leaves the outbox
+            var stranded = EntityOperationOrder
+                .Heads(repository.GetAll<SyncOperation>())
                 .Where(x => x.NextAttemptAt != null && !running.Contains(x.Identifier))
-                .OrderBy(x => x.CreatedAt)
                 .ToList();
 
             foreach (var op in stranded)
@@ -121,11 +125,87 @@ public partial class DataSyncManager(
 
         try
         {
-            await this.SendOperation(endpoint, op).ConfigureAwait(false);
+            await this.TrySendHead(endpoint, op).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
             this.OnError(op, 0, ex);
+        }
+    }
+
+
+    /// <summary>
+    /// Starts the native upload task for <paramref name="op"/> only when it is the oldest queued op for its entity
+    /// (see <see cref="EntityOperationOrder"/>) and nothing in this process has started it yet. Ops for one entity
+    /// therefore reach the server in the order they were queued: a later op waits until the earlier one is sent,
+    /// fails permanently or is canceled, and an earlier op being retried can't overwrite a newer change.
+    /// Returns false when the op has to wait (or is already on its way).
+    /// </summary>
+    async Task<bool> TrySendHead(SyncEndpoint endpoint, SyncOperation op)
+    {
+        var current = repository.Get<SyncOperation>(op.Identifier);
+        if (current == null || this.canceling.ContainsKey(current.Identifier))
+            return false;
+
+        if (!EntityOperationOrder.IsHead(repository.GetAll<SyncOperation>(), current))
+        {
+            logger.LogDebug("Sync op {id} waits for an earlier op for entity {entity}", current.Identifier, current.EntityIdentifier);
+            return false;
+        }
+
+        // claim it - Queue and the previous op leaving the outbox can both find it ready at the same moment
+        if (!this.startedThisProcess.TryAdd(current.Identifier, 0))
+            return false;
+
+        try
+        {
+            await this.SendOperation(endpoint, current).ConfigureAwait(false);
+        }
+        catch
+        {
+            this.startedThisProcess.TryRemove(current.Identifier, out _);
+            throw;
+        }
+        return true;
+    }
+
+
+    /// <summary>
+    /// An op left the outbox (sent, failed permanently, canceled, resolved by a conflict) - the next op for the same
+    /// entity may go now.
+    /// </summary>
+    async Task SendNextForEntity(SyncOperation removed)
+    {
+        SyncOperation? next = null;
+        try
+        {
+            next = EntityOperationOrder.NextFor(repository.GetAll<SyncOperation>(), removed);
+            if (next == null)
+                return;
+
+            var endpoint = registry.Get(next.EndpointKey);
+            if (endpoint == null)
+            {
+                logger.LogWarning("No endpoint registered for {key} - leaving op {id} queued", next.EndpointKey, next.Identifier);
+                return;
+            }
+
+            // a version that sent every op at once may have left a native task running for it already
+            var tasks = await this.Session.GetAllTasksAsync();
+            var nextId = next.Identifier;
+            var hasTask = tasks.Any(x =>
+                IsOutboxTask(x) &&
+                string.Equals(x.TaskDescription, nextId, StringComparison.InvariantCultureIgnoreCase)
+            );
+            if (!hasTask)
+                await this.TrySendHead(endpoint, next).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            if (next == null)
+                logger.LogError(ex, "Error finding the next sync op after {id}", removed.Identifier);
+            else
+                this.OnError(next, 0, ex);
         }
     }
 
@@ -162,7 +242,11 @@ public partial class DataSyncManager(
             return;
 
         if (x.Action == RepositoryAction.Remove && x.Entity != null)
+        {
             this.startedThisProcess.TryRemove(x.Entity.Identifier, out _);
+            if (x.Entity is SyncOperation removed)
+                _ = this.SendNextForEntity(removed);
+        }
         else if (x.Action == RepositoryAction.Clear)
             this.startedThisProcess.Clear();
 
@@ -205,7 +289,9 @@ public partial class DataSyncManager(
         {
             repository.Insert(op);
             this.RaiseActivity(new SyncEvent(SyncEventType.OutboxQueued, op.EndpointKey, Operation: op));
-            await this.SendOperation(endpoint, op).ConfigureAwait(false);
+
+            // an earlier op for the same entity still queued holds this one back - it is sent when that one leaves
+            await this.TrySendHead(endpoint, op).ConfigureAwait(false);
             return op;
         }
         catch
@@ -263,10 +349,12 @@ public partial class DataSyncManager(
     public async Task CancelAll()
     {
         var tasks = await this.Session.GetAllTasksAsync();
+
+        // the waiting ops go first, so canceling a running op can't hand its entity to a later op being canceled
+        this.CancelOpsWithoutTask(tasks, _ => true);
+
         foreach (var t in tasks.Where(IsOutboxTask))
             t.Cancel();
-
-        this.CancelOpsWithoutTask(tasks, _ => true);
     }
 
 
@@ -274,14 +362,16 @@ public partial class DataSyncManager(
     {
         var key = typeof(T).FullName!;
         var tasks = await this.Session.GetAllTasksAsync();
-        foreach (var t in tasks.Where(IsOutboxTask))
-        {
-            var op = repository.Get<SyncOperation>(t.TaskDescription!);
-            if (op != null && op.EndpointKey == key)
-                t.Cancel();
-        }
+        var toCancel = tasks
+            .Where(IsOutboxTask)
+            .Where(t => repository.Get<SyncOperation>(t.TaskDescription!)?.EndpointKey == key)
+            .ToList();
 
+        // the waiting ops go first, so canceling a running op can't hand its entity to a later op being canceled
         this.CancelOpsWithoutTask(tasks, op => op.EndpointKey == key);
+
+        foreach (var t in toCancel)
+            t.Cancel();
     }
 
 
@@ -298,7 +388,18 @@ public partial class DataSyncManager(
             .ToList();
 
         foreach (var op in idle)
-            this.OnCancel(op);
+            this.canceling[op.Identifier] = 0;
+
+        try
+        {
+            foreach (var op in idle)
+                this.OnCancel(op);
+        }
+        finally
+        {
+            foreach (var op in idle)
+                this.canceling.TryRemove(op.Identifier, out _);
+        }
     }
 
 
@@ -450,7 +551,13 @@ public partial class DataSyncManager(
         if (handler != null)
         {
             this.backgroundEventsFinished = false;
-            handler.Invoke();
+
+            // UIKit requires the background-session completion handler on the main thread; the session delegate
+            // and the delegate dispatches finish on background threads
+            if (NSThread.IsMain)
+                handler.Invoke();
+            else
+                this.BeginInvokeOnMainThread(handler);
         }
     }
 

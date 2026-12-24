@@ -33,12 +33,19 @@ public class HttpClientDataSyncProcess(
     public static event EventHandler<SyncOperationResult>? ProgressOccurred;
 
 
-    public void Run(Action onComplete)
+    public void Run(Action onComplete) => this.Run(onComplete, CancellationToken.None);
+
+
+    /// <summary>
+    /// Runs the outbox loop until the outbox is empty, the outbox is cleared, or <paramref name="cancelToken"/> is
+    /// cancelled (for example when the hosting Android service is stopped or times out).
+    /// </summary>
+    public void Run(Action onComplete, CancellationToken cancelToken)
     {
         _ = Task.Run(async () =>
         {
             logger.LogInformation("Starting Sync Outbox Loop");
-            using var cancelSrc = new CancellationTokenSource();
+            using var cancelSrc = CancellationTokenSource.CreateLinkedTokenSource(cancelToken);
 
             EventHandler<(RepositoryAction Action, Type EntityType, IRepositoryEntity? Entity)> clearHandler = null!;
             clearHandler = (_, x) =>
