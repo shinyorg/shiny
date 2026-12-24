@@ -6,13 +6,12 @@ using System.Reactive.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Android.Bluetooth;
-using Java.Lang.Annotation;
 using Shiny.BluetoothLE.Hosting.Internals;
 
 namespace Shiny.BluetoothLE.Hosting;
 
 
-public class GattCharacteristic : IGattCharacteristic, IGattCharacteristicBuilder, IDisposable
+public class GattCharacteristic : IGattCharacteristic, IGattCharacteristicBuilder, IPreparedWriteTarget, IDisposable
 {
     readonly GattServerContext context;
     readonly CompositeDisposable disposer = new();
@@ -247,6 +246,21 @@ public class GattCharacteristic : IGattCharacteristic, IGattCharacteristicBuilde
             })
             .DisposedBy(this.disposer);
 
+        // a central may read the CCCD back (iOS does before it subscribes) - left unanswered, the read timed out
+        // after 30 seconds and the link dropped
+        this.context
+            .DescriptorRead
+            .Where(x => x.Descriptor.Equals(ndesc))
+            .Subscribe(x =>
+            {
+                var value = this.GetDescriptorValue(x.Device);
+                if (x.Offset > value.Length)
+                    this.TrySendResponse(x.Device, x.RequestId, GattStatus.InvalidOffset, x.Offset, null);
+                else
+                    this.TrySendResponse(x.Device, x.RequestId, GattStatus.Success, x.Offset, value[x.Offset..]);
+            })
+            .DisposedBy(this.disposer);
+
         this.context
             .ConnectionStateChanged
             .Where(x => x.NewState == ProfileState.Disconnected)
@@ -295,6 +309,20 @@ public class GattCharacteristic : IGattCharacteristic, IGattCharacteristicBuilde
     }
 
 
+    byte[] GetDescriptorValue(BluetoothDevice device)
+    {
+        lock (this.subscribers)
+        {
+            if (!this.subscribers.ContainsKey(device.Address!))
+                return Constants.NotifyDisableBytes;
+
+            return this.indicating.TryGetValue(device.Address!, out var indicate) && indicate
+                ? Constants.IndicateEnableBytes
+                : Constants.NotifyEnableBytes;
+        }
+    }
+
+
     void SetupWrite()
     {
         if (this.onWrite == null)
@@ -305,48 +333,98 @@ public class GattCharacteristic : IGattCharacteristic, IGattCharacteristicBuilde
             .Where(x => x.Characteristic.Equals(this.Native))
             .Subscribe(async ch =>
             {
-                var responded = false;
-                // async void - an exception here would crash the app; answer so the central isn't left waiting
-                try
-                {
-                    var peripheral = new Peripheral(ch.Device) { Mtu = this.context.GetPayloadSize(ch.Device) };
-                    var request = new WriteRequest(
-                        this,
-                        peripheral,
-                        ch.Value,
-                        ch.Offset,
-                        ch.ResponseNeeded,
-                        (status) =>
-                        {
-                            responded = true;
-                            this.context.Server.SendResponse(
-                                ch.Device,
-                                ch.RequestId,
-                                status.ToNative(),
-                                ch.Offset,
-                                ch.Value
-                            );
-                        }
-                    );
-                    await this.onWrite(request).ConfigureAwait(false);
-                    if (request.IsReplyNeeded && !responded)
-                    {
-                        this.context.Server.SendResponse(
-                            ch.Device,
-                            ch.RequestId,
-                            GattStatus.Success,
-                            ch.Offset,
-                            ch.Value
-                        );
-                    }
-                }
-                catch
-                {
-                    if (ch.ResponseNeeded && !responded)
-                        this.TrySendResponse(ch.Device, ch.RequestId, GattStatus.Failure, ch.Offset, null);
-                }
+                if (ch.PreparedWrite)
+                    this.OnPrepareWrite(ch);
+                else
+                    await this.OnWriteRequest(ch).ConfigureAwait(false);
             })
             .DisposedBy(this.disposer);
+    }
+
+
+    void OnPrepareWrite(CharacteristicWriteEventArgs ch)
+    {
+        // part of a long write: queued until the central executes it (GattServerContext.OnExecuteWrite). The prepare
+        // response echoes the part back, which the central checks. These used to reach the write handler one part at
+        // a time, with the execute never answered
+        var queued = this.context.QueuePreparedWrite(ch.Device, this, ch.Offset, ch.Value);
+        if (ch.ResponseNeeded)
+        {
+            this.TrySendResponse(
+                ch.Device,
+                ch.RequestId,
+                queued ? GattStatus.Success : GattStatus.InvalidAttributeLength,
+                ch.Offset,
+                ch.Value
+            );
+        }
+    }
+
+
+    async Task<GattStatus> IPreparedWriteTarget.ExecutePreparedWrite(BluetoothDevice device, int offset, byte[] value)
+    {
+        try
+        {
+            // the execute request is answered once for every characteristic in the queue, so the handler's status
+            // is collected rather than sent
+            var status = GattState.Success;
+            var peripheral = new Peripheral(device) { Mtu = this.context.GetPayloadSize(device) };
+            var request = new WriteRequest(this, peripheral, value, offset, true, x => status = x);
+            await this.onWrite!(request).ConfigureAwait(false);
+            return status.ToNative();
+        }
+        catch
+        {
+            return GattStatus.Failure;
+        }
+    }
+
+
+    async Task OnWriteRequest(CharacteristicWriteEventArgs ch)
+    {
+        var responded = false;
+        // async void - an exception here would crash the app; answer so the central isn't left waiting
+        try
+        {
+            var peripheral = new Peripheral(ch.Device) { Mtu = this.context.GetPayloadSize(ch.Device) };
+            var request = new WriteRequest(
+                this,
+                peripheral,
+                ch.Value,
+                ch.Offset,
+                ch.ResponseNeeded,
+                (status) =>
+                {
+                    // the status is converted before the request counts as answered, so a conversion that fails
+                    // still leaves the catch below to answer it
+                    var native = status.ToNative();
+                    responded = true;
+                    this.context.Server.SendResponse(
+                        ch.Device,
+                        ch.RequestId,
+                        native,
+                        ch.Offset,
+                        ch.Value
+                    );
+                }
+            );
+            await this.onWrite!(request).ConfigureAwait(false);
+            if (request.IsReplyNeeded && !responded)
+            {
+                this.context.Server.SendResponse(
+                    ch.Device,
+                    ch.RequestId,
+                    GattStatus.Success,
+                    ch.Offset,
+                    ch.Value
+                );
+            }
+        }
+        catch
+        {
+            if (ch.ResponseNeeded && !responded)
+                this.TrySendResponse(ch.Device, ch.RequestId, GattStatus.Failure, ch.Offset, null);
+        }
     }
 
 

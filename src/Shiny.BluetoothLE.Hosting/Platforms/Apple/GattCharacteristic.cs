@@ -5,13 +5,16 @@ using System.Threading;
 using System.Threading.Tasks;
 using CoreBluetooth;
 using Foundation;
+using Shiny.BluetoothLE.Hosting.Infrastructure;
 
 namespace Shiny.BluetoothLE.Hosting;
 
 
 public class GattCharacteristic : IGattCharacteristic, IGattCharacteristicBuilder, IDisposable
 {
-    readonly CBPeripheralManager manager = new();
+    // set by the constructor - an initializer here created a CBPeripheralManager per characteristic that was
+    // replaced straight away and never released
+    readonly CBPeripheralManager manager;
     readonly PeripheralCache cache = new();
 
     CBMutableCharacteristic? native;
@@ -246,8 +249,11 @@ public class GattCharacteristic : IGattCharacteristic, IGattCharacteristicBuilde
                         true,
                         (status) =>
                         {
+                            // converted before the request counts as answered: parsing the name threw for
+                            // InvalidAttributeLength, InsufficientResources and Failure, after responded was set,
+                            // so the central never got an answer
+                            var nativeStatus = ToNative(status);
                             responded = true;
-                            var nativeStatus = Enum.Parse<CBATTError>(status.ToString(), true);
                             this.manager.RespondToRequest(req, nativeStatus);
                         }
                     ));
@@ -285,7 +291,8 @@ public class GattCharacteristic : IGattCharacteristic, IGattCharacteristicBuilde
             }
             else
             {
-                this.manager.RespondToRequest(args.Request, CBATTError.InsufficientEncryption);
+                // every failure used to go back as InsufficientEncryption, which makes an iOS central start pairing
+                this.manager.RespondToRequest(args.Request, ToNative(result.Status));
             }
         }
         catch
@@ -294,6 +301,10 @@ public class GattCharacteristic : IGattCharacteristic, IGattCharacteristicBuilde
             this.TryRespond(args.Request, CBATTError.UnlikelyError);
         }
     }
+
+
+    // CBATTError values are the ATT error codes
+    static CBATTError ToNative(GattState status) => (CBATTError)status.ToAttErrorCode();
 
 
     void TryRespond(CBATTRequest request, CBATTError error)

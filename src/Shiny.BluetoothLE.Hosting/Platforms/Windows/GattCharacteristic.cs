@@ -6,6 +6,7 @@ using System.Threading.Tasks;
 using Windows.Devices.Bluetooth;
 using Windows.Devices.Bluetooth.GenericAttributeProfile;
 using Windows.Storage.Streams;
+using Shiny.BluetoothLE.Hosting.Infrastructure;
 
 namespace Shiny.BluetoothLE.Hosting;
 
@@ -172,15 +173,16 @@ public class GattCharacteristic : IGattCharacteristic, IGattCharacteristicBuilde
             var readRequest = new ReadRequest(this, peripheral, (int)request.Offset);
             var result = await this.onRead!.Invoke(readRequest);
 
-            if (result.Status == GattState.Success && result.Data != null)
+            if (result.Status == GattState.Success)
             {
+                // a success with no data is an empty value - it used to go out as protocol error 0
                 using var writer = new DataWriter();
-                writer.WriteBytes(result.Data);
+                writer.WriteBytes(result.Data ?? []);
                 request.RespondWithValue(writer.DetachBuffer());
             }
             else
             {
-                request.RespondWithProtocolError((byte)result.Status);
+                request.RespondWithProtocolError(result.Status.ToAttErrorCode());
             }
         }
         catch
@@ -222,7 +224,7 @@ public class GattCharacteristic : IGattCharacteristic, IGattCharacteristicBuilde
                         if (state == GattState.Success)
                             request.Respond();
                         else
-                            request.RespondWithProtocolError((byte)state);
+                            request.RespondWithProtocolError(state.ToAttErrorCode());
                     }
                 }
             );

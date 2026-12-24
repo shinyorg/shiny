@@ -25,6 +25,7 @@ public class MacBluetoothManager(ILogger<MacBluetoothManager> logger) : IBluetoo
     const byte InquirySeconds = 10;
 
     // UUIDs IOBluetooth's SDP dictionaries take as raw NSData
+    static readonly System.Collections.Concurrent.ConcurrentDictionary<SdpQueryDelegate, byte> InflightSdpQueries = new();
     static readonly byte[] L2capUuid = [0x01, 0x00];
     static readonly byte[] RfcommUuid = [0x00, 0x03];
     static readonly byte[] PublicBrowseRootUuid = [0x10, 0x02];
@@ -189,24 +190,43 @@ public class MacBluetoothManager(ILogger<MacBluetoothManager> logger) : IBluetoo
     {
         // IOBluetooth has no per-connection security switch - the system negotiates authentication itself
         var sdpDone = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var sdpDelegate = new SdpQueryDelegate(status => sdpDone.TrySetResult(status));
-
-        var (native, sdpUuid) = await MainThread.Run(() =>
+        SdpQueryDelegate? sdpDelegate = null;
+        sdpDelegate = new SdpQueryDelegate(status =>
         {
-            var target = GetNativeDevice(device.Address);
-            var uuid = CreateSdpUuid(serviceUuid);
-            using var uuids = NSArray.FromNSObjects(uuid);
+            InflightSdpQueries.TryRemove(sdpDelegate!, out _);
+            sdpDone.TrySetResult(status);
+        });
 
-            // a fresh query rather than the cached records, so a service the device added since is found
-            var rc = Int32_objc_msgSend_IntPtr_IntPtr(target.Handle, Sel("performSDPQuery:uuids:"), sdpDelegate.Handle, uuids.Handle);
-            if (rc != Success)
-                throw new BluetoothConnectionException($"Could not query {device.Address} for services ({Describe(rc)})");
+        // IOBluetooth does not retain the delegate and calls it whenever the query ends. Kept alive only by this
+        // method, a Connect cancelled mid-query let the delegate be collected and the late callback crashed the app.
+        // It stays rooted until IOBluetooth calls it
+        InflightSdpQueries.TryAdd(sdpDelegate, 0);
 
-            return (target, uuid);
-        }).ConfigureAwait(false);
+        NSObject native, sdpUuid;
+        try
+        {
+            (native, sdpUuid) = await MainThread.Run(() =>
+            {
+                var target = GetNativeDevice(device.Address);
+                var uuid = CreateSdpUuid(serviceUuid);
+                using var uuids = NSArray.FromNSObjects(uuid);
+
+                // a fresh query rather than the cached records, so a service the device added since is found
+                var rc = Int32_objc_msgSend_IntPtr_IntPtr(target.Handle, Sel("performSDPQuery:uuids:"), sdpDelegate.Handle, uuids.Handle);
+                if (rc != Success)
+                    throw new BluetoothConnectionException($"Could not query {device.Address} for services ({Describe(rc)})");
+
+                return (target, uuid);
+            }).ConfigureAwait(false);
+        }
+        catch
+        {
+            // no query started, so no callback is coming
+            InflightSdpQueries.TryRemove(sdpDelegate, out _);
+            throw;
+        }
 
         var status = await sdpDone.Task.WaitAsync(ct).ConfigureAwait(false);
-        GC.KeepAlive(sdpDelegate);
         if (status != Success)
             throw new BluetoothConnectionException($"The service query to {device.Address} failed ({Describe(status)}) - is it in range?");
 

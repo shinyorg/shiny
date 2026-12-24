@@ -28,8 +28,10 @@ public partial class BleHostingManager : IBleHostingManager
     {
         CBManagerAuthorization.NotDetermined => AccessState.Unknown,
         CBManagerAuthorization.Denied => AccessState.Denied,
-        //CBManagerAuthorization.Restricted => ToStatus(this.Manager.State),
-        CBManagerAuthorization.AllowedAlways => ToStatus(this.Manager.State)
+        // Restricted (parental controls, MDM) had no arm, so reading the status threw SwitchExpressionException
+        CBManagerAuthorization.Restricted => AccessState.Restricted,
+        CBManagerAuthorization.AllowedAlways => ToStatus(this.Manager.State),
+        _ => AccessState.Unknown
     };
 
     // only one state on iOS/Mac
@@ -306,20 +308,31 @@ public partial class BleHostingManager : IBleHostingManager
 
     public async Task<AccessState> RequestAccess(bool advertise = true, bool connect = true)
     {
-        var status = ToStatus(this.Manager.State);
-        if (status == AccessState.Unknown)
+        var manager = this.Manager;
+        var status = ToStatus(manager.State);
+        if (status != AccessState.Unknown)
+            return status;
+
+        // the handler goes on BEFORE the state is read again: a state update that landed between the first read and
+        // the subscription used to be missed, and RequestAccess then waited for one that never came
+        var tcs = new TaskCompletionSource<AccessState>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var handler = new EventHandler((sender, args) =>
         {
-            var tcs = new TaskCompletionSource<bool>();
-            var handler = new EventHandler((sender, args) =>
-            {
-                status = ToStatus(this.Manager.State);
-                if (status != AccessState.Unknown)
-                    tcs.TrySetResult(true);
-            });
-            // this should not hang...
-            this.Manager.StateUpdated += handler;
-            await tcs.Task.ConfigureAwait(false);
-            this.Manager.StateUpdated -= handler;
+            var current = ToStatus(manager.State);
+            if (current != AccessState.Unknown)
+                tcs.TrySetResult(current);
+        });
+
+        manager.StateUpdated += handler;
+        try
+        {
+            status = ToStatus(manager.State);
+            if (status == AccessState.Unknown)
+                status = await tcs.Task.ConfigureAwait(false);
+        }
+        finally
+        {
+            manager.StateUpdated -= handler;
         }
         return status;
     }

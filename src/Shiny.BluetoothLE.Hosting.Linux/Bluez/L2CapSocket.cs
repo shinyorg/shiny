@@ -30,8 +30,10 @@ internal static partial class L2CapSocket
     public const byte BDADDR_LE_PUBLIC = 1;
     public const byte BDADDR_LE_RANDOM = 2;
 
-    // Default MTU for LE CoC is 23, but with negotiation can grow to 65535. 4096 covers the common case.
-    const int ReadBufferSize = 4096;
+    // A SOCK_SEQPACKET read returns one SDU and silently drops whatever does not fit the buffer, and an LE CoC SDU
+    // can be up to 65535 bytes (the MTU the peers negotiate). The buffer used to be 4096 bytes, which cut every
+    // larger SDU short without an error.
+    internal const int ReadBufferSize = 65535;
 
 
     [LibraryImport("libc", EntryPoint = "socket", SetLastError = true)]
@@ -215,6 +217,7 @@ internal static partial class L2CapSocket
     public sealed class L2CapHandle : IDisposable
     {
         int fd;
+        byte[]? readBuffer; // Receive is driven by one reader task, so the buffer is reused rather than allocated per frame
 
         internal L2CapHandle(int fd) => this.fd = fd;
         internal int Fd => this.fd;
@@ -250,7 +253,7 @@ internal static partial class L2CapSocket
         {
             if (this.IsClosed) return null;
 
-            var buffer = new byte[ReadBufferSize];
+            var buffer = this.readBuffer ??= new byte[ReadBufferSize];
             nint rc;
             fixed (byte* p = buffer)
             {

@@ -2,6 +2,7 @@
 using System.Collections.Generic;
 using System.Linq;
 using System.Reactive.Linq;
+using System.Reactive.Threading.Tasks;
 using System.Threading;
 using System.Threading.Tasks;
 using Android.Bluetooth.LE;
@@ -19,6 +20,7 @@ public partial class BleHostingManager(AndroidPlatform platform) : IBleHostingMa
 {
     readonly Dictionary<string, GattService> services = new();
     readonly GattServerContext context = new(platform);
+    readonly SemaphoreSlim serviceLock = new(1, 1);
     AdvertisementCallbacks? adCallbacks;
 
 
@@ -97,24 +99,44 @@ public partial class BleHostingManager(AndroidPlatform platform) : IBleHostingMa
         var service = new GattService(this.context, uuid, primary);
         serviceBuilder(service);
 
-        //var task = this.context
-        //    .WhenServiceAdded
-        //    .Take(1)
-        //    .Timeout(TimeSpan.FromSeconds(5))
-        //    .ToTask();
+        // Android adds one service at a time: until OnServiceAdded reports the last one, BluetoothGattServer.addService
+        // refuses the next, so adding several services back to back failed. Adds are queued and each waits for its callback
+        await this.serviceLock.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            var task = this.context
+                .WhenServiceAdded
+                .Where(x => x.Service.Uuid?.Equals(service.Native.Uuid) ?? false)
+                .Take(1)
+                .Timeout(TimeSpan.FromSeconds(5))
+                .ToTask();
 
-        if (!this.context.Server.AddService(service.Native))
-            throw new InvalidOperationException("Service operation did not complete - look at logs");
+            if (!this.context.Server.AddService(service.Native))
+                throw new InvalidOperationException("Service operation did not complete - look at logs");
 
-        //await task.ConfigureAwait(false);
-        this.services.Add(uuid, service);
+            var (status, _) = await task.ConfigureAwait(false);
+            if (status != Android.Bluetooth.GattStatus.Success)
+                throw new InvalidOperationException($"Android could not add service '{uuid}' - status {status}");
+
+            this.services.Add(uuid, service);
+        }
+        catch
+        {
+            service.Dispose();
+            throw;
+        }
+        finally
+        {
+            this.serviceLock.Release();
+        }
         return service;
     }
 
 
     public void ClearServices()
     {
-        this.services.Clear();
+        // Cleanup disposes what is in the dictionary - clearing it first skipped that, so every service's
+        // subscriptions outlived it
         this.context.Server.ClearServices();
         this.Cleanup();
     }
@@ -130,7 +152,9 @@ public partial class BleHostingManager(AndroidPlatform platform) : IBleHostingMa
         if (s != null)
             this.context.Server.RemoveService(s);
 
-        this.services.Remove(serviceUuid);
+        if (this.services.Remove(serviceUuid, out var removed))
+            removed.Dispose();
+
         if (this.services.Count == 0)
             this.Cleanup();
     }
@@ -212,19 +236,18 @@ public partial class BleHostingManager(AndroidPlatform platform) : IBleHostingMa
         var psm = Convert.ToUInt16(serverSocket!.Psm);
         var cts = new CancellationTokenSource();
 
-        _ = Task.Run(() =>
-        {
-            while (!cts.IsCancellationRequested)
+        _ = Task.Run(() => AcceptLoop.Run(
+            () =>
             {
+                var socket = serverSocket.Accept();
+                if (socket == null || cts.IsCancellationRequested)
+                {
+                    socket?.Dispose();
+                    return false;
+                }
+
                 try
                 {
-                    var socket = serverSocket.Accept();
-                    if (socket == null || cts.IsCancellationRequested)
-                    {
-                        socket?.Dispose();
-                        return;
-                    }
-
                     onOpen(new L2CapChannel(
                         psm,
                         socket.RemoteDevice?.Address ?? string.Empty,
@@ -233,16 +256,21 @@ public partial class BleHostingManager(AndroidPlatform platform) : IBleHostingMa
                         () => socket.Dispose()
                     ));
                 }
-                catch when (cts.IsCancellationRequested)
-                {
-                    return;
-                }
                 catch (Exception ex)
                 {
-                    System.Diagnostics.Debug.WriteLine($"Error accepting L2Cap connection on PSM {psm}: {ex}");
+                    // a throwing channel handler is not a failure of the listener - keep accepting
+                    System.Diagnostics.Debug.WriteLine($"L2Cap channel handler threw on PSM {psm}: {ex}");
+                    socket.Dispose();
                 }
-            }
-        });
+                return true;
+            },
+            (ex, failures, givingUp) => System.Diagnostics.Debug.WriteLine(
+                givingUp
+                    ? $"L2Cap accept on PSM {psm} failed {failures} times in a row - no longer accepting: {ex}"
+                    : $"Error accepting L2Cap connection on PSM {psm}: {ex}"
+            ),
+            cts.Token
+        ));
 
         return new L2CapInstance(
             psm,
@@ -288,21 +316,39 @@ public partial class BleHostingManager(AndroidPlatform platform) : IBleHostingMa
 
     async Task DoAdvertise(AdvertiseSettings.Builder settings, AdvertiseData.Builder data, AdvertiseData.Builder? scanResponse = null)
     {
-        var tcs = new TaskCompletionSource<bool>();
-        this.adCallbacks = new AdvertisementCallbacks(
-            () => tcs.SetResult(true),
-            ex => tcs.SetException(ex)
+        // AdvertiseBeacon came through here without the check StartAdvertising makes, replacing the callbacks of a
+        // running advertisement - which StopAdvertising then could no longer stop
+        if (this.IsAdvertising)
+            throw new InvalidOperationException("Advertisement is already running");
+
+        var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var callbacks = new AdvertisementCallbacks(
+            () => tcs.TrySetResult(true),
+            ex => tcs.TrySetException(ex)
         );
-        var advertiser = this.context
-            .Platform
-            .GetBluetoothAdapter()!
-            .BluetoothLeAdvertiser!;
+        this.adCallbacks = callbacks;
 
-        if (scanResponse == null)
-            advertiser.StartAdvertising(settings.Build(), data.Build(), this.adCallbacks);
-        else
-            advertiser.StartAdvertising(settings.Build(), data.Build(), scanResponse.Build(), this.adCallbacks);
+        try
+        {
+            var advertiser = this.context
+                .Platform
+                .GetBluetoothAdapter()!
+                .BluetoothLeAdvertiser!;
 
-        await tcs.Task.ConfigureAwait(false);
+            if (scanResponse == null)
+                advertiser.StartAdvertising(settings.Build(), data.Build(), callbacks);
+            else
+                advertiser.StartAdvertising(settings.Build(), data.Build(), scanResponse.Build(), callbacks);
+
+            await tcs.Task.ConfigureAwait(false);
+        }
+        catch
+        {
+            // a failed start left the callbacks set, so IsAdvertising stayed true and every later start was refused
+            if (ReferenceEquals(this.adCallbacks, callbacks))
+                this.adCallbacks = null;
+
+            throw;
+        }
     }
 }
