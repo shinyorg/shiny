@@ -15,5 +15,6 @@
     <ItemGroup>
         <ProjectReference Include="..\Shiny.Hosting.Uno\Shiny.Hosting.Uno.csproj" />
         <PackageReference Include="Microsoft.JSInterop" />
+        <InternalsVisibleTo Include="Shiny.Hosting.Uno.WebAssembly.Tests" />
     </ItemGroup>
 </Project>

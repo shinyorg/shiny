@@ -44,6 +44,14 @@ static partial class UnoJSInterop
     [JSImport("receiveByteArray", ModuleName)]
     internal static partial void ReceiveByteArrayInJS(int id, byte[] data);
 
+    [JSImport("receiveDotNetStreamChunk", ModuleName)]
+    internal static partial void ReceiveDotNetStreamChunk(
+        [JSMarshalAs<JSType.Number>] long streamId,
+        byte[]? data,
+        int bytesRead,
+        string? errorMessage
+    );
+
 
     [JSExport]
     internal static void BeginInvokeDotNet(

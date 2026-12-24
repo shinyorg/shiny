@@ -6,8 +6,12 @@ on:
     branches:
       - main
     paths:
+      # the sample, and the browser code of the libraries it references (C# interop + the JS it imports from
+      # _content/). Shared net11.0 code isn't listed - run the workflow by hand when a change there should go live.
       - 'samples/Sample.Blazor/**'
-      - 'src/**/*.Blazor/**'
+      - 'src/**/Platforms/Net/Browser/**'
+      - 'src/Shiny.Printers/Browser/**'
+      - 'src/**/wwwroot/**'
       - 'Directory.Build.props'
       - 'Directory.Packages.props'
       - 'Directory.Build.targets'

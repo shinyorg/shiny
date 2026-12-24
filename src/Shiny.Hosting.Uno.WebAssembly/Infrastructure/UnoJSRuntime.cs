@@ -1,7 +1,10 @@
 using System;
+using System.Buffers;
+using System.IO;
 using System.Runtime.InteropServices.JavaScript;
 using System.Runtime.Versioning;
 using System.Text.Json;
+using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.JSInterop;
 using Microsoft.JSInterop.Infrastructure;
@@ -100,6 +103,42 @@ sealed class UnoJSRuntime : JSInProcessRuntime
 
     protected override void SendByteArray(int id, byte[] data)
         => UnoJSInterop.ReceiveByteArrayInJS(id, data);
+
+
+    // IJSStreamReference.OpenReadStreamAsync - JS Blob / typed array to .NET. The base implementation throws
+    // NotSupportedException; Blazor WebAssembly pulls chunks the same way.
+    protected override Task<Stream> ReadJSDataAsStreamAsync(IJSStreamReference jsStreamReference, long totalLength, CancellationToken cancellationToken = default)
+        => Task.FromResult<Stream>(new UnoJSDataStream(this, jsStreamReference, totalLength, cancellationToken));
+
+
+    // DotNetStreamReference passed as an argument - .NET stream to JS. The JS dispatcher revives the argument as a
+    // DotNetStream waiting on streamId; shiny-uno-interop.js feeds it a ReadableStream built from these chunks.
+    protected override async Task TransmitStreamAsync(long streamId, DotNetStreamReference dotNetStreamReference)
+    {
+        var buffer = ArrayPool<byte>.Shared.Rent(32 * 1024);
+        try
+        {
+            await this.ready.ConfigureAwait(false);
+
+            int bytesRead;
+            while ((bytesRead = await dotNetStreamReference.Stream.ReadAsync(buffer).ConfigureAwait(false)) > 0)
+                UnoJSInterop.ReceiveDotNetStreamChunk(streamId, buffer, bytesRead, null);
+
+            UnoJSInterop.ReceiveDotNetStreamChunk(streamId, null, 0, null);
+        }
+        catch (Exception ex)
+        {
+            // the interop may be what failed - there is nothing left to tell JS through then
+            if (this.ready.IsCompletedSuccessfully)
+                UnoJSInterop.ReceiveDotNetStreamChunk(streamId, null, 0, ex.Message);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+            if (!dotNetStreamReference.LeaveOpen)
+                await dotNetStreamReference.Stream.DisposeAsync().ConfigureAwait(false);
+        }
+    }
 
 
     string? Invoke(string identifier, string? argsJson, JSCallResultType resultType, long targetInstanceId, JSCallType callType)

@@ -50,6 +50,24 @@ jobs:
     - name: Select Xcode 27.1
       run: sudo xcode-select -s /Applications/Xcode_27.1.app/Contents/Developer && xcodebuild -version
 
+    # same as ci.yml: the Live Activities binding builds this Xcode project, so generate it from project.yml rather
+    # than trusting the committed .xcodeproj - a Swift file added without regenerating would otherwise pass CI and
+    # ship missing from the release
+    - name: Install xcodegen
+      run: brew install xcodegen
+
+    - name: Regenerate the Xcode project
+      working-directory: native/ShinyLiveActivities
+      run: xcodegen generate
+
+    - name: Compile-check the widget extension template
+      working-directory: native/ShinyLiveActivities
+      run: >
+        xcodebuild -project ShinyLiveActivities.xcodeproj
+        -scheme ShinyLiveActivityWidgetTemplate
+        -sdk iphonesimulator -configuration Release
+        build CODE_SIGNING_ALLOWED=NO
+
     # Release packs on build (GeneratePackageOnBuild); Version overrides the 0.0.0-dev default in Directory.Build.props
     # Publishes tests/Shiny.TrimTests fully trimmed (as Blazor WebAssembly does) and runs it: JSInterop
     # deserializes by reflection without a build warning, so trim breaks in browser code only show at runtime.
