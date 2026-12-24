@@ -192,9 +192,37 @@ public abstract class AbstractJobManager(
     // job concurrently
     readonly ConcurrentDictionary<Type, Task<JobRunResult>> runningJobs = new();
 
+    // the runs the current async flow is inside of - a job that starts itself (RunJob of its own type, or RunAll)
+    // from its own Run would otherwise join its own run and wait for itself forever
+    static readonly AsyncLocal<RunFrame?> currentRun = new();
+    sealed record RunFrame(AbstractJobManager Manager, Type JobType, Task<JobRunResult> Run, RunFrame? Parent);
+
+
+    bool IsRunningInThisFlow(Type jobType)
+    {
+        for (var frame = currentRun.Value; frame != null; frame = frame.Parent)
+        {
+            if (frame.Manager == this &&
+                frame.JobType == jobType &&
+                this.runningJobs.TryGetValue(jobType, out var running) &&
+                running == frame.Run)
+                return true;
+        }
+        return false;
+    }
+
 
     internal Task<JobRunResult> RunJob(Type jobType, JobRegistration reg, CancellationToken cancelToken)
     {
+        if (this.IsRunningInThisFlow(jobType))
+        {
+            this.Log.LogWarning("Job '{JobName}' tried to start itself from its own run - skipped", jobType.FullName);
+            return Task.FromResult(new JobRunResult(
+                reg,
+                new InvalidOperationException($"Job '{jobType.FullName}' is already running on this call chain - a job can't run itself from its own Run")
+            ));
+        }
+
         var owner = new TaskCompletionSource<JobRunResult>(TaskCreationOptions.RunContinuationsAsynchronously);
         var current = this.runningJobs.GetOrAdd(jobType, owner.Task);
         if (current != owner.Task)
@@ -220,10 +248,19 @@ public abstract class AbstractJobManager(
 
     async Task<JobRunResult> RunOwned(Type jobType, JobRegistration reg, TaskCompletionSource<JobRunResult> owner, CancellationToken cancelToken)
     {
+        // set inside this async method, so it flows into the job's Run but never back out to the caller
+        currentRun.Value = new RunFrame(this, jobType, owner.Task, currentRun.Value);
+
         JobRunResult result;
         try
         {
             result = await this.Execute(jobType, reg, cancelToken).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            // an overridden LogJob threw - joiners (some wait with no cancellation) must still get an outcome
+            owner.TrySetResult(new JobRunResult(reg, ex));
+            throw;
         }
         finally
         {

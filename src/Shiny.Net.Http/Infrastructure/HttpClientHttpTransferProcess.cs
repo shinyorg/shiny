@@ -205,8 +205,13 @@ public class HttpClientHttpTransferProcess(
         // cancelled to cut a wait short when something the wait is for happens (resume, removal, CancelAll, a
         // network change) - replaced for every wait
         CancellationTokenSource? wakeSrc = null;
+
+        // counts every wake, so a wait can tell a wake landed after its turn began but before the wait was set
+        // up (during the attempt) - that wake has no wakeSrc to cancel and would otherwise be lost
+        var wakes = 0;
         void Wake()
         {
+            Interlocked.Increment(ref wakes);
             try
             {
                 Volatile.Read(ref wakeSrc)?.Cancel();
@@ -262,12 +267,16 @@ public class HttpClientHttpTransferProcess(
             connectivity.Changed -= connectivityHandler;
         });
 
-        async Task Wait(TimeSpan delay)
+        async Task Wait(TimeSpan delay, int wakesSeen)
         {
             using var waitSrc = CancellationTokenSource.CreateLinkedTokenSource(cancelSrc.Token);
             Volatile.Write(ref wakeSrc, waitSrc);
             try
             {
+                // woken since this turn read the transfer - go round again at once
+                if (Volatile.Read(ref wakes) != wakesSeen)
+                    return;
+
                 await Task.Delay(delay, waitSrc.Token).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (!cancelSrc.Token.IsCancellationRequested)
@@ -286,6 +295,7 @@ public class HttpClientHttpTransferProcess(
         {
             cancelSrc.Token.ThrowIfCancellationRequested();
 
+            var wakesSeen = Volatile.Read(ref wakes);
             var transfer = repository.Get<HttpTransfer>(identifier);
             if (transfer == null)
                 return new HttpTransferResult(lastRequest ?? new HttpTransferRequest(identifier, String.Empty, TransferType.Download, String.Empty), HttpTransferState.Canceled, TransferProgress.Empty, null);
@@ -297,18 +307,18 @@ public class HttpClientHttpTransferProcess(
             {
                 // the user paused it - a retry after the resume starts over with no backoff
                 failures = 0;
-                await Wait(this.loopInterval).ConfigureAwait(false);
+                await Wait(this.loopInterval, wakesSeen).ConfigureAwait(false);
             }
             else if (!connectivity.IsInternetAvailable())
             {
-                await Wait(this.loopInterval).ConfigureAwait(false);
+                await Wait(this.loopInterval, wakesSeen).ConfigureAwait(false);
             }
             else if (!transfer.Request.UseMeteredConnection && connectivity.IsMetered)
             {
                 if (transfer.Status != HttpTransferState.PausedByCostedNetwork)
                     repository.Set(transfer with { Status = HttpTransferState.PausedByCostedNetwork });
 
-                await Wait(this.loopInterval).ConfigureAwait(false);
+                await Wait(this.loopInterval, wakesSeen).ConfigureAwait(false);
             }
             else
             {
@@ -322,7 +332,7 @@ public class HttpClientHttpTransferProcess(
                     failures++;
                     var delay = GetRetryDelay(this.loopInterval, failures);
                     logger.StandardInfo(identifier, $"Retrying user-initiated transfer in {delay} (attempt {failures})");
-                    await Wait(delay).ConfigureAwait(false);
+                    await Wait(delay, wakesSeen).ConfigureAwait(false);
                 }
             }
 
@@ -465,8 +475,28 @@ public class HttpClientHttpTransferProcess(
     }
 
 
-    static bool IsConnectionFailure(HttpRequestException ex)
-        => ex.HttpRequestError is HttpRequestError.ConnectionError or HttpRequestError.NameResolutionError or HttpRequestError.ProxyTunnelError;
+    /// <summary>
+    /// True when a request failed because the connection did, not the server - worth retrying. A connection reset
+    /// while the request body is sent surfaces as <see cref="HttpRequestError.Unknown"/> around an IO error, and a
+    /// server that closes before answering as <see cref="HttpRequestError.ResponseEnded"/>.
+    /// </summary>
+    internal static bool IsConnectionFailure(HttpRequestException ex) => ex.HttpRequestError switch
+    {
+        HttpRequestError.ConnectionError or
+        HttpRequestError.NameResolutionError or
+        HttpRequestError.ProxyTunnelError or
+        HttpRequestError.ResponseEnded => true,
+
+        HttpRequestError.Unknown => IsIOFailure(ex.InnerException),
+        _ => false
+    };
+
+
+    static bool IsIOFailure(Exception? ex) => ex is IOException or System.Net.Sockets.SocketException
+#if ANDROID
+        or Java.IO.IOException
+#endif
+        ;
 
 
     /// <summary>
@@ -492,7 +522,15 @@ public class HttpClientHttpTransferProcess(
             if (current?.Status == HttpTransferState.InProgress)
             {
                 repaused = current with { Status = HttpTransferState.Paused };
-                repository.Set(repaused);
+                try
+                {
+                    repository.Update(repaused);
+                }
+                catch (RepositoryException) when (!repository.Exists<HttpTransfer>(identifier))
+                {
+                    // cancelled meanwhile - don't bring it back
+                    repaused = null;
+                }
             }
         }
 
@@ -837,12 +875,21 @@ public class HttpClientHttpTransferProcess(
             if (current == null || current.Status == HttpTransferState.Paused)
                 return;
 
-            repository.Set(current with
+            // Update, not an upsert: a Cancel removes the transfer outside this gate, and a tick that read it just
+            // before must not put the cancelled transfer back for the next pass to restart
+            try
             {
-                Status = HttpTransferState.InProgress,
-                BytesToTransfer = progress.BytesToTransfer,
-                BytesTransferred = progress.BytesTransferred
-            });
+                repository.Update(current with
+                {
+                    Status = HttpTransferState.InProgress,
+                    BytesToTransfer = progress.BytesToTransfer,
+                    BytesTransferred = progress.BytesTransferred
+                });
+            }
+            catch (RepositoryException) when (!repository.Exists<HttpTransfer>(transfer.Identifier))
+            {
+                return;
+            }
         }
 
         ProgressOccurred?.Invoke(null, new HttpTransferResult(

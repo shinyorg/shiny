@@ -67,7 +67,7 @@ triggers:
 
 # Shiny HTTP Transfers
 
-Background HTTP upload and download management. On iOS, backed by native `NSURLSession` background sessions. On Android, Windows, Linux, macOS, and base .NET, backed by an in-process managed loop using `HttpClient` + `IConnectivity` that wakes on connectivity changes and supports **resumable downloads** via HTTP Range requests (uploads always restart); on Android this loop runs inside a foreground service. On Blazor WASM, backed by the Service Worker Background Sync API (IndexedDB queue drained by the SW via `fetch()` while the tab is closed).
+Background HTTP upload and download management. On iOS, backed by native `NSURLSession` background sessions. On Android, Windows, Linux, macOS, and base .NET, backed by an in-process managed loop using `HttpClient` + `IConnectivity` that wakes on connectivity changes and supports **resumable downloads** via HTTP Range requests (uploads always restart); on Android this loop runs inside a foreground service. A request that fails with no HTTP status because the connection did (refused, DNS, reset while the upload body is sent, the server closing before it answers) is retried, not failed. On Android, `Queue` / `Resume` from the background never throw when the OS refuses to start the foreground service - the transfer stays queued and goes on the next app start. On Blazor WASM, backed by the Service Worker Background Sync API (IndexedDB queue drained by the SW via `fetch()` while the tab is closed).
 
 ## When to Use This Skill
 

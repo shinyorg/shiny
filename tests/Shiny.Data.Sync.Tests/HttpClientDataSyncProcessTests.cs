@@ -159,6 +159,42 @@ public class HttpClientDataSyncProcessTests
 
 
     [Fact]
+    public async Task RequestTimeout_IsRetriedWithBackoff()
+    {
+        var (process, transport, repo, del, endpoint) = Build();
+        repo.Set(Op(endpoint, "op1", "a", SyncVerb.Create, """{"identifier":"a"}""", 1));
+
+        // HttpClient.Timeout surfaces as a TaskCanceledException nobody asked for
+        transport.QueueSendFailure(endpoint.Key, new TaskCanceledException("timed out"));
+
+        await RunToCompletion(process);
+
+        Assert.Equal(2, transport.SendCalls.Count);
+        Assert.Single(del.Sent);
+        Assert.Empty(del.Errors);
+        Assert.Empty(repo.GetAll<SyncOperation>());
+    }
+
+
+    [Fact]
+    public async Task RequestTimeout_FailsAfterMaxAttempts()
+    {
+        var (process, transport, repo, del, endpoint) = Build(ep => ep.MaxAttempts = 2);
+        repo.Set(Op(endpoint, "op1", "a", SyncVerb.Create, """{"identifier":"a"}""", 1));
+        for (var i = 0; i < 5; i++)
+            transport.QueueSendFailure(endpoint.Key, new TaskCanceledException("timed out"));
+
+        await RunToCompletion(process);
+
+        // a timed-out op used to stay InProgress and be re-sent on every pass, never reaching MaxAttempts
+        Assert.Equal(2, transport.SendCalls.Count);
+        var error = Assert.Single(del.Errors);
+        Assert.IsType<TaskCanceledException>(error.Ex);
+        Assert.Empty(repo.GetAll<SyncOperation>());
+    }
+
+
+    [Fact]
     public async Task ClientWinsConflict_StopsAfterMaxAttempts()
     {
         var (process, transport, repo, del, endpoint) = Build(ep =>

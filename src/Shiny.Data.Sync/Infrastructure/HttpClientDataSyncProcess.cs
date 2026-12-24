@@ -247,9 +247,15 @@ public class HttpClientDataSyncProcess(
             logger.StandardInfo(op.Identifier, "Sent successfully");
             await this.Complete(inProgress, result.StatusCode, result.ResponseBody).ConfigureAwait(false);
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (cancelSrc.IsCancellationRequested)
         {
             // op removed or loop canceled
+        }
+        catch (OperationCanceledException ex)
+        {
+            // nobody canceled it - the request timed out (HttpClient.Timeout). Back off and count the attempt, or
+            // the op stays InProgress and the next pass re-sends it forever without reaching MaxAttempts.
+            this.HandleTransient(endpoint, inProgress, "Request timed out", ex);
         }
         catch (HttpRequestException ex)
         {

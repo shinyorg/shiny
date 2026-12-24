@@ -114,7 +114,7 @@ public class HttpTransferManager(
         if (jobId == null)
             this.TryStartService();
         else
-            UserInitiatedTransfers.Start(services, transfer, jobId, logger, _ => this.TryStartServiceAfterJob());
+            UserInitiatedTransfers.Start(services, transfer, jobId, logger, _ => this.TryStartService());
 
         return transfer;
     }
@@ -166,7 +166,10 @@ public class HttpTransferManager(
         if (transfer != null && IsPaused(transfer.Status))
         {
             repository.Set(transfer with { Status = HttpTransferState.Pending });
-            this.TryStartService();
+
+            // a transfer a user-initiated job owns is resumed by that job - the foreground-service loop skips it
+            if (!UserInitiatedTransfers.IsClaimed(identifier))
+                this.TryStartService();
         }
         return Task.CompletedTask;
     }
@@ -191,24 +194,20 @@ public class HttpTransferManager(
     public event EventHandler<HttpTransferResult>? UpdateReceived;
 
 
-    // the user-initiated job ended (or was refused) with the transfer still queued - carry on in the foreground
-    // service. Android refuses that from the background, in which case the next app start picks it up.
-    void TryStartServiceAfterJob()
+    // Android 12+ refuses a foreground-service start from the background (and Android 15 once the dataSync budget
+    // is spent) - the transfer is already queued, so log it rather than fail the caller: the next app start (or a
+    // later Queue / Resume from the foreground) picks it up. Also covers a user-initiated job that ended (or was
+    // refused) with the transfer still queued.
+    void TryStartService()
     {
         try
         {
-            this.TryStartService();
+            if (!HttpTransferService.IsStarted)
+                platform.StartService(typeof(HttpTransferService), true);
         }
         catch (Exception ex)
         {
             logger.LogWarning(ex, "Could not start the transfer foreground service - remaining transfers resume on the next app start");
         }
-    }
-
-
-    void TryStartService()
-    {
-        if (!HttpTransferService.IsStarted)
-            platform.StartService(typeof(HttpTransferService), true);
     }
 }

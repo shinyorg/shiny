@@ -28,6 +28,27 @@ public class RunSingleRetryTests
     }
 
 
+    // fails the first request and, while it is still in flight, raises a connectivity change - the wake a resume or
+    // the network coming back sends - then succeeds
+    sealed class WakeDuringFailureHandler(FakeConnectivity connectivity) : HttpMessageHandler
+    {
+        int requests;
+        public int Requests => Volatile.Read(ref this.requests);
+        public TaskCompletionSource SecondRequest { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            if (Interlocked.Increment(ref this.requests) == 1)
+            {
+                connectivity.RaiseChanged();
+                throw new HttpRequestException(HttpRequestError.ConnectionError, "connection refused");
+            }
+            this.SecondRequest.TrySetResult();
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(new byte[16]) });
+        }
+    }
+
+
     static HttpClientHttpTransferProcess CreateProcess(InMemoryRepository repo, HttpMessageHandler handler, TimeSpan interval)
         => new(
             NullLogger<HttpClientHttpTransferProcess>.Instance,
@@ -184,4 +205,60 @@ public class RunSingleRetryTests
                 File.Delete(path);
         }
     }
+
+
+    [Fact]
+    public async Task WakeDuringAFailedAttempt_RetriesWithoutWaitingOutTheBackoff()
+    {
+        var repo = new InMemoryRepository();
+        var connectivity = new FakeConnectivity();
+        var handler = new WakeDuringFailureHandler(connectivity);
+        var process = new HttpClientHttpTransferProcess(
+            NullLogger<HttpClientHttpTransferProcess>.Instance,
+            repo,
+            connectivity,
+            new ServiceCollection().BuildServiceProvider(),
+            new StubHttpClientFactory(handler),
+            TimeSpan.FromSeconds(30)
+        );
+
+        var path = Path.Combine(Path.GetTempPath(), $"shiny-lostwake-{Guid.NewGuid():N}.bin");
+        var request = new HttpTransferRequest(Guid.NewGuid().ToString(), "https://localhost/file.bin", TransferType.Download, path);
+        repo.Insert(new HttpTransfer(request, null, 0, HttpTransferState.Pending, DateTimeOffset.UtcNow));
+        try
+        {
+            var run = process.RunSingle(request.Identifier, CancellationToken.None);
+
+            // the wake landed before the backoff wait was set up - it used to be dropped, leaving a 30 s wait
+            await handler.SecondRequest.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            var final = await run.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal(HttpTransferState.Completed, final.Status);
+        }
+        finally
+        {
+            repo.Remove<HttpTransfer>(request.Identifier);
+            if (File.Exists(path))
+                File.Delete(path);
+        }
+    }
+
+
+    public static TheoryData<HttpRequestException, bool> ConnectionFailures => new()
+    {
+        { new HttpRequestException(HttpRequestError.ConnectionError, "refused"), true },
+        { new HttpRequestException(HttpRequestError.NameResolutionError, "dns"), true },
+        { new HttpRequestException(HttpRequestError.ResponseEnded, "server closed"), true },
+        // a connection reset while the request body is being sent
+        { new HttpRequestException(HttpRequestError.Unknown, "send failed", new IOException("reset")), true },
+        { new HttpRequestException(HttpRequestError.Unknown, "send failed", new System.Net.Sockets.SocketException()), true },
+        { new HttpRequestException(HttpRequestError.Unknown, "unknown"), false },
+        { new HttpRequestException(HttpRequestError.SecureConnectionError, "tls"), false },
+        { new HttpRequestException(HttpRequestError.InvalidResponse, "garbage"), false }
+    };
+
+
+    [Theory]
+    [MemberData(nameof(ConnectionFailures))]
+    public void ConnectionFailure_Classification(HttpRequestException ex, bool retryable)
+        => Assert.Equal(retryable, HttpClientHttpTransferProcess.IsConnectionFailure(ex));
 }
