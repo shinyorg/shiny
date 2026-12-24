@@ -6,9 +6,9 @@ namespace Shiny.Extensions.Configuration.Infrastructure;
 
 
 /// <summary>
-/// The sources added before a remote source, built into a configuration root only the first time something reads it.
+/// A configuration root built only the first time something reads it.
 /// </summary>
-sealed class DeferredConfiguration : IConfiguration
+sealed class DeferredConfiguration : IConfiguration, IDisposable
 {
     readonly Lazy<IConfigurationRoot> root;
 
@@ -26,6 +26,11 @@ sealed class DeferredConfiguration : IConfiguration
         });
     }
 
+
+    public DeferredConfiguration(Func<IConfigurationRoot> factory)
+        => this.root = new(factory);
+
+
     IConfigurationRoot Root => this.root.Value;
 
     public string? this[string key]
@@ -37,4 +42,10 @@ sealed class DeferredConfiguration : IConfiguration
     public IEnumerable<IConfigurationSection> GetChildren() => this.Root.GetChildren();
     public IChangeToken GetReloadToken() => this.Root.GetReloadToken();
     public IConfigurationSection GetSection(string key) => this.Root.GetSection(key);
+
+    public void Dispose()
+    {
+        if (this.root.IsValueCreated)
+            (this.root.Value as IDisposable)?.Dispose();
+    }
 }

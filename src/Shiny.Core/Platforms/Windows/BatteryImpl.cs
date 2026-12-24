@@ -10,6 +10,9 @@ namespace Shiny.Power;
 
 public class BatteryImpl : IBattery
 {
+    // the same instance for add and remove: AggregateBattery may hand back a new object per read, and an event token
+    // only removes the handler from the object it was added to
+    Battery? aggregate;
     TypedEventHandler<Battery, object>? handler;
     EventHandler<object>? powerHandler;
     int subscriberCount;
@@ -24,7 +27,8 @@ public class BatteryImpl : IBattery
             if (Interlocked.Increment(ref this.subscriberCount) == 1)
             {
                 this.handler = (_, _) => this.changed?.Invoke(this, EventArgs.Empty);
-                Battery.AggregateBattery.ReportUpdated += this.handler;
+                this.aggregate = Battery.AggregateBattery;
+                this.aggregate.ReportUpdated += this.handler;
 
                 this.powerHandler = (_, _) => this.changed?.Invoke(this, EventArgs.Empty);
                 PowerManager.PowerSupplyStatusChanged += this.powerHandler;
@@ -36,7 +40,10 @@ public class BatteryImpl : IBattery
             this.changed -= value;
             if (Interlocked.Decrement(ref this.subscriberCount) == 0 && this.handler != null)
             {
-                Battery.AggregateBattery.ReportUpdated -= this.handler;
+                if (this.aggregate != null)
+                    this.aggregate.ReportUpdated -= this.handler;
+
+                this.aggregate = null;
                 this.handler = null;
 
                 PowerManager.PowerSupplyStatusChanged -= this.powerHandler;
@@ -47,29 +54,38 @@ public class BatteryImpl : IBattery
     }
 
 
-    public BatteryState Status => Battery.AggregateBattery.GetReport().Status switch
-    {
-        BatteryStatus.Charging => BatteryState.Charging,
-        BatteryStatus.Discharging => BatteryState.Discharging,
-        BatteryStatus.Idle => BatteryState.Full,
-        BatteryStatus.NotPresent => BatteryState.None,
-        _ => BatteryState.Unknown
-    };
-
-
-    public double Level
+    public BatteryState Status
     {
         get
         {
             var report = Battery.AggregateBattery.GetReport();
-            var remain = report.RemainingCapacityInMilliwattHours;
-            var full = report.FullChargeCapacityInMilliwattHours;
+            return report.Status switch
+            {
+                BatteryStatus.Charging => BatteryState.Charging,
+                BatteryStatus.Discharging => BatteryState.Discharging,
 
-            if (remain == null || full == null)
-                return -1;
-
-            return remain.Value / (double)full.Value;
+                // on external power and not charging - full, or holding below it (a charge limit)
+                BatteryStatus.Idle => GetLevel(report) >= 0.99 ? BatteryState.Full : BatteryState.NotCharging,
+                BatteryStatus.NotPresent => BatteryState.None,
+                _ => BatteryState.Unknown
+            };
         }
+    }
+
+
+    // 0.0 - 1.0 like every other platform; a machine without a battery reports 1.0 (as macOS and Linux do)
+    public double Level => GetLevel(Battery.AggregateBattery.GetReport());
+
+
+    static double GetLevel(BatteryReport report)
+    {
+        var remain = report.RemainingCapacityInMilliwattHours;
+        var full = report.FullChargeCapacityInMilliwattHours;
+
+        if (remain == null || full == null || full.Value <= 0)
+            return 1.0;
+
+        return Math.Clamp(remain.Value / (double)full.Value, 0.0, 1.0);
     }
 
 

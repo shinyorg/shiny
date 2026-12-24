@@ -1,4 +1,5 @@
 ﻿using System;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Android.App;
@@ -25,12 +26,15 @@ public record AndroidPushNotification(
     public NotificationCompat.Builder CreateBuilder()
     {
         var not = this.NativeMessage.GetNotification();
-        var channelId = not?.ChannelId ?? this.Config.DefaultChannel?.Id;
-        var builder = new NotificationCompat.Builder(this.Platform.AppContext, channelId!)!;
+        var channelId = this.GetChannelId(not?.ChannelId);
+        var builder = new NotificationCompat.Builder(this.Platform.AppContext, channelId)!;
 
         // the tap intent and small icon are set for data-only messages too: Android refuses to post a notification
-        // without a small icon, so a builder an app fills in from a data message must already have one
-        var intent = new Intent(not?.ClickAction ?? ShinyPushIntents.NotificationClickAction);
+        // without a small icon, so a builder an app fills in from a data message must already have one.
+        // The default action is the one PushManager listens for (FirebaseConfig.IntentAction), and the intent is
+        // limited to this app - every Shiny app declares the same action, so an open intent could reach another one
+        var intent = new Intent(not?.ClickAction ?? this.Config.IntentAction ?? ShinyPushIntents.NotificationClickAction);
+        intent.SetPackage(this.Platform.AppContext.PackageName);
         foreach (var item in this.NativeMessage.Data)
             intent.PutExtra(item.Key, item.Value);
 
@@ -44,23 +48,17 @@ public record AndroidPushNotification(
         );
         builder.SetContentIntent(pendingIntent);
 
-        if (not == null || not.Icon.IsEmpty())
-        {
-            var id = this.Platform.GetDrawableByName("notification");
-            if (id > 0)
-            {
-                builder.SetSmallIcon(id);
-            }
-            else if (this.Platform.AppContext.ApplicationInfo!.Icon > 0)
-            {
-                builder.SetSmallIcon(this.Platform.AppContext.ApplicationInfo!.Icon);
-            }
-        }
-        else
-        {
-            var drawableId = this.Platform.GetDrawableByName(not.Icon);
-            builder.SetSmallIcon(drawableId);
-        }
+        // a message icon that isn't a drawable in this app falls back to the default - without a small icon the
+        // notification is refused
+        var iconId = not == null || not.Icon.IsEmpty() ? 0 : this.Platform.GetDrawableByName(not.Icon!);
+        if (iconId <= 0)
+            iconId = this.Platform.GetDrawableByName("notification");
+
+        if (iconId <= 0)
+            iconId = this.Platform.AppContext.ApplicationInfo!.Icon;
+
+        if (iconId > 0)
+            builder.SetSmallIcon(iconId);
 
         if (not != null)
         {
@@ -91,6 +89,66 @@ public record AndroidPushNotification(
             }
         }
         return builder;
+    }
+
+
+    // the same fallback FCM uses for the notifications it shows itself
+    const string FallbackChannelId = "fcm_fallback_notification_channel";
+    const string ManifestDefaultChannelKey = "com.google.firebase.messaging.default_notification_channel_id";
+
+    /// <summary>
+    /// The message's channel when it exists, otherwise FirebaseConfig.DefaultChannel, the manifest's
+    /// default_notification_channel_id, and finally FCM's own fallback channel (created when missing) - API 26+ drops a
+    /// notification posted to a channel that doesn't exist.
+    /// </summary>
+    string GetChannelId(string? messageChannelId)
+    {
+        if (!OperatingSystem.IsAndroidVersionAtLeast(26))
+            return messageChannelId ?? this.Config.DefaultChannel?.Id ?? FallbackChannelId;
+
+        // not disposed: system services come back as one cached peer shared by every caller
+        var manager = this.Platform.GetSystemService<NotificationManager>(Context.NotificationService);
+        var candidates = new[]
+        {
+            messageChannelId,
+            this.Config.DefaultChannel?.Id,
+            this.GetManifestDefaultChannelId()
+        };
+        var existing = candidates.FirstOrDefault(x => !x.IsEmpty() && manager.GetNotificationChannel(x!) != null);
+        if (existing != null)
+            return existing;
+
+        if (manager.GetNotificationChannel(FallbackChannelId) == null)
+        {
+            var label = this.GetFallbackChannelLabel();
+            using var channel = new NotificationChannel(FallbackChannelId, label, NotificationImportance.Default);
+            manager.CreateNotificationChannel(channel);
+        }
+        return FallbackChannelId;
+    }
+
+
+    string? GetManifestDefaultChannelId()
+    {
+        try
+        {
+            var context = this.Platform.AppContext;
+            var info = context.PackageManager!.GetApplicationInfo(context.PackageName!, Android.Content.PM.PackageInfoFlags.MetaData);
+            return info.MetaData?.GetString(ManifestDefaultChannelKey);
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+    }
+
+
+    string GetFallbackChannelLabel()
+    {
+        // Firebase ships the label (localized) as a string resource
+        var context = this.Platform.AppContext;
+        var id = context.Resources!.GetIdentifier("fcm_fallback_notification_channel_label", "string", context.PackageName);
+        return id > 0 ? context.GetString(id) : "Miscellaneous";
     }
 
 

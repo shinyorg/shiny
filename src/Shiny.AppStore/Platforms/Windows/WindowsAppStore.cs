@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Text.Json;
 using Windows.Services.Store;
+using Shiny.AppStore.Infrastructure;
 
 namespace Shiny.AppStore;
 
@@ -53,7 +54,7 @@ public class WindowsAppStore(IPlatform platform, AppStoreOptions options) : IApp
                 {
                     foreach (var package in packages.EnumerateArray())
                     {
-                        if (package.TryGetProperty("Version", out var verEl) && Version.TryParse(verEl.GetString(), out var v))
+                        if (package.TryGetProperty("Version", out var verEl) && StoreVersion.TryParseMsix(verEl.GetString(), out var v))
                         {
                             if (storeVersion == null || v > storeVersion)
                                 storeVersion = v;

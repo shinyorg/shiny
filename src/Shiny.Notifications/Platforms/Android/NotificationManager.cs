@@ -24,8 +24,25 @@ public partial class NotificationManager(
     IGeofenceManager geofenceManager,
     [FromKeyedServices(StoreKeys.Default)] IKeyValueStore settings,
     ILogger<NotificationManager> logger
-) : INotificationManager, IAndroidLifecycle.IOnActivityOnCreate, IAndroidLifecycle.IOnActivityNewIntent
+) : INotificationManager, IShinyStartupTask, IAndroidLifecycle.IOnActivityOnCreate, IAndroidLifecycle.IOnActivityNewIntent
 {
+    /// <summary>
+    /// Android drops an app's alarms on a force-stop and when exact alarm access is revoked, not only on reboot - so
+    /// the stored schedule is armed again every time the app starts. Setting an alarm that still exists replaces it.
+    /// </summary>
+    public void Start()
+    {
+        try
+        {
+            this.processor.Value.ProcessPending();
+        }
+        catch (Exception ex)
+        {
+            logger.LogError(ex, "Failed to restore scheduled notifications");
+        }
+    }
+
+
     readonly Lazy<AndroidNotificationProcessor> processor = new(() => services.GetRequiredService<AndroidNotificationProcessor>());
 
     public void AddChannel(Channel channel) => channelManager.Add(channel);
@@ -176,9 +193,21 @@ public partial class NotificationManager(
     {
         notification.AssertValid();
 
-        // TODO: should I cancel an existing id if the user is setting it?
         if (notification.Id == 0)
+        {
             notification.Id = settings.IncrementValue("NotificationId");
+        }
+        else
+        {
+            // sending an id again replaces it (as iOS and Windows do) - the earlier schedule, alarm or geofence must
+            // not still fire later
+            var existing = repository.Get<AndroidNotification>(notification.Id.ToString());
+            if (existing != null)
+            {
+                await this.CancelScheduled(existing).ConfigureAwait(false);
+                repository.Remove<AndroidNotification>(existing.Id.ToString());
+            }
+        }
 
         // convert AFTER the id is assigned - TryToNative copies the source notification when it
         // isn't already an AndroidNotification, so converting earlier would leave android.Id == 0.
@@ -230,16 +259,21 @@ public partial class NotificationManager(
 
     protected virtual async Task CancelInternal(Notification notification)
     {
+        await this.CancelScheduled(notification).ConfigureAwait(false);
+        manager.CancelDisplayed(notification.Id);
+        manager.DeleteImage(notification.Id);
+    }
+
+
+    async Task CancelScheduled(Notification notification)
+    {
         if (notification.Geofence != null)
         {
             var geofenceId = AndroidNotificationProcessor.GetGeofenceId(notification);
-            await geofenceManager.StopMonitoring(geofenceId);
+            await geofenceManager.StopMonitoring(geofenceId).ConfigureAwait(false);
         }
         if (notification.ScheduleDate != null || notification.RepeatInterval != null)
             manager.CancelAlarm(notification);
-
-        manager.CancelDisplayed(notification.Id);
-        manager.DeleteImage(notification.Id);
     }
 
 

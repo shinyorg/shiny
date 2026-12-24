@@ -617,7 +617,13 @@ public class AndroidNotificationManager
         var activityType = notification.LaunchActivityType ?? this.Configuration.LaunchActivityType;
         Intent launchIntent;
 
-        if (activityType == null)
+        if (notification.LaunchActivityType == null && notification.LaunchActivityClassName != null)
+        {
+            // a stored notification: the Type isn't persisted, its Java class name is
+            launchIntent = new Intent();
+            launchIntent.SetClassName(this.platform.AppContext!, notification.LaunchActivityClassName);
+        }
+        else if (activityType == null)
         {
             launchIntent = this.platform!
                 .AppContext!

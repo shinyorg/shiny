@@ -101,6 +101,12 @@ public class NotificationManager(
     {
         notification.AssertValid();
 
+#if MACCATALYST
+        // no location trigger is built on Mac Catalyst - without this the notification showed at once
+        if (notification.Geofence != null)
+            throw new NotSupportedException("Geofence notifications are not supported on Mac Catalyst");
+#endif
+
         if (notification.Id == 0)
             notification.Id = settings.IncrementValue("NotificationId");
 
@@ -342,14 +348,24 @@ public class NotificationManager(
 
         if (t == null || t is not UNPushNotificationTrigger)
         {
-            var shiny = response.FromNative();
-            await services
-                .RunDelegates<INotificationDelegate>(x => x.OnEntry(shiny), logger)
-                .ConfigureAwait(false);
-
-            platform.InvokeOnMainThread(() =>
-                completionHandler.Invoke()
-            );
+            // async void - nothing may escape, and the completion handler must always run
+            try
+            {
+                var shiny = response.FromNative();
+                await services
+                    .RunDelegates<INotificationDelegate>(x => x.OnEntry(shiny), logger)
+                    .ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                logger.LogError(ex, "Failed to process the notification response");
+            }
+            finally
+            {
+                platform.InvokeOnMainThread(() =>
+                    completionHandler.Invoke()
+                );
+            }
         }
     }
 

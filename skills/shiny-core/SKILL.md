@@ -460,6 +460,7 @@ public class TwoPaneViewModel(IScreenPosture posture) : IDisposable
 - Place startup tasks in a `Tasks/` or `Infrastructure/` folder.
 - Place settings classes in a `Settings/` or `Models/` folder.
 - Always handle `AccessState.Denied`, `AccessState.Disabled`, and `AccessState.NotSetup` gracefully.
+- `IBattery.Level` is always 0.0-1.0; a machine without a battery reports 1.0 with `Status` `None` (Windows desktops included). A battery on external power but held below full (a Windows charge limit) is `NotCharging`, not `Full` - `IsPluggedIn()` counts both. Linux finds the system battery by its sysfs `type` (not only `BAT*` names) and ignores peripheral batteries.
 - `IBattery` covers what .NET MAUI Essentials' `IBattery` does — `PowerSource` and `EnergySaverStatus` alongside `Status` / `Level` — so prefer it over Essentials when you want battery state without a MAUI dependency (a Linux or console host, a library).
 - Prefer C# events on Shiny.Core abstractions (`IConnectivity.Changed`, `IBattery.Changed`) over Rx — Rx is intentionally absent from Core.
 - Extension methods in `Shiny` namespace are available when the appropriate package is referenced.

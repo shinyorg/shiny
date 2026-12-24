@@ -34,4 +34,23 @@ public class StoreVersionTests
     [InlineData("beta")]
     public void Invalid_ReturnsFalse(string? value)
         => Assert.False(StoreVersion.TryParse(value, out _));
+
+
+    [Theory]
+    [InlineData("281565382770688", 1, 21, 3231, 0)]
+    [InlineData("844706512715579392", 3001, 25, 3551, 0)]
+    [InlineData("1.2.3.4", 1, 2, 3, 4)]
+    public void Msix_PackedAndDotted(string value, int major, int minor, int build, int revision)
+    {
+        Assert.True(StoreVersion.TryParseMsix(value, out var version));
+        Assert.Equal(new Version(major, minor, build, revision), version);
+    }
+
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("-1")]
+    public void Msix_Invalid_ReturnsFalse(string? value)
+        => Assert.False(StoreVersion.TryParseMsix(value, out _));
 }

@@ -189,13 +189,17 @@ public class BatteryImpl : IBattery, IDisposable
         if (!Directory.Exists(this.powerSupplyRoot))
             return null;
 
+        // the system battery is the supply of type Battery that isn't a peripheral's (scope Device: a mouse, a
+        // headset) - not every driver names it BAT* (macsmc-battery on Asahi, axp20x-battery, CMB0)
         return Directory
             .EnumerateDirectories(this.powerSupplyRoot)
-            .FirstOrDefault(d =>
-            {
-                var name = Path.GetFileName(d);
-                return name.StartsWith("BAT", StringComparison.OrdinalIgnoreCase);
-            });
+            .Where(d =>
+                ReadSysfs(Path.Combine(d, "type")) == "Battery" &&
+                !String.Equals(ReadSysfs(Path.Combine(d, "scope")), "Device", StringComparison.OrdinalIgnoreCase)
+            )
+            .OrderBy(d => Path.GetFileName(d).StartsWith("BAT", StringComparison.OrdinalIgnoreCase) ? 0 : 1)
+            .ThenBy(d => Path.GetFileName(d), StringComparer.Ordinal)
+            .FirstOrDefault();
     }
 
 

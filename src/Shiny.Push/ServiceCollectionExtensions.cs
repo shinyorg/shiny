@@ -18,11 +18,14 @@ public static class PushServiceCollectionExtensions
     /// <returns></returns>
     public static IServiceCollection AddPush(this IServiceCollection services)
     {
-#if PLATFORM
-        services.AddSingletonAsImplementedInterfaces<PushManager>();
-#endif
 #if ANDROID
-        services.AddPush(new FirebaseConfig());
+        // registers the PushManager - AddSingletonAsImplementedInterfaces doesn't de-duplicate, and every extra
+        // registration runs the startup task and the activity hooks again (OnEntry twice per tap)
+        if (!services.HasService<FirebaseConfig>())
+            services.AddPush(new FirebaseConfig());
+#elif PLATFORM
+        if (!services.HasService<IPushManager>())
+            services.AddSingletonAsImplementedInterfaces<PushManager>();
 #endif
         return services;
     }
@@ -74,8 +77,12 @@ public static class PushServiceCollectionExtensions
     /// <returns></returns>
     public static IServiceCollection AddPush(this IServiceCollection services, FirebaseConfig config)
     {
+        // the last config wins, and the PushManager is registered once however many AddPush overloads are called
+        services.RemoveAll<FirebaseConfig>();
         services.AddSingleton(config);
-        services.AddSingletonAsImplementedInterfaces<PushManager>();
+        if (!services.HasService<IPushManager>())
+            services.AddSingletonAsImplementedInterfaces<PushManager>();
+
         return services;
     }
 
@@ -90,7 +97,7 @@ public static class PushServiceCollectionExtensions
     public static IServiceCollection AddPush<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors | DynamicallyAccessedMemberTypes.Interfaces)] TDelegate>(this IServiceCollection services, FirebaseConfig config)
         where TDelegate : class, IPushDelegate
     {
-        services.AddPush<TDelegate>();
+        services.AddSingletonAsImplementedInterfaces<TDelegate>();
         services.AddPush(config);
         return services;
     }

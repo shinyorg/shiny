@@ -190,29 +190,40 @@ public class PushManager(
         if (this.RegistrationToken == null)
             return;
 
-        // Start can unregister before anything in this process has touched Firebase
-        this.DoInit();
+        // FCM can mint a new token as soon as DeleteToken returns - the refresh handler must not register it while
+        // the tokens are still set
+        this.unregistering = true;
+        try
+        {
+            // Start can unregister before anything in this process has touched Firebase
+            this.DoInit();
 
-        await this.provider
-            .UnRegister()
-            .ConfigureAwait(false);
+            await this.provider
+                .UnRegister()
+                .ConfigureAwait(false);
 
-        await FirebaseMessaging
-            .Instance
-            .DeleteToken()
-            .AsAsync()
-            .ConfigureAwait(false);
+            await FirebaseMessaging
+                .Instance
+                .DeleteToken()
+                .AsAsync()
+                .ConfigureAwait(false);
 
-        await this.services
-            .RunDelegates<IPushDelegate>(
-                x => x.OnUnRegistered(this.RegistrationToken!),
-                this.logger
-            )
-            .ConfigureAwait(false);
+            await this.services
+                .RunDelegates<IPushDelegate>(
+                    x => x.OnUnRegistered(this.RegistrationToken!),
+                    this.logger
+                )
+                .ConfigureAwait(false);
 
-        this.NativeRegistrationToken = null;
-        this.RegistrationToken = null;
+            this.NativeRegistrationToken = null;
+            this.RegistrationToken = null;
+        }
+        finally
+        {
+            this.unregistering = false;
+        }
     }
+    volatile bool unregistering;
 
 
     public void ActivityOnCreate(Activity activity, Bundle? savedInstanceState)
@@ -300,7 +311,7 @@ public class PushManager(
             {
                 // not registered (never, or unregistered - FCM can mint a new token after DeleteToken): only
                 // RequestAccess registers, so a refresh must not quietly register the device again
-                if (this.RegistrationToken == null || this.NativeRegistrationToken == token || this.registrationRequest)
+                if (this.RegistrationToken == null || this.NativeRegistrationToken == token || this.registrationRequest || this.unregistering)
                     return;
 
                 // the provider (e.g. a hub installation) is registered before the token is stored, so a failure here

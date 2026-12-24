@@ -20,7 +20,7 @@ public class BrowserPushManager(
     IServiceProvider services,
     [FromKeyedServices(StoreKeys.Default)] IKeyValueStore store,
     ILogger<BrowserPushManager> logger
-) : IPushManager, IAsyncDisposable
+) : IPushManager, IShinyStartupTask, IAsyncDisposable
 {
     IJSObjectReference? module;
     DotNetObjectReference<BrowserPushManager>? selfRef;
@@ -68,6 +68,46 @@ public class BrowserPushManager(
             .ConfigureAwait(false);
 
         return this.module;
+    }
+
+
+    /// <summary>
+    /// A device subscribed in an earlier session listens for the service worker from startup (call <c>UseShiny()</c>),
+    /// so pushes and notification clicks reach the delegates without RequestAccess being called again - including the
+    /// click that opened the app. A subscription the browser renewed while no page was open is reported to OnNewToken.
+    /// </summary>
+    public void Start()
+    {
+        if (this.RegistrationToken.IsEmpty())
+            return;
+
+        _ = this.AttachAsync();
+    }
+
+
+    async Task AttachAsync()
+    {
+        try
+        {
+            var mod = await this.GetModule().ConfigureAwait(false);
+            this.selfRef ??= DotNetObjectReference.Create(this);
+
+            var result = await mod
+                .InvokeAsync<SubscribeResult?>(
+                    "attach",
+                    options.VapidPublicKey,
+                    options.ServiceWorkerPath,
+                    this.selfRef
+                )
+                .ConfigureAwait(false);
+
+            if (result?.Subscription != null && result.Endpoint != null && result.Subscription != this.RegistrationToken)
+                await this.OnSubscriptionChanged(result.Subscription, result.Endpoint).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "Failed to attach to the push service worker");
+        }
     }
 
 

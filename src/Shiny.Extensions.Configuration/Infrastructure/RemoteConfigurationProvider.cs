@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Net.Http;
 using System.Text;
 using System.Text.Json;
@@ -107,7 +108,13 @@ public class RemoteConfigurationProvider(
             }
             else
             {
-                var node = await getData.Invoke(config, cancellationToken).ConfigureAwait(false);
+                // getData sees the earlier sources with the last payload (the cache file or the previous load) on
+                // top, so it can send values from it (an ETag, a token) - built only if getData reads it
+                using var current = this.CreateCurrentConfiguration();
+                var node = await getData
+                    .Invoke(config with { CurrentConfiguration = current }, cancellationToken)
+                    .ConfigureAwait(false);
+
                 var json = node.ToJsonString();
                 await this.WriteJson(json, cancellationToken).ConfigureAwait(false);
             }
@@ -116,6 +123,21 @@ public class RemoteConfigurationProvider(
         {
             this.semaphore.Release();
         }
+    }
+
+
+    DeferredConfiguration CreateCurrentConfiguration()
+    {
+        var earlier = config.CurrentConfiguration;
+        var payload = this.Data
+            .Where(x => x.Key != LAST_LOAD_KEY)
+            .ToArray();
+
+        return new DeferredConfiguration(() => new ConfigurationBuilder()
+            .AddConfiguration(earlier, false)
+            .AddInMemoryCollection(payload)
+            .Build()
+        );
     }
 
 

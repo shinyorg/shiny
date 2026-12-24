@@ -213,7 +213,8 @@ public class NotificationManager(
             if (apple.Subtitle != null)
                 content.Subtitle = apple.Subtitle;
 
-            if (OperatingSystem.IsMacOSVersionAtLeast(16))
+            // macOS 13 is iOS 16's release (macOS went from 15 to 26)
+            if (OperatingSystem.IsMacOSVersionAtLeast(13))
             {
                 content.FilterCriteria = apple.FilterCriteria;
                 content.RelevanceScore = apple.RelevanceScore;
@@ -229,7 +230,8 @@ public class NotificationManager(
 
     protected virtual void ApplyChannel(Notification notification, Channel channel, UNMutableNotificationContent native)
     {
-        if (OperatingSystem.IsMacOSVersionAtLeast(15))
+        // interruption levels are macOS 12 (iOS 15)
+        if (OperatingSystem.IsMacOSVersionAtLeast(12))
         {
             native.InterruptionLevel = channel.Importance switch
             {
@@ -334,15 +336,25 @@ public class NotificationManager(
 
         if (t == null || t is not UNPushNotificationTrigger)
         {
-            var shiny = response.FromNative();
-            await this.delegates
-                .Value
-                .RunDelegates(x => x.OnEntry(shiny), this.logger)
-                .ConfigureAwait(false);
-
-            platform.InvokeOnMainThread(() =>
-                completionHandler.Invoke()
-            );
+            // async void - nothing may escape, and the completion handler must always run
+            try
+            {
+                var shiny = response.FromNative();
+                await this.delegates
+                    .Value
+                    .RunDelegates(x => x.OnEntry(shiny), this.logger)
+                    .ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                this.logger.LogError(ex, "Failed to process the notification response");
+            }
+            finally
+            {
+                platform.InvokeOnMainThread(() =>
+                    completionHandler.Invoke()
+                );
+            }
         }
     }
 

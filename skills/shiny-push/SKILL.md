@@ -149,6 +149,7 @@ await host.RunAsync();
 ```
 
 - Requires HTTPS (or `localhost`), a VAPID key pair (send pushes from the backend with the private key), and the service worker. To use your own service worker, `importScripts('./_content/Shiny.Push/push-sw.js')` from it and point `ServiceWorkerPath` at yours.
+- Call `UseShiny()` as shown: a browser that subscribed in an earlier session then listens from startup, so `OnReceived` / `OnEntry` fire without calling `RequestAccess` again - including for the notification click that opened the app (a click with no tab open opens the app at its `<base href>`, e.g. `/myapp/`, not the origin root). A subscription the browser renewed while no page was open is reported to `OnNewToken` at the next start.
 - Safari only allows subscribing from an installed PWA.
 - `Tags` is always `null` on the browser.
 
@@ -210,14 +211,27 @@ generate an Xcode project, a separate extension csproj, or C# `UNNotificationSer
 ```
 
 **Android**: FCM shows a *notification message's* `notification.image` itself while the app is in the background. In the
-foreground (or for a data message with an `image` data key), show it from the delegate:
+foreground, show it from the delegate. `SendDefault(Async)` posts nothing for a **data-only** message (no `notification`
+payload), so for a data message with an `image` key build it yourself from `CreateBuilderAsync()`:
 
 ```csharp
 public override async Task OnReceived(PushNotification push)
 {
 #if ANDROID
     if (push is AndroidPushNotification android)
-        await android.SendDefaultAsync(1001); // CreateBuilderAsync() + BigPictureStyle + large icon
+    {
+        if (push.Notification != null)
+        {
+            await android.SendDefaultAsync(1001); // CreateBuilderAsync() + BigPictureStyle + large icon
+        }
+        else if (push.Data.TryGetValue("title", out var title))
+        {
+            // data-only: CreateBuilderAsync() already has the tap intent, small icon, channel and image
+            var builder = await android.CreateBuilderAsync();
+            builder.SetContentTitle(title);
+            android.Notify(1001, builder);
+        }
+    }
 #endif
 }
 ```
@@ -314,8 +328,9 @@ services.AddSingleton<IPushMessageHandler, MyCallSignalling>();
    - `PushNotification` received in `OnReceived` may be an `AndroidPushNotification` with access to the native `RemoteMessage`.
    - Use `AndroidPushNotification.CreateBuilder()` to build a `NotificationCompat.Builder` from the push data.
    - Use `AndroidPushNotification.SendDefault(notificationId)` for quick notification display, or `SendDefaultAsync(notificationId)` / `CreateBuilderAsync()` to include the push image. Both post nothing for a data-only message (no notification payload) - for those, start from `CreateBuilder()` (it already has the tap intent with the data and the default small icon), set the title/text from the data and call `Notify(id, builder)`.
-   - Configure `FirebaseConfig.DefaultChannel` to set a default `NotificationChannel`.
-   - Configure `FirebaseConfig.IntentAction` to set a custom intent action for notification taps.
+   - Configure `FirebaseConfig.DefaultChannel` to set a default `NotificationChannel`. A message without a channel (or naming one that doesn't exist) falls back to it, then to the manifest's `com.google.firebase.messaging.default_notification_channel_id`, then to FCM's own fallback channel - never a missing channel, which Android 8+ drops.
+   - Configure `FirebaseConfig.IntentAction` to set a custom intent action for notification taps. `CreateBuilder()` uses it for the tap intent (unless the message sets `click_action`), and the intent is limited to the app's own package.
+   - Call one `AddPush` overload (or one `AddPushAzureNotificationHubs`) - repeated calls no longer register the push manager twice, and the last `FirebaseConfig` wins.
    - `OnEntry` runs once per tap - not again when the activity is recreated (rotation) or reopened from recents.
 
    **Windows:** a device that registered reopens its WNS channel at app startup (a no-prompt `RequestAccess`), so foreground pushes arrive again after a restart and an expired channel URI reaches the provider and `OnNewToken`.
@@ -330,7 +345,7 @@ services.AddSingleton<IPushMessageHandler, MyCallSignalling>();
 
 8. **Azure Notification Hubs specifics:**
    - Implement `IPushInstallationEvent` to modify the `Installation` object (add templates, tags) before it is sent to ANH.
-   - Use `AzureNotificationConfig.BeforeSendInstallation` callback as an alternative to `IPushInstallationEvent`.
+   - Use `AzureNotificationConfig.BeforeSendInstallation` callback as an alternative to `IPushInstallationEvent`. Both run on every installation update - registration and every tag change (`SetTags`/`AddTag`/`RemoveTag`/`ClearTags`) - because each update replaces the whole installation.
    - `AzureNotificationConfig.ExpirationTime` controls token expiration. Each `RequestAccess` or tag update bumps expiration.
    - `AzureNotificationConfig.AzureAuthenticationWaitTimeMs` (default 1000ms) adds a delay after registration to allow ANH propagation.
 

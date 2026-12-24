@@ -14,11 +14,16 @@ namespace Shiny.Notifications;
     Exported = false
 )]
 [IntentFilter([Intent.ActionBootCompleted])]
+[IntentFilter([ExactAlarmPermissionChangedAction])]
 public class ShinyNotificationBroadcastReceiver : ShinyBroadcastReceiver
 {
     public const string ReceiverName = "com.shiny.notifications." + nameof(ShinyNotificationBroadcastReceiver);
     public const string EntryIntentAction = ReceiverName + ".ENTRY_ACTION";
     public const string AlarmIntentAction = ReceiverName + ".ALARM_ACTION";
+
+    // AlarmManager.ActionScheduleExactAlarmPermissionStateChanged (API 31) - sent when exact alarm access is granted,
+    // so the inexact alarms set without it are set again as exact ones
+    public const string ExactAlarmPermissionChangedAction = "android.app.action.SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED";
 
 
     protected override async Task OnReceiveAsync(Context? context, Intent? intent)
@@ -26,6 +31,7 @@ public class ShinyNotificationBroadcastReceiver : ShinyBroadcastReceiver
         switch (intent?.Action)
         {
             case Intent.ActionBootCompleted:
+            case ExactAlarmPermissionChangedAction:
                 this.Resolve<AndroidNotificationProcessor>().ProcessPending();
                 break;
 

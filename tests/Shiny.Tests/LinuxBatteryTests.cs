@@ -64,6 +64,32 @@ public class LinuxBatteryTests : IDisposable
     }
 
 
+    [Theory]
+    [InlineData("macsmc-battery")]
+    [InlineData("axp20x-battery")]
+    [InlineData("CMB0")]
+    public void A_battery_not_named_BAT(string name)
+    {
+        this.Supply(name, ("type", "Battery"), ("status", "Discharging"), ("capacity", "55"));
+
+        var battery = this.Battery();
+        Assert.Equal(BatteryState.Discharging, battery.Status);
+        Assert.Equal(0.55, battery.Level, 3);
+        Assert.Equal(BatteryPowerSource.Battery, battery.PowerSource);
+    }
+
+
+    [Fact]
+    public void A_peripheral_battery_is_not_the_system_battery()
+    {
+        this.Supply("hidpp_battery_0", ("type", "Battery"), ("scope", "Device"), ("status", "Discharging"), ("capacity", "10"));
+
+        var battery = this.Battery();
+        Assert.Equal(BatteryState.None, battery.Status);
+        Assert.Equal(BatteryPowerSource.AC, battery.PowerSource);
+    }
+
+
     [Fact]
     public void A_machine_without_a_battery_is_on_mains()
     {
