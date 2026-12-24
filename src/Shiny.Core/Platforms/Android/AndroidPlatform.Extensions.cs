@@ -26,7 +26,8 @@ public partial class AndroidPlatform
 
     public TValue GetSystemServiceValue<TValue, TSysType>(string systemTypeName, Func<TSysType, TValue> func) where TSysType : Java.Lang.Object
     {
-        using var type = this.GetSystemService<TSysType>(systemTypeName);
+        // not disposed: system services come back as one cached peer shared by every caller
+        var type = this.GetSystemService<TSysType>(systemTypeName);
         return func(type);
     }
 

@@ -125,13 +125,18 @@ public class PushManager(
 
     public async Task UnRegister()
     {
-        if (this.channel == null)
+        // the channel only exists once this process opened it - a device registered in an earlier run (whose startup
+        // reopen failed or hasn't finished) still has a stored token and a provider registration to remove
+        var oldToken = this.RegistrationToken;
+        if (this.channel == null && oldToken == null && this.NativeRegistrationToken == null)
             return;
 
-        var oldToken = this.RegistrationToken;
-        this.channel.PushNotificationReceived -= this.OnPushReceived;
-        this.channel.Close();
-        this.channel = null;
+        if (this.channel != null)
+        {
+            this.channel.PushNotificationReceived -= this.OnPushReceived;
+            this.channel.Close();
+            this.channel = null;
+        }
 
         if (this.provider != null)
             await this.provider.UnRegister().ConfigureAwait(false);

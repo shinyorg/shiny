@@ -10,7 +10,8 @@ static class CoreConnectivityTests
     public static TrimTest[] All =>
     [
         new("Core connectivity: access, connection type and metered are read from the module", ReadState),
-        new("Core connectivity: a change from JS raises Changed", RaisesChanged)
+        new("Core connectivity: a change from JS raises Changed", RaisesChanged),
+        new("Core connectivity: subscribing to Changed alone starts the listener", SubscribingStarts)
     ];
 
 
@@ -39,6 +40,28 @@ static class CoreConnectivityTests
         IConnectivity asInterface = conn;
         Assert.True(asInterface.IsMetered, "IConnectivity.IsMetered");
         Assert.True(!asInterface.IsUnmeteredInternetAvailable(), "metered internet is not unmetered");
+
+        await conn.DisposeAsync();
+    }
+
+
+    static async Task SubscribingStarts()
+    {
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var js = CreateJs(false).Handle("startListener", _ =>
+        {
+            started.TrySetResult();
+            return null;
+        });
+        var conn = new ConnectivityManager(js, NullLogger<ConnectivityManager>.Instance);
+
+        // no StartAsync and no property read - an app that only listens
+        var raised = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        conn.Changed += (_, _) => raised.TrySetResult();
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        await js.InvokeDotNet(js.DotNetObjectIdPassedTo("startListener"), "OnChange", "[]");
+        await raised.Task.WaitAsync(TimeSpan.FromSeconds(5));
 
         await conn.DisposeAsync();
     }

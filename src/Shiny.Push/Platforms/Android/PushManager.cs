@@ -91,7 +91,8 @@ public class PushManager(
         if (this.config.DefaultChannel == null)
             return;
 
-        using var nativeManager = this.platform.GetSystemService<NotificationManager>(Context.NotificationService);
+        // not disposed: system services come back as one cached peer shared by every caller (Shiny.Notifications too)
+        var nativeManager = this.platform.GetSystemService<NotificationManager>(Context.NotificationService);
         var channel = nativeManager.GetNotificationChannel(this.config.DefaultChannel.Id);
         if (channel != null)
             nativeManager.DeleteNotificationChannel(channel.Id);

@@ -15,12 +15,10 @@ public class AppleAgeSignals : IAgeSignals
             return AgeSignalsEligibility.NotSupported;
 
         var result = await AgeRangeBridge.EligibilityAsync(cancellationToken).ConfigureAwait(false);
+        // unsupported is NotSupported; declined is a supported "no answer"; anything else throws
         if (result.ErrorJson != null)
-        {
-            // a status-type error (declined, unsupported) has no meaning here - anything that isn't thrown is "no answer"
-            AgeSignalMapper.FromAppleError(result.ErrorJson);
-            return new AgeSignalsEligibility(true);
-        }
+            return AgeSignalMapper.FromAppleEligibilityError(result.ErrorJson);
+
         return AgeSignalMapper.FromAppleEligibility(result.Json!);
     }
 

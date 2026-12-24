@@ -19,13 +19,32 @@ public abstract class ShinyBroadcastReceiver : BroadcastReceiver
     public override void OnReceive(Context? context, Intent? intent)
     {
         var pendingResult = this.GoAsync();
-        this.OnReceiveAsync(context, intent).ContinueWith(x =>
+        _ = this.Run(context, intent, pendingResult);
+    }
+
+
+    async Task Run(Context? context, Intent? intent, PendingResult? pendingResult)
+    {
+        // Finish must always run - a receiver that never finishes holds the broadcast until the OS kills the process.
+        // OnReceiveAsync can also throw synchronously (a non-async override), which never reached a ContinueWith
+        try
         {
-            if (x.IsFaulted)
+            await this.OnReceiveAsync(context, intent).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            try
             {
-                this.LogError<ShinyBroadcastReceiver>(x.Exception!, "Error in broadcast receiver");
+                this.LogError<ShinyBroadcastReceiver>(ex, "Error in broadcast receiver");
             }
-            pendingResult!.Finish();
-        });
+            catch
+            {
+                // logging must not stop Finish
+            }
+        }
+        finally
+        {
+            pendingResult?.Finish();
+        }
     }
 }

@@ -63,11 +63,14 @@ public class AndroidLifecycleExecutor : Java.Lang.Object, IShinyStartupTask, ILi
 
     // an interface callback rather than [Export]ed [Lifecycle.Event.*] methods, which need runtime code generation
     // and are not trim safe
+    // ProcessLifecycleOwner's ON_START/ON_STOP mean the app became visible / no activity is visible any more.
+    // ON_PAUSE also fires while one of our activities is only covered (a permission dialog, split screen), which
+    // is not the app going to the background
     public void OnStateChanged(ILifecycleOwner source, Lifecycle.Event e)
     {
-        if (Lifecycle.Event.OnResume.Equals(e))
+        if (Lifecycle.Event.OnStart.Equals(e))
             this.OnResume();
-        else if (Lifecycle.Event.OnPause.Equals(e))
+        else if (Lifecycle.Event.OnStop.Equals(e))
             this.OnPause();
     }
 

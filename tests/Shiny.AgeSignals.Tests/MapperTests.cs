@@ -95,6 +95,29 @@ public class MapperTests
 
 
     [Fact]
+    public void Apple_EligibilityError_Unsupported_IsNotSupported()
+    {
+        var result = AgeSignalMapper.FromAppleEligibilityError("""{"code":"unsupported"}""");
+        Assert.False(result.IsSupported);
+        Assert.Null(result.IsEligible);
+    }
+
+
+    [Fact]
+    public void Apple_EligibilityError_Declined_IsSupportedWithNoAnswer()
+    {
+        var result = AgeSignalMapper.FromAppleEligibilityError("""{"code":"declinedOnboarding"}""");
+        Assert.True(result.IsSupported);
+        Assert.Null(result.IsEligible);
+    }
+
+
+    [Fact]
+    public void Apple_EligibilityError_Network_Throws()
+        => Assert.Throws<AgeSignalsException>(() => AgeSignalMapper.FromAppleEligibilityError("""{"code":"network","message":"m"}"""));
+
+
+    [Fact]
     public void Apple_Error_InvalidRequest_IsArgumentException()
         => Assert.Throws<ArgumentException>(() => AgeSignalMapper.FromAppleError("""{"code":"invalidRequest","message":"bad gates"}"""));
 

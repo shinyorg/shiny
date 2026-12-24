@@ -1,8 +1,11 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Net.Http;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Microsoft.Extensions.Configuration.Json;
 
 namespace Shiny.Extensions.Configuration.Infrastructure;
 
@@ -14,11 +17,25 @@ public class RemoteConfigurationProvider(
 {
     const string LAST_LOAD_KEY = "__LastLoaded";
     
+    // the provider serves the payload itself (from the cache file, then from every remote load) rather than through a
+    // JSON file provider watching the cache file: that reload happens on a file watcher some time later, so values
+    // loaded with WaitForLoadOnStartup weren't visible when Build() returned
     public override void Load()
     {
-        base.Load();
         if (File.Exists(config.ConfigurationFilePath))
+        {
+            try
+            {
+                using var stream = File.OpenRead(config.ConfigurationFilePath);
+                this.Data = Parse(stream);
+            }
+            catch (Exception ex)
+            {
+                // a corrupt cache file must not fail the configuration build - the remote load replaces it
+                Console.WriteLine(ex);
+            }
             this.LastLoaded = File.GetLastWriteTime(config.ConfigurationFilePath);
+        }
         
         if (config.WaitForLoadOnStartup)
         {
@@ -86,7 +103,6 @@ public class RemoteConfigurationProvider(
                     .GetStringAsync(config.Uri, cancellationToken)
                     .ConfigureAwait(false);
 
-                JsonObject.Parse(json);
                 await this.WriteJson(json, cancellationToken).ConfigureAwait(false);
             }
             else
@@ -105,10 +121,31 @@ public class RemoteConfigurationProvider(
 
     async Task WriteJson(string json, CancellationToken cancellationToken)
     {
+        // parsed first: a payload that isn't a JSON object throws here, before it replaces the cache file
+        using var stream = new MemoryStream(Encoding.UTF8.GetBytes(json));
+        var data = Parse(stream);
+
         await File
             .WriteAllTextAsync(config.ConfigurationFilePath, json, cancellationToken)
             .ConfigureAwait(false);
 
-        this.LastLoaded = DateTimeOffset.UtcNow;
+        data[LAST_LOAD_KEY] = DateTimeOffset.UtcNow.ToString();
+        this.Data = data;
+        this.OnReload();
+    }
+
+
+    static IDictionary<string, string?> Parse(Stream stream)
+    {
+        var parser = new JsonParser();
+        parser.Load(stream);
+        return parser.Values;
+    }
+
+
+    // the same flattening (section:key, array indexes) AddJsonFile uses
+    sealed class JsonParser() : JsonStreamConfigurationProvider(new JsonStreamConfigurationSource())
+    {
+        public IDictionary<string, string?> Values => this.Data;
     }
 }

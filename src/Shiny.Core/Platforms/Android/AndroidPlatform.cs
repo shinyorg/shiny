@@ -354,7 +354,16 @@ public partial class AndroidPlatform : IPlatform,
 
         ActivityCompat.RequestPermissions(activity, androidPermissions, current);
 
-        return await tcs.Task.ConfigureAwait(false);
+        var result = await tcs.Task.ConfigureAwait(false);
+
+        // Android answers with empty arrays when the request is interrupted (or another request was already
+        // open) - nothing was granted, so don't let an empty result read as "all granted"
+        if ((result.GrantResults?.Length ?? 0) == 0)
+        {
+            var denied = Enumerable.Repeat(Permission.Denied, androidPermissions.Length).ToArray();
+            result = new PermissionRequestResult(current, androidPermissions, denied);
+        }
+        return result;
     }
 
 

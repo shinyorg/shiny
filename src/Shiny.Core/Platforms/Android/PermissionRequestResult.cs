@@ -17,8 +17,8 @@ public record PermissionRequestResult(
 
     public bool IsGranted(string permission)
     {
-        var index = this.Permissions.ToList().IndexOf(permission);
-        if (index == -1)
+        var index = this.Permissions?.ToList().IndexOf(permission) ?? -1;
+        if (index == -1 || index >= (this.GrantResults?.Length ?? 0))
             return false;
 
         return this.GrantResults[index] == NativePerm.Granted;

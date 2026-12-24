@@ -60,6 +60,12 @@ public class AndroidBiometrics(AndroidPlatform platform) : IBiometrics
 
         platform.InvokeOnMainThread(() =>
         {
+            // cancelled while this waited for the main thread - don't show a prompt nobody is waiting on
+            if (cancellationToken.IsCancellationRequested)
+            {
+                tcs.TrySetCanceled(cancellationToken);
+                return;
+            }
             try
             {
                 prompt = new BiometricPrompt(activity, ContextCompat.GetMainExecutor(activity)!, new Callback(tcs));
@@ -71,9 +77,15 @@ public class AndroidBiometrics(AndroidPlatform platform) : IBiometrics
             }
         });
 
-        // cancelAuthentication reports ERROR_CANCELED through the callback, which completes the task
+        // cancelAuthentication normally reports ERROR_CANCELED through the callback, but a cancel that lands before the
+        // prompt has really started (BiometricPrompt shows it from a posted runnable) never gets a callback - so the
+        // task is completed here rather than waiting on one
         await using var _ = cancellationToken
-            .Register(() => platform.InvokeOnMainThread(() => prompt?.CancelAuthentication()))
+            .Register(() =>
+            {
+                tcs.TrySetCanceled(cancellationToken);
+                platform.InvokeOnMainThread(() => prompt?.CancelAuthentication());
+            })
             .ConfigureAwait(false);
 
         var result = await tcs.Task.ConfigureAwait(false);

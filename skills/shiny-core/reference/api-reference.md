@@ -357,6 +357,8 @@ namespace Shiny.Hosting;
 
 public interface IAndroidLifecycle
 {
+    // ProcessLifecycleOwner ON_START / ON_STOP: foreground when an activity becomes visible, background once none is
+    // visible - not while a permission dialog or split screen only covers the app
     public interface IApplicationLifecycle
     {
         void OnForeground();
@@ -860,6 +862,7 @@ namespace Shiny;
 
 public static class BatteryExtensions
 {
+    // Charging, Full, None (no battery) and NotCharging (on external power but holding, e.g. a charge limit)
     public static bool IsPluggedIn(this IBattery battery);
 }
 ```
@@ -1012,6 +1015,10 @@ public static partial class ConfigurationBuilderExtensions
     // waitForRemoteLoad blocks the configuration build on the first fetch, but a failed fetch (offline first
     // launch, server down) is logged and never fails the build - the cached file keeps serving.
     // Await GetRemoteConfigurationProvider().LoadAsync() yourself when you need the error.
+    // The remote provider serves the cached/fetched values itself, so with waitForRemoteLoad they are readable as
+    // soon as Build() returns, and each later load raises the configuration's reload token.
+    // RemoteConfig.CurrentConfiguration (for getData) is the ConfigurationManager itself (MAUI / generic host), or
+    // the sources added before this call, built only when getData reads it.
     // Replaces AddRemote(configurationFilePath, configurationUri, ...), which was ambiguous on iOS/Android;
     // that overload is gone there and [Obsolete] elsewhere - never generate it.
     public static IConfigurationBuilder AddRemoteWithCacheFile(
