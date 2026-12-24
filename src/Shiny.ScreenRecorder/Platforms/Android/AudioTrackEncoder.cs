@@ -1,6 +1,7 @@
 using Android.Media;
 using Android.Media.Projection;
 using Microsoft.Extensions.Logging;
+using Shiny.ScreenRecorder.Infrastructure;
 
 namespace Shiny.ScreenRecorder;
 
@@ -32,6 +33,7 @@ internal sealed class AudioTrackEncoder : IDisposable
     const int BitRate = 128_000;
 
     readonly MediaMuxerSink muxer;
+    readonly PauseClock pauseClock;
     readonly ILogger logger;
     readonly MediaCodec codec;
     readonly AudioRecord? mic;
@@ -42,9 +44,9 @@ internal sealed class AudioTrackEncoder : IDisposable
     byte[]? transfer;
     int trackIndex = -1;
     volatile bool running = true;
-    volatile bool paused;
-    long framesWritten;
+    long framesCaptured;
     long baseUs = -1;
+    long nextFeedUs = -1;
 
 
     public AudioTrackEncoder(
@@ -52,10 +54,12 @@ internal sealed class AudioTrackEncoder : IDisposable
         bool includeMicrophone,
         bool includeSystemAudio,
         MediaMuxerSink muxer,
+        PauseClock pauseClock,
         ILogger logger
     )
     {
         this.muxer = muxer;
+        this.pauseClock = pauseClock;
         this.logger = logger;
 
         var minimum = AudioRecord.GetMinBufferSize(SampleRate, ChannelIn.Stereo, Encoding.Pcm16bit);
@@ -130,10 +134,6 @@ internal sealed class AudioTrackEncoder : IDisposable
     }
 
 
-    public void Pause() => this.paused = true;
-    public void Resume() => this.paused = false;
-
-
     void Pump()
     {
         var primary = new short[this.bufferSize / 2];
@@ -162,11 +162,16 @@ internal sealed class AudioTrackEncoder : IDisposable
                             Mix(primary, secondary, Math.Min(read, other));
                     }
 
-                    // paused audio is discarded rather than encoded; the presentation timestamps are
-                    // derived from the frame count, so skipping frames closes the gap automatically and
-                    // needs no offset arithmetic of its own
-                    if (!this.paused)
-                        this.Feed(primary, read);
+                    // timestamps come from how many frames have been captured, not from the wall
+                    // clock - the wall clock includes the time spent in the read and would drift
+                    // audibly out of sync. Paused frames are still counted, so this stays on the
+                    // video's clock, and PauseClock then drops them and removes exactly the span
+                    // the video track removes
+                    var rawUs = this.baseUs + (this.framesCaptured * 1_000_000L / SampleRate);
+                    this.framesCaptured += read / ChannelCount;
+
+                    if (this.pauseClock.TryMap(rawUs, out var presentationUs))
+                        this.Feed(primary, read, presentationUs);
                 }
 
                 this.DrainEncoder(info, endOfStream: false);
@@ -195,7 +200,7 @@ internal sealed class AudioTrackEncoder : IDisposable
     }
 
 
-    void Feed(short[] samples, int count)
+    void Feed(short[] samples, int count, long presentationUs)
     {
         var index = this.codec.DequeueInputBuffer(10_000);
         if (index < 0)
@@ -214,11 +219,7 @@ internal sealed class AudioTrackEncoder : IDisposable
         Buffer.BlockCopy(samples, 0, this.transfer, 0, byteCount);
         buffer.Put(this.transfer, 0, byteCount);
 
-        // timestamps come from how many frames have been handed over, not from the wall clock -
-        // the wall clock includes the time spent in the read and would drift audibly out of sync
-        var presentationUs = this.baseUs + (this.framesWritten * 1_000_000L / SampleRate);
-        this.framesWritten += count / ChannelCount;
-
+        this.nextFeedUs = presentationUs + ((count / ChannelCount) * 1_000_000L / SampleRate);
         this.codec.QueueInputBuffer(index, 0, byteCount, presentationUs, MediaCodecBufferFlags.None);
     }
 
@@ -273,7 +274,7 @@ internal sealed class AudioTrackEncoder : IDisposable
             var index = this.codec.DequeueInputBuffer(10_000);
             if (index >= 0)
             {
-                var presentationUs = Math.Max(this.baseUs, 0) + (this.framesWritten * 1_000_000L / SampleRate);
+                var presentationUs = Math.Max(this.nextFeedUs, 0);
                 this.codec.QueueInputBuffer(index, 0, 0, presentationUs, MediaCodecBufferFlags.EndOfStream);
                 this.DrainEncoder(new MediaCodec.BufferInfo(), endOfStream: true);
             }

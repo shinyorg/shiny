@@ -27,6 +27,7 @@ public abstract class AbstractScreenRecording : IScreenRecording
     readonly CancellationTokenSource watchdogCancel = new();
 
     ScreenRecordingResult? result;
+    Exception? stopFailure;
     bool finished;
 
 
@@ -226,8 +227,14 @@ public abstract class AbstractScreenRecording : IScreenRecording
         {
             if (this.finished)
             {
-                return this.result
-                    ?? throw new ScreenRecorderException("The recording was cancelled - there is no output to return");
+                if (this.result != null)
+                    return this.result;
+
+                // a stop that failed is not a cancel - the caller should hear why there is no file
+                if (this.stopFailure != null)
+                    throw new ScreenRecorderException("The recording failed to stop - there is no output to return", this.stopFailure);
+
+                throw new ScreenRecorderException("The recording was cancelled - there is no output to return");
             }
 
             this.finished = true;
@@ -240,6 +247,14 @@ public abstract class AbstractScreenRecording : IScreenRecording
                 this.result = await this.OnStop(ct).ConfigureAwait(false);
                 this.logger.RecordingStopped(this.result.Duration, this.result.ByteSize);
                 return this.result;
+            }
+            catch (Exception ex)
+            {
+                // the session is over and nothing usable came out of it; a partial file left behind
+                // would be an unplayable MP4 nobody owns (DisposeAsync skips a finished session)
+                this.stopFailure = ex;
+                this.DeleteOutput();
+                throw;
             }
             finally
             {

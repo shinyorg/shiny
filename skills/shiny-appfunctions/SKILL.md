@@ -168,6 +168,8 @@ public record CountOpenOrders : IAppFunction<int>;
 
 **No `Guid`, `DateTime`, `decimal`, `float`, collections or nested objects as parameters** - use `string` / `double` / `DateTimeOffset` or an entity.
 
+Result objects must be your own records/classes: framework types (`Guid`, `TimeSpan`, `DateOnly`, `Uri`, anything in `System.*` / `Microsoft.*`) are rejected with SHAF003 - expose them as `string` (`id.ToString()`). Inherited public properties of result, request and entity types are included.
+
 iOS: a primitive result is returned typed; an object or list result is returned as JSON text, and the dialog is whatever `context.Say(...)` set.
 
 ### Entities
@@ -207,6 +209,7 @@ public class TelemetryDelegate(ILogger<TelemetryDelegate> logger) : IAppFunction
 - Delegates are **found and registered by the generator** - never register them yourself. Both methods have default implementations; override only what you need.
 - They are scoped to the call and run in the order `AddAppFunctions()` registers them; the first `OnInvoking` that does not return `Allow` wins. Don't make one delegate depend on another having run first.
 - `AppFunctionGate.Deny(message)` refuses (`Denied`). `AppFunctionGate.OpenApp(message)`: **iOS** asks the user to continue in the app, then runs the call again in the foreground (`context.IsForeground == true`); **Android** refuses with the message. Anything already foreground passes an `OpenApp` gate - including a call made while the user is in the app (Siri/Gemini over it, or an in-app AI chat), on both platforms. **`OpenApp` means "needs the app on screen", not "needs sign-in"**: for a state check, return `OpenApp` only when `!context.IsForeground` and `Deny` otherwise (as above), or a foreground call runs signed out.
+- When binding the arguments fails (bad value, unknown entity id), the delegates still run first with `context.Request == null`, so a caller they refuse gets `Denied` rather than learning which ids exist - don't assume `Request` is non-null in `OnInvoking`.
 - A refusal reaches `OnInvoked` as `AppFunctionException(Denied, message)`. Exceptions thrown from `OnInvoked` are logged and ignored.
 - `AppFunctionContext`: `FunctionId`, `Function` (descriptor), `Platform` (`Apple`/`Android`/`Other`), `IsForeground`, `CallerPackage` (Android caller), `Request`, `Services` (the call's scope), `Items` (shared with the handler), `Say(dialog)` / `Dialog`.
 - `[AppFunction(OpensApp = true)]` = the function needs the app on screen (UI work, navigation) - a built-in `OpenApp` gate checked before any delegate. **iOS** brings the app to the foreground before the handler runs; **Android** (which cannot bring an app forward from the background) runs it only while the app is visible and otherwise refuses it (`Denied`, "Open the app to continue"); direct `AppFunctionDispatcher` calls that aren't foreground are refused the same way. Prefer it over writing a delegate for "foreground only".

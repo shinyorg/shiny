@@ -259,6 +259,25 @@ public class ScreenRecorderStateTests
 
 
     [Fact]
+    public async Task AFailedStopIsNotReportedAsACancelAndRemovesThePartialFile()
+    {
+        var recorder = new FakeScreenRecorder(Full);
+        var recording = await recorder.Start(new ScreenRecordingRequest());
+        var failure = new ScreenRecorderException("the encoder never finalised");
+        recorder.Current!.StopFailure = failure;
+
+        var first = await Assert.ThrowsAsync<ScreenRecorderException>(() => recording.Stop());
+        Assert.Same(failure, first);
+        Assert.Equal(1, recorder.Current.DeleteCount);
+
+        var second = await Assert.ThrowsAsync<ScreenRecorderException>(() => recording.Stop());
+        Assert.Same(failure, second.InnerException);
+        Assert.DoesNotContain("cancelled", second.Message);
+        Assert.Equal(1, recorder.Current.StopCount);
+    }
+
+
+    [Fact]
     public async Task MaxDurationStopsTheRecordingAndReportsIt()
     {
         var recorder = new FakeScreenRecorder(Full);

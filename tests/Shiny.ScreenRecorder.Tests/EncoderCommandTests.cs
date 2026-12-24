@@ -158,12 +158,84 @@ public class EncoderCommandTests
 
 
     [Fact]
-    public void FfmpegScalesToTheRequestedSize()
+    public void FfmpegCapsTheWidthAndKeepsTheAspectRatio()
+    {
+        // the display's size isn't known up front - a fixed WxH stretched any screen that wasn't 16:9
+        var command = EncoderCommandBuilder.FfmpegX11(":0", Dimensions, "/tmp/out.mp4", true, false, maxWidth: 1280);
+
+        Assert.Contains("scale=w='trunc(min(iw,1280)/2)*2':h=-2", command.Arguments);
+    }
+
+
+    [Fact]
+    public void FfmpegWithoutAMaxWidthKeepsTheGrabbedSize()
     {
         var command = EncoderCommandBuilder.FfmpegX11(":0", Dimensions, "/tmp/out.mp4", true, false);
 
-        Assert.Contains("scale=1280:720", command.Arguments);
+        Assert.Contains("scale=w='trunc(iw/2)*2':h=-2", command.Arguments);
     }
+
+
+    [Fact]
+    public void GStreamerWithoutAPortalSizeLeavesTheSizeToPipeWire()
+    {
+        var command = EncoderCommandBuilder.GStreamer(1, Dimensions, "/tmp/out.mp4", null, false, fixedSize: false);
+
+        Assert.Contains("video/x-raw,format=I420,framerate=30/1", command.Arguments);
+        Assert.DoesNotContain(command.Arguments, a => a.Contains("width="));
+    }
+
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    public void Mp4VideoSizeReadsTheVideoTrackHeader(byte version)
+    {
+        // ftyp, then moov with an audio trak (0x0) before the 2560x1080 video trak
+        using var stream = new MemoryStream();
+        Box(stream, "ftyp", new byte[8]);
+        var audio = BoxBytes("trak", BoxBytes("tkhd", TrackHeader(version, 0, 0)));
+        var video = BoxBytes("trak", BoxBytes("tkhd", TrackHeader(version, 2560, 1080)));
+        Box(stream, "moov", [.. audio, .. video]);
+        stream.Position = 0;
+
+        Assert.Equal((2560, 1080), Mp4VideoSize.TryRead(stream));
+    }
+
+
+    [Fact]
+    public void Mp4VideoSizeIsNullForATruncatedFile()
+    {
+        using var stream = new MemoryStream();
+        Box(stream, "moov", BoxBytes("trak", new byte[4]));
+        stream.SetLength(stream.Length - 2);
+        stream.Position = 0;
+
+        Assert.Null(Mp4VideoSize.TryRead(stream));
+    }
+
+
+    static byte[] TrackHeader(byte version, int width, int height)
+    {
+        var body = new byte[version == 1 ? 96 : 84];
+        body[0] = version;
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(body.AsSpan(body.Length - 8), (uint)width << 16);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(body.AsSpan(body.Length - 4), (uint)height << 16);
+        return body;
+    }
+
+
+    static byte[] BoxBytes(string type, byte[] body)
+    {
+        var box = new byte[8 + body.Length];
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(box, (uint)box.Length);
+        System.Text.Encoding.ASCII.GetBytes(type).CopyTo(box, 4);
+        body.CopyTo(box, 8);
+        return box;
+    }
+
+
+    static void Box(Stream stream, string type, byte[] body) => stream.Write(BoxBytes(type, body));
 
 
     [Fact]

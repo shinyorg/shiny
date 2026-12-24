@@ -16,7 +16,8 @@ namespace Shiny.ScreenRecorder;
 /// <para>Pause is a timestamp subtraction. The compositor keeps producing frames into the surface
 /// while paused and there is no way to stop it, so the encoded output is dropped and the span it
 /// covered is discounted from every later sample. The alternative - letting the frames through -
-/// would leave a frozen stretch in the middle of the file.</para>
+/// would leave a frozen stretch in the middle of the file. The spans come from a
+/// <see cref="PauseClock"/> shared with the audio track, so both remove exactly the same time.</para>
 /// </remarks>
 internal sealed class VideoSurfaceEncoder : IDisposable
 {
@@ -26,17 +27,19 @@ internal sealed class VideoSurfaceEncoder : IDisposable
     readonly ILogger logger;
     readonly MediaCodec codec;
     readonly Thread drainThread;
-    readonly object pauseGate = new();
-
-    readonly PauseTimeline timeline = new();
+    readonly object durationGate = new();
+    readonly PauseClock pauseClock;
 
     int trackIndex = -1;
     volatile bool draining = true;
+    long? firstWritten;
+    long? lastWritten;
 
 
-    public VideoSurfaceEncoder(VideoDimensions dimensions, MediaMuxerSink muxer, ILogger logger)
+    public VideoSurfaceEncoder(VideoDimensions dimensions, MediaMuxerSink muxer, PauseClock pauseClock, ILogger logger)
     {
         this.muxer = muxer;
+        this.pauseClock = pauseClock;
         this.logger = logger;
 
         var format = MediaFormat.CreateVideoFormat(MimeType, dimensions.Width, dimensions.Height)!;
@@ -47,6 +50,12 @@ internal sealed class VideoSurfaceEncoder : IDisposable
         // a keyframe every 2s; screen content is mostly static, so more would spend the bitrate on
         // I-frames that change nothing, and fewer would make seeking unusable
         format.SetInteger(MediaFormat.KeyIFrameInterval, 2);
+
+        // the compositor only draws when something changes, so a static screen produced no frames
+        // at all - the file then ended at the last change rather than at Stop, and a video-only
+        // recording came out shorter than Elapsed. Repeating the previous frame keeps the track
+        // running (an unchanged P-frame costs almost nothing)
+        format.SetLong(MediaFormat.KeyRepeatPreviousFrameAfter, 100_000);
 
         this.codec = MediaCodec.CreateEncoderByType(MimeType)!;
         this.codec.Configure(format, null, null, MediaCodecConfigFlags.Encode);
@@ -74,23 +83,13 @@ internal sealed class VideoSurfaceEncoder : IDisposable
     {
         get
         {
-            lock (this.pauseGate)
-                return TimeSpan.FromMilliseconds(this.timeline.Duration / 1000d);
+            lock (this.durationGate)
+            {
+                return this.firstWritten is { } first && this.lastWritten is { } last
+                    ? TimeSpan.FromMilliseconds((last - first) / 1000d)
+                    : TimeSpan.Zero;
+            }
         }
-    }
-
-
-    public void Pause()
-    {
-        lock (this.pauseGate)
-            this.timeline.Pause();
-    }
-
-
-    public void Resume()
-    {
-        lock (this.pauseGate)
-            this.timeline.Resume();
     }
 
 
@@ -144,24 +143,21 @@ internal sealed class VideoSurfaceEncoder : IDisposable
 
     void WriteSample(Java.Nio.ByteBuffer buffer, MediaCodec.BufferInfo info)
     {
-        var raw = info.PresentationTimeUs;
-        long mapped;
-
-        // the compositor keeps drawing while paused; those frames are dropped here and the span
-        // they covered is taken out of every later timestamp once the first frame after resume
-        // arrives - see PauseTimeline
-        lock (this.pauseGate)
-        {
-            if (!this.timeline.TryMap(raw, out mapped))
-                return;
-        }
+        // the compositor keeps drawing while paused; frames captured inside a pause are dropped
+        // and every later one moves back by the paused time - the same amount the audio track
+        // removes, see PauseClock
+        if (!this.pauseClock.TryMap(info.PresentationTimeUs, out var mapped))
+            return;
 
         info.PresentationTimeUs = mapped;
         if (!this.muxer.Write(this.trackIndex, buffer, info))
             return;
 
-        lock (this.pauseGate)
-            this.timeline.Commit(raw, mapped);
+        lock (this.durationGate)
+        {
+            this.firstWritten ??= mapped;
+            this.lastWritten = mapped;
+        }
     }
 
 

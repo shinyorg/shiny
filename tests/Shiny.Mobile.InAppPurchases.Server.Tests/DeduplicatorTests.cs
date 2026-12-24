@@ -41,4 +41,37 @@ public class DeduplicatorTests
         Assert.False(await dedup.HasProcessedAsync(StorePlatform.GooglePlay, "m0", default));
         Assert.True(await dedup.HasProcessedAsync(StorePlatform.GooglePlay, "m4", default));
     }
+
+
+    [Fact]
+    public async Task DispatchGate_SerialisesTheSameKey_AndForgetsReleasedKeys()
+    {
+        var gate = new NotificationDispatchGate();
+        var first = await gate.AcquireAsync("AppStore:1", CancellationToken.None);
+        var other = await gate.AcquireAsync("AppStore:2", CancellationToken.None);
+
+        var second = gate.AcquireAsync("AppStore:1", CancellationToken.None).AsTask();
+        await Task.Delay(50);
+        Assert.False(second.IsCompleted);
+
+        first.Dispose();
+        (await second).Dispose();
+        other.Dispose();
+
+        Assert.Equal(0, gate.HeldCount);
+    }
+
+
+    [Fact]
+    public async Task DispatchGate_CancelledWaitReleasesItsHold()
+    {
+        var gate = new NotificationDispatchGate();
+        var first = await gate.AcquireAsync("k", CancellationToken.None);
+        using var cts = new CancellationTokenSource(50);
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => gate.AcquireAsync("k", cts.Token).AsTask());
+        first.Dispose();
+
+        Assert.Equal(0, gate.HeldCount);
+    }
 }

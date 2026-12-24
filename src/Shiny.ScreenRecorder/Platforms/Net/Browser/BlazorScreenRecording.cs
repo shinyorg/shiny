@@ -52,11 +52,19 @@ class BlazorScreenRecording : AbstractScreenRecording
         }
         catch (JSException ex)
         {
+            // nothing will ever stop or cancel a session that never started, so the reference is released here
+            this.selfRef.Dispose();
+
             // the browser reports a declined picker as NotAllowedError, which is the same shape as
             // a page that is not a secure context or was not responding to a user gesture
             throw ex.Message.Contains("NotAllowed", StringComparison.OrdinalIgnoreCase)
                 ? new ScreenRecorderPermissionException("The browser refused screen capture - the user cancelled the picker, the page is not on HTTPS, or Start was not called from a user gesture", ex)
                 : new ScreenRecorderException($"The browser could not start screen capture - {ex.Message}", ex);
+        }
+        catch
+        {
+            this.selfRef.Dispose();
+            throw;
         }
 
         this.width = result.Width;
@@ -82,8 +90,20 @@ class BlazorScreenRecording : AbstractScreenRecording
 
     protected override async Task<ScreenRecordingResult> OnStop(CancellationToken ct)
     {
-        var result = await this.module.InvokeAsync<StopResult?>("stop", ct).ConfigureAwait(false)
-            ?? throw new ScreenRecorderException("The browser produced no recording");
+        StopResult? result;
+        try
+        {
+            result = await this.module.InvokeAsync<StopResult?>("stop", ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            // the module drops its own handle on stop; without this every recording kept one
+            // DotNetObjectReference (and the session behind it) alive for the life of the app
+            this.selfRef.Dispose();
+        }
+
+        if (result == null)
+            throw new ScreenRecorderException("The browser produced no recording");
 
         return new BlazorScreenRecordingResult(this.module)
         {

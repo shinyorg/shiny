@@ -115,6 +115,26 @@ public class Type4TagTests
 
 
     [Fact]
+    public async Task LargerThanShortApdusCanAddress_ThrowsAndLeavesTheTagIntact()
+    {
+        // mapping 2.0 allows a 64KB NDEF file, but a short UPDATE BINARY offset stops at 32KB - a message that
+        // fit the file passed the size check, emptied the tag, then failed part-way
+        var sim = new SimulatedType4Tag { NdefFile = new byte[0xC000] };
+        var existing = new NdefMessage(NdefRecord.CreateText("keep me"));
+        sim.Store(existing);
+        var tag = await Connect(sim);
+
+        var ex = await Assert.ThrowsAsync<NdefMessageTooLargeException>(
+            () => tag.WriteNdef(new NdefMessage(NdefRecord.CreateText(new string('x', 0x9000))))
+        );
+        Assert.Equal(0x8000 - 2, ex.MaxSize);
+        Assert.Equal(0x8000 - 2, tag.MaxSize);
+        Assert.Empty(sim.Updates);
+        Assert.Equal(existing.ToByteArray(), sim.StoredMessage);
+    }
+
+
+    [Fact]
     public async Task MakeReadOnly_IsNotSupported()
     {
         var tag = await Connect(new SimulatedType4Tag());

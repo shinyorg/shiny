@@ -318,7 +318,7 @@ sealed class Analyzer
             return true;
         }
 
-        if (inner is INamedTypeSymbol named && (named.TypeKind == TypeKind.Class || named.TypeKind == TypeKind.Struct) && named.SpecialType == SpecialType.None && !named.IsGenericType)
+        if (inner is INamedTypeSymbol named && (named.TypeKind == TypeKind.Class || named.TypeKind == TypeKind.Struct) && named.SpecialType == SpecialType.None && !named.IsGenericType && !IsFrameworkType(named))
         {
             var obj = new TypeModel
             {
@@ -461,9 +461,36 @@ sealed class Analyzer
             CollectType(nested, types);
     }
 
+    // declared and inherited (base classes first), most-derived declaration winning for overridden / hidden names -
+    // GetMembers() alone only sees the type's own declarations, so a base record's properties went missing
     static IEnumerable<IPropertySymbol> PublicProperties(INamedTypeSymbol type)
-        => type.GetMembers().OfType<IPropertySymbol>()
-            .Where(p => p.DeclaredAccessibility == Accessibility.Public && !p.IsStatic && !p.IsIndexer && p.GetMethod != null && p.Name != "EqualityContract");
+    {
+        var chain = new List<INamedTypeSymbol>();
+        for (var current = type; current != null && current.SpecialType != SpecialType.System_Object; current = current.BaseType)
+            chain.Insert(0, current);
+
+        var seen = new HashSet<string>();
+        var result = new List<IPropertySymbol>();
+        foreach (var t in chain.AsEnumerable().Reverse())
+        {
+            var declared = t.GetMembers().OfType<IPropertySymbol>()
+                .Where(p => p.DeclaredAccessibility == Accessibility.Public && !p.IsStatic && !p.IsIndexer && p.GetMethod != null && p.Name != "EqualityContract")
+                .Where(p => seen.Add(p.Name))
+                .ToList();
+            result.InsertRange(0, declared);
+        }
+        return result;
+    }
+
+
+    // System.Guid, TimeSpan, DateOnly, Uri... are not result objects: their public properties (Ticks, Days, ...)
+    // aren't their value, and emitting them as a property bag produced output nothing could read back
+    static bool IsFrameworkType(INamedTypeSymbol type)
+    {
+        var ns = type.ContainingNamespace?.ToDisplayString() ?? "";
+        return ns == "System" || ns.StartsWith("System.", StringComparison.Ordinal) ||
+               ns == "Microsoft" || ns.StartsWith("Microsoft.", StringComparison.Ordinal);
+    }
 
     static (ITypeSymbol Type, bool Nullable) Unwrap(ITypeSymbol type)
     {

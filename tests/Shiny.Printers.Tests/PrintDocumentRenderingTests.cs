@@ -69,6 +69,37 @@ public class PrintDocumentRenderingTests
         => System.Text.RegularExpressions.Regex.Matches(System.Text.Encoding.Latin1.GetString(pdf), @"/Type\s*/Page(?!s)").Count;
 
     [Fact]
+    public void Leading_Feed_Moves_The_First_Line_Down()
+    {
+        // feeds before anything was drawn (no page open yet) used to be thrown away
+        var plain = Renderer.RenderToPdf(new PrintDocument().Line("Hello"));
+        var again = Renderer.RenderToPdf(new PrintDocument().Line("Hello"));
+        var fed = Renderer.RenderToPdf(new PrintDocument().Feed(5).Line("Hello"));
+
+        Assert.Equal(plain, again);     // rendering is deterministic, so a difference below is the feed
+        Assert.NotEqual(plain, fed);
+        Assert.Equal(1, PageCount(fed));
+    }
+
+    [Fact]
+    public void Feed_After_A_Cut_Carries_Onto_The_Next_Page()
+    {
+        var withFeed = Renderer.RenderToPdf(new PrintDocument().Line("A").Cut().Feed(3).Line("B"));
+        var withoutFeed = Renderer.RenderToPdf(new PrintDocument().Line("A").Cut().Line("B"));
+
+        Assert.Equal(2, PageCount(withFeed));
+        Assert.NotEqual(withoutFeed, withFeed);
+    }
+
+    [Fact]
+    public void Trailing_Feed_After_A_Cut_Does_Not_Add_A_Blank_Page()
+    {
+        var pdf = Renderer.RenderToPdf(new PrintDocument().Line("Total").Cut().Feed(4));
+
+        Assert.Equal(1, PageCount(pdf));
+    }
+
+    [Fact]
     public void Trailing_Cut_Does_Not_Add_A_Blank_Page()
     {
         var pdf = Renderer.RenderToPdf(new PrintDocument().Line("Total $5.75").Cut());

@@ -228,7 +228,7 @@ public class CalendarStoreImpl : ICalendarStore
     public Task<string> CreateEvent(CalendarEvent calendarEvent, CancellationToken ct = default)
     {
         var ev = EKEvent.FromStore(this.store);
-        this.PopulateEvent(ev, calendarEvent);
+        this.PopulateEvent(ev, calendarEvent, isNew: true);
 
         if (!this.store.SaveEvent(ev, EKSpan.ThisEvent, out var error))
             throw new InvalidOperationException($"Failed to create event: {error?.LocalizedDescription}");
@@ -244,9 +244,15 @@ public class CalendarStoreImpl : ICalendarStore
         var ev = this.FindEvent(calendarEvent.Id)
             ?? throw new InvalidOperationException($"Event with Id '{calendarEvent.Id}' not found.");
 
-        this.PopulateEvent(ev, calendarEvent);
+        this.PopulateEvent(ev, calendarEvent, isNew: false);
 
-        if (!this.store.SaveEvent(ev, EKSpan.ThisEvent, out var error))
+        // a plain series id resolves to the first occurrence; saving that with ThisEvent detached just that one
+        // occurrence instead of editing the series. FutureEvents from the first occurrence is the whole series,
+        // which is what Android does with a series id; an occurrence id still edits only that occurrence
+        var (_, occurrence) = EventOccurrenceId.Decode(calendarEvent.Id);
+        var span = occurrence == null && ev.HasRecurrenceRules ? EKSpan.FutureEvents : EKSpan.ThisEvent;
+
+        if (!this.store.SaveEvent(ev, span, out var error))
             throw new InvalidOperationException($"Failed to update event: {error?.LocalizedDescription}");
 
         return Task.CompletedTask;
@@ -295,7 +301,7 @@ public class CalendarStoreImpl : ICalendarStore
 
     // ── Mapping ──────────────────────────────────────────────────────
 
-    void PopulateEvent(EKEvent ev, CalendarEvent src)
+    void PopulateEvent(EKEvent ev, CalendarEvent src, bool isNew)
     {
         ev.Title = src.Title ?? string.Empty;
         ev.Notes = src.Description;
@@ -310,7 +316,13 @@ public class CalendarStoreImpl : ICalendarStore
         EKCalendar? cal = null;
         if (!string.IsNullOrWhiteSpace(src.CalendarId))
             cal = this.store.GetCalendar(src.CalendarId);
-        ev.Calendar = cal ?? this.store.DefaultCalendarForNewEvents ?? ev.Calendar;
+
+        // only a new event falls back to the default calendar - an update with no CalendarId keeps the
+        // event where it is (it used to be moved to the default calendar), as on Android
+        if (cal != null)
+            ev.Calendar = cal;
+        else if (isNew)
+            ev.Calendar = this.store.DefaultCalendarForNewEvents ?? ev.Calendar;
 
         // Reminders (replace existing)
         if (ev.Alarms != null)

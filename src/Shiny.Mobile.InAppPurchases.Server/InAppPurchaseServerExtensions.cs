@@ -65,6 +65,7 @@ namespace Shiny
             services.TryAddSingleton<GooglePubSubAuthenticator>();
             services.TryAddSingleton<IPurchaseEventDeduplicator, InMemoryPurchaseEventDeduplicator>();
             services.TryAddSingleton<IPurchaseVerifier, PurchaseVerifier>();
+            services.TryAddSingleton<NotificationDispatchGate>();
             services.TryAddScoped<InAppPurchaseWebhookProcessor>();
 
             return new InAppPurchaseServerBuilder(services);

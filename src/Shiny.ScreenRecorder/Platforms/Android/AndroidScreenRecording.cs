@@ -20,6 +20,10 @@ class AndroidScreenRecording : AbstractScreenRecording
     readonly string outputPath;
     readonly ProjectionCallback projectionCallback;
 
+    // one pause timeline for both tracks, on the clock both are stamped with (CLOCK_MONOTONIC, which
+    // is System.nanoTime) - video and audio then remove exactly the same time on every pause
+    readonly PauseClock pauseClock = new();
+
     MediaMuxerSink? muxer;
     VideoSurfaceEncoder? video;
     AudioTrackEncoder? audio;
@@ -63,7 +67,7 @@ class AndroidScreenRecording : AbstractScreenRecording
         ScreenRecorderService.Attach(this);
 
         this.muxer = new MediaMuxerSink(this.outputPath, withAudio ? 2 : 1, this.Logger);
-        this.video = new VideoSurfaceEncoder(this.dimensions, this.muxer, this.Logger);
+        this.video = new VideoSurfaceEncoder(this.dimensions, this.muxer, this.pauseClock, this.Logger);
 
         if (withAudio)
         {
@@ -72,6 +76,7 @@ class AndroidScreenRecording : AbstractScreenRecording
                 this.Request.IncludeMicrophone,
                 this.Request.IncludeSystemAudio,
                 this.muxer,
+                this.pauseClock,
                 this.Logger
             );
         }
@@ -99,18 +104,19 @@ class AndroidScreenRecording : AbstractScreenRecording
 
     protected override Task OnPause(CancellationToken ct)
     {
-        this.video?.Pause();
-        this.audio?.Pause();
+        this.pauseClock.Pause(MonotonicMicroseconds());
         return Task.CompletedTask;
     }
 
 
     protected override Task OnResume(CancellationToken ct)
     {
-        this.video?.Resume();
-        this.audio?.Resume();
+        this.pauseClock.Resume(MonotonicMicroseconds());
         return Task.CompletedTask;
     }
+
+
+    static long MonotonicMicroseconds() => Java.Lang.JavaSystem.NanoTime() / 1000L;
 
 
     protected override Task<ScreenRecordingResult> OnStop(CancellationToken ct)

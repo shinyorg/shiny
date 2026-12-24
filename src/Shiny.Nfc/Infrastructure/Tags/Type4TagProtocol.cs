@@ -62,7 +62,11 @@ sealed class Type4TagProtocol : INdefTagProtocol
 
     public bool IsNdefFormatted => true;
     public bool IsWritable => this.writeGranted;
-    public int? MaxSize => this.fileSize - this.lengthSize;
+    /// <remarks>
+    /// What can actually be written, not just what the file holds: UPDATE BINARY here uses short APDUs, whose
+    /// 15-bit offset stops at 32KB, so a larger file (mapping 2.0 allows 64KB) can't be filled past that.
+    /// </remarks>
+    public int? MaxSize => Math.Min(this.fileSize, MaxShortOffset + 1) - this.lengthSize;
 
 
     public async Task<NdefMessage?> ReadNdef(CancellationToken ct)
@@ -70,7 +74,7 @@ sealed class Type4TagProtocol : INdefTagProtocol
         if (this.messageLength == 0)
             return null;
 
-        if (this.messageLength > this.MaxSize)
+        if (this.messageLength > this.fileSize - this.lengthSize)
             throw new NdefFormatException($"The tag claims a {this.messageLength}-byte message in a {this.fileSize}-byte NDEF file");
 
         var bytes = await this.ReadBinary(this.lengthSize, this.messageLength, ct).ConfigureAwait(false);
@@ -84,6 +88,8 @@ sealed class Type4TagProtocol : INdefTagProtocol
         if (!this.writeGranted)
             throw new NfcTagReadOnlyException();
 
+        // checked against the addressable size, before anything is written: the first write empties the tag,
+        // so a message that only failed part-way through (past the 32KB short-APDU limit) used to wipe it
         var encoded = message.ToByteArray();
         var max = this.MaxSize!.Value;
         if (encoded.Length > max)

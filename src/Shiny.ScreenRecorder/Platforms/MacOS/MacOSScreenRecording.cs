@@ -28,6 +28,8 @@ class MacOSScreenRecording : AbstractScreenRecording
     readonly DispatchQueue sampleQueue = new("shiny.screenrecorder.samples");
 
     SCStream? stream;
+    TaskCompletionSource? startCompletion;
+    volatile bool abandoned;
     SCRecordingOutput? recordingOutput;
     AssetWriterSink? sink;
     StreamCallbacks? callbacks;
@@ -57,6 +59,25 @@ class MacOSScreenRecording : AbstractScreenRecording
 
 
     public async Task Start(CancellationToken ct)
+    {
+        try
+        {
+            await this.Configure(ct).ConfigureAwait(false);
+        }
+        catch
+        {
+            // a failed or cancelled start must not leave a stream capturing (and the menu-bar
+            // indicator lit) with no session that could ever stop it
+            this.abandoned = true;
+            _ = this.AbandonStart();
+            throw;
+        }
+
+        this.BeginClock();
+    }
+
+
+    async Task Configure(CancellationToken ct)
     {
         this.callbacks = new StreamCallbacks(this);
         this.stream = new SCStream(this.filter, this.config, this.callbacks);
@@ -96,14 +117,36 @@ class MacOSScreenRecording : AbstractScreenRecording
         }
 
         await this.StartCapture(ct).ConfigureAwait(false);
-        this.BeginClock();
+    }
+
+
+    // once ScreenCaptureKit answers a start that was given up on, stop whatever it started, then release it all
+    async Task AbandonStart()
+    {
+        try
+        {
+            if (this.startCompletion != null)
+            {
+                await this.startCompletion.Task.ConfigureAwait(false);
+                await this.StopCapture().ConfigureAwait(false);
+            }
+        }
+        catch (Exception)
+        {
+            // the start failed, so nothing is capturing
+        }
+
+        this.sink?.Abort();
+        this.Teardown();
+        this.DeleteOutput();
     }
 
 
     Task StartCapture(CancellationToken ct)
     {
-        var tcs = new TaskCompletionSource();
-        using var registration = ct.Register(() => tcs.TrySetCanceled(ct));
+        // completes only when ScreenCaptureKit answers - cancelling the wait doesn't cancel the start
+        var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        this.startCompletion = tcs;
 
         this.stream!.StartCapture(error =>
         {
@@ -121,7 +164,7 @@ class MacOSScreenRecording : AbstractScreenRecording
             );
         });
 
-        return tcs.Task;
+        return tcs.Task.WaitAsync(ct);
     }
 
 
@@ -218,7 +261,7 @@ class MacOSScreenRecording : AbstractScreenRecording
 
     void OnSample(CMSampleBuffer buffer, SCStreamOutputType type)
     {
-        if (this.sink == null || this.IsFinished)
+        if (this.sink == null || this.IsFinished || this.abandoned)
             return;
 
         var track = type switch
@@ -248,6 +291,14 @@ class MacOSScreenRecording : AbstractScreenRecording
     }
 
 
+    // a start that was given up on has no session for the app to hear about; AbandonStart releases it
+    void OnStreamStopped(ScreenRecordingFaultReason reason, Exception? exception)
+    {
+        if (!this.abandoned)
+            this.OnPlatformStopped(reason, exception);
+    }
+
+
     static bool HasImage(CMSampleBuffer buffer)
     {
         using var image = buffer.GetImageBuffer();
@@ -272,7 +323,7 @@ class MacOSScreenRecording : AbstractScreenRecording
 
         [Export("stream:didStopWithError:")]
         public void DidStop(SCStream stream, NSError error)
-            => owner.OnPlatformStopped(
+            => owner.OnStreamStopped(
                 error.Code == (long)SCStreamErrorCode.UserStopped
                     ? ScreenRecordingFaultReason.RevokedByUser
                     : ScreenRecordingFaultReason.TargetLost,
@@ -282,12 +333,12 @@ class MacOSScreenRecording : AbstractScreenRecording
 
         [Export("userDidStopStream:")]
         public void UserDidStop(SCStream stream)
-            => owner.OnPlatformStopped(ScreenRecordingFaultReason.RevokedByUser, null);
+            => owner.OnStreamStopped(ScreenRecordingFaultReason.RevokedByUser, null);
 
 
         [Export("recordingOutput:didFailWithError:")]
         public void DidFail(SCRecordingOutput recordingOutput, NSError error)
-            => owner.OnPlatformStopped(ScreenRecordingFaultReason.EncoderFailed, new NSErrorException(error));
+            => owner.OnStreamStopped(ScreenRecordingFaultReason.EncoderFailed, new NSErrorException(error));
 
 
         [Export("recordingOutputDidFinishRecording:")]

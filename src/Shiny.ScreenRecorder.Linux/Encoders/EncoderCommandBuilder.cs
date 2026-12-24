@@ -36,13 +36,17 @@ internal static class EncoderCommandBuilder
     /// <para><c>tune=zerolatency</c> stops x264 buffering frames it is waiting to reorder, which on
     /// a screen that does not change would otherwise hold the last second of the recording
     /// hostage indefinitely.</para>
+    /// <para>With <paramref name="fixedSize"/> false (the portal gave no size for the stream) the caps leave the
+    /// width and height to PipeWire, so the capture keeps its own size and aspect ratio rather than being
+    /// stretched to a guess.</para>
     /// </remarks>
     public static EncoderCommand GStreamer(
         uint nodeId,
         VideoDimensions dimensions,
         string outputPath,
         string? monitorSource,
-        bool includeMicrophone
+        bool includeMicrophone,
+        bool fixedSize = true
     )
     {
         var args = new List<string> { "-e" };
@@ -56,7 +60,9 @@ internal static class EncoderCommandBuilder
         args.Add("!");
         // format=I420 pins 4:2:0 - left open, x264enc negotiates Y444 from a BGRx PipeWire source and
         // writes High 4:4:4, which browsers and QuickTime refuse to play (the ffmpeg path's yuv420p)
-        args.Add($"video/x-raw,format=I420,width={dimensions.Width},height={dimensions.Height},framerate={dimensions.FrameRate}/1");
+        args.Add(fixedSize
+            ? $"video/x-raw,format=I420,width={dimensions.Width},height={dimensions.Height},framerate={dimensions.FrameRate}/1"
+            : $"video/x-raw,format=I420,framerate={dimensions.FrameRate}/1");
         args.Add("!");
 
         // x264enc takes kbit/s, not bit/s - passing bits produces a file hundreds of times larger
@@ -151,13 +157,17 @@ internal static class EncoderCommandBuilder
     /// <remarks>
     /// Captures the display named by <c>DISPLAY</c> wholesale. There is no picker and no consent
     /// step, which is exactly why this is the fallback and not the default.
+    /// <para>The display's size is not known up front, so the scale filter works from the grabbed size
+    /// (<c>iw</c>) - capped at <paramref name="maxWidth"/>, height following the aspect ratio, both even -
+    /// instead of stretching the screen to a fixed guess.</para>
     /// </remarks>
     public static EncoderCommand FfmpegX11(
         string display,
         VideoDimensions dimensions,
         string outputPath,
         bool showCursor,
-        bool includeAudio
+        bool includeAudio,
+        int? maxWidth = null
     )
     {
         var args = new List<string>
@@ -186,9 +196,15 @@ internal static class EncoderCommandBuilder
         args.Add("-b:v");
         args.Add(dimensions.Bitrate.ToString(CultureInfo.InvariantCulture));
 
-        // x11grab hands over whatever size the display is; the scale filter is what honours MaxWidth
+        // x11grab hands over whatever size the display is; the scale filter is what honours MaxWidth.
+        // h=-2 keeps the aspect ratio at an even height, and the width is evened too because
+        // libx264 rejects odd 4:2:0 dimensions
+        var width = maxWidth is { } max
+            ? $"trunc(min(iw,{max.ToString(CultureInfo.InvariantCulture)})/2)*2"
+            : "trunc(iw/2)*2";
+
         args.Add("-vf");
-        args.Add($"scale={dimensions.Width}:{dimensions.Height}");
+        args.Add($"scale=w='{width}':h=-2");
 
         // yuv420p rather than the x11grab-native bgr0, because nothing outside FFmpeg plays 4:4:4
         args.Add("-pix_fmt");
