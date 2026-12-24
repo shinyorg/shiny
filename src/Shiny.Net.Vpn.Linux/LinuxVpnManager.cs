@@ -49,6 +49,15 @@ public class LinuxVpnManager(ILogger<LinuxVpnManager> logger) : AbstractVpnManag
     /// <summary>The longest wait between attempts to subscribe again while the bus is unavailable.</summary>
     internal TimeSpan MaxResubscribeDelay { get; set; } = TimeSpan.FromSeconds(30);
 
+    /// <summary>
+    /// How long a burst of PropertiesChanged signals is gathered into one re-read. The watch is
+    /// unfiltered, so every NetworkManager property change (each access point's signal strength
+    /// included) lands here, and each re-read is several D-Bus round trips.
+    /// </summary>
+    internal TimeSpan CoalesceDelay { get; set; } = TimeSpan.FromMilliseconds(150);
+
+    int readScheduled;
+
 
     public override VpnCapabilities Capabilities =>
         VpnCapabilities.Profile |
@@ -277,7 +286,7 @@ public class LinuxVpnManager(ILogger<LinuxVpnManager> logger) : AbstractVpnManag
     {
         try
         {
-            var watch = await this.Watches.Watch(this.RaiseStatusIfChanged, this.OnVpnStateChanged, ct).ConfigureAwait(false);
+            var watch = await this.Watches.Watch(this.OnPropertiesChanged, this.OnVpnStateChanged, ct).ConfigureAwait(false);
             if (ct.IsCancellationRequested)
             {
                 // StopListening ran while the subscription was in flight
@@ -313,6 +322,35 @@ public class LinuxVpnManager(ILogger<LinuxVpnManager> logger) : AbstractVpnManag
         finally
         {
             watch.Dispose();
+        }
+    }
+
+
+    /// <summary>
+    /// Gathers a burst of PropertiesChanged into one re-read <see cref="CoalesceDelay"/> later. The
+    /// flag is cleared before the read, so a signal during the read schedules another.
+    /// <c>VpnStateChanged</c> is not delayed - it is rare and carries the failure reason.
+    /// </summary>
+    void OnPropertiesChanged()
+    {
+        if (Interlocked.Exchange(ref this.readScheduled, 1) == 0)
+            _ = this.ReadAfterDelay();
+    }
+
+
+    async Task ReadAfterDelay()
+    {
+        try
+        {
+            await Task.Delay(this.CoalesceDelay).ConfigureAwait(false);
+        }
+        finally
+        {
+            Volatile.Write(ref this.readScheduled, 0);
+
+            // a read after the last subscriber left would leave a stale last-known state behind
+            if (Volatile.Read(ref this.listenCancel) != null)
+                this.RaiseStatusIfChanged();
         }
     }
 

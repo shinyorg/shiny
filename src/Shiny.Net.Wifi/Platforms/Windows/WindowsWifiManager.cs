@@ -195,8 +195,9 @@ public class WindowsWifiManager(ILogger<WindowsWifiManager> logger) : AbstractWi
         logger.Connecting(knownNetworkId);
         await Task.Run(() => WlanApi.Connect(profile.InterfaceId, profile.Name), ct).ConfigureAwait(false);
 
+        // a profile's name is usually its SSID but can be renamed, so only the address is waited for
         return await this
-            .WaitForAddress(knownNetworkId, defaultConnectTimeout, ct)
+            .WaitForAddress(null, knownNetworkId, defaultConnectTimeout, ct)
             .ConfigureAwait(false);
     }
 

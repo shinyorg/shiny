@@ -27,45 +27,140 @@ internal sealed record NmIpConfig(
 
 
 /// <summary>
+/// The subscriptions <see cref="LinuxWifiManager"/> listens with, and the connection they live on.
+/// </summary>
+/// <remarks>
+/// A match rule dies with its connection, so <see cref="Lost"/> - the <c>DisconnectedAsync</c> of the
+/// exact connection the watches were added on - tells the owner when to subscribe again.
+/// </remarks>
+internal sealed class NmWatch(IDisposable[] subscriptions, Task<Exception?> lost) : IDisposable
+{
+    /// <summary>Completes with the reason (null when there is none) once the connection drops.</summary>
+    public Task<Exception?> Lost => lost;
+
+    public void Dispose()
+    {
+        foreach (var subscription in subscriptions)
+        {
+            try
+            {
+                subscription.Dispose();
+            }
+            catch
+            {
+                // a handle on a dead connection has nothing left to release
+            }
+        }
+    }
+}
+
+
+/// <summary>Where <see cref="LinuxWifiManager"/> gets its watch from - a seam so re-subscribing can be tested without a bus.</summary>
+internal interface INmWifiWatchSource
+{
+    /// <summary>
+    /// Watches NetworkManager for anything that may have moved the current network, including
+    /// NetworkManager itself restarting (which also renumbers its objects).
+    /// </summary>
+    Task<NmWatch> Watch(Action onChanged, CancellationToken ct = default);
+
+    /// <summary>Drops cached object paths, so the next read finds them again.</summary>
+    void ForgetDevice();
+}
+
+
+/// <summary>
 /// A thin client over the NetworkManager D-Bus API on the system bus.
 /// </summary>
 /// <remarks>
 /// Only the Wi-Fi corner of NetworkManager is covered: the manager object, the first wireless
 /// device, its access points, its IPv4 configuration and the activate/deactivate calls.
 /// </remarks>
-internal sealed class NmClient : IAsyncDisposable
+internal sealed class NmClient : INmWifiWatchSource, IAsyncDisposable
 {
+    /// <summary>NM_MANAGER_ERROR_CONNECTION_NOT_ACTIVE - deactivating something that already went down.</summary>
+    public const string ConnectionNotActiveError = "org.freedesktop.NetworkManager.ConnectionNotActive";
+
+    readonly SemaphoreSlim connectLock = new(1, 1);
     DBusConnection? connection;
-    string? wifiDevicePath;
+    volatile string? wifiDevicePath;
 
 
     public async Task<DBusConnection> GetConnection(CancellationToken ct = default)
     {
-        if (this.connection == null)
-        {
-            var address = DBusAddress.System
-                ?? throw new WifiException("No D-Bus system bus address is set - DBUS_SYSTEM_BUS_ADDRESS is empty and the default socket is missing");
+        var existing = this.connection;
+        if (existing != null)
+            return existing;
 
-            var created = new DBusConnection(address);
-            await created.ConnectAsync().ConfigureAwait(false);
-            this.connection = created;
+        // two callers racing here would each connect, and the loser's connection would leak
+        await this.connectLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            if (this.connection == null)
+            {
+                var address = DBusAddress.System
+                    ?? throw new WifiException("No D-Bus system bus address is set - DBUS_SYSTEM_BUS_ADDRESS is empty and the default socket is missing");
+
+                var created = new DBusConnection(address);
+                try
+                {
+                    await created.ConnectAsync().ConfigureAwait(false);
+                }
+                catch
+                {
+                    created.Dispose();
+                    throw;
+                }
+                this.connection = created;
+                _ = this.ForgetWhenDisconnected(created);
+            }
+            return this.connection;
         }
-        return this.connection;
+        finally
+        {
+            this.connectLock.Release();
+        }
     }
+
+
+    /// <summary>
+    /// A dead connection fails every call made on it, so once the bus drops it is forgotten (with the
+    /// device path, which may not survive whatever took the bus down) and the next call connects again.
+    /// </summary>
+    async Task ForgetWhenDisconnected(DBusConnection conn)
+    {
+        try
+        {
+            await conn.DisconnectedAsync().ConfigureAwait(false);
+        }
+        catch
+        {
+            // the reason does not matter here - only that it is gone
+        }
+
+        if (Interlocked.CompareExchange(ref this.connection, null, conn) == conn)
+            this.ForgetDevice();
+    }
+
+
+    /// <inheritdoc />
+    public void ForgetDevice() => this.wifiDevicePath = null;
 
 
     /// <summary>
     /// The object path of the first Wi-Fi device NetworkManager knows about.
     /// </summary>
     /// <remarks>
-    /// Cached, because it does not change for the life of a machine unless a USB adapter is
+    /// Cached, because it does not change while NetworkManager runs unless a USB adapter is
     /// hot-plugged - and a machine with two Wi-Fi radios is rare enough that picking the first is
-    /// the right default rather than a guess worth surfacing.
+    /// the right default rather than a guess worth surfacing. A NetworkManager restart renumbers the
+    /// devices, so <see cref="ForgetDevice"/> drops it when that happens or a read fails.
     /// </remarks>
     public async Task<string> GetWifiDevicePath(CancellationToken ct = default)
     {
-        if (this.wifiDevicePath != null)
-            return this.wifiDevicePath;
+        var cached = this.wifiDevicePath;
+        if (cached != null)
+            return cached;
 
         var conn = await this.GetConnection(ct).ConfigureAwait(false);
         var devices = await conn
@@ -497,6 +592,42 @@ internal sealed class NmClient : IAsyncDisposable
 
 
     /// <summary>
+    /// Adds both watches on one connection and hands back that connection's disconnect, so the caller
+    /// knows when they are dead.
+    /// </summary>
+    public async Task<NmWatch> Watch(Action onChanged, CancellationToken ct = default)
+    {
+        var conn = await this.GetConnection(ct).ConfigureAwait(false);
+        var lost = WhenLost(conn);
+
+        var properties = await WatchPropertiesChanged(conn, onChanged).ConfigureAwait(false);
+        try
+        {
+            var owner = await this.WatchNetworkManagerRestart(conn, onChanged).ConfigureAwait(false);
+            return new NmWatch([properties, owner], lost);
+        }
+        catch
+        {
+            properties.Dispose();
+            throw;
+        }
+    }
+
+
+    static async Task<Exception?> WhenLost(DBusConnection conn)
+    {
+        try
+        {
+            return await conn.DisconnectedAsync().ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            return ex;
+        }
+    }
+
+
+    /// <summary>
     /// Watches every PropertiesChanged signal NetworkManager emits.
     /// </summary>
     /// <remarks>
@@ -504,9 +635,8 @@ internal sealed class NmClient : IAsyncDisposable
     /// IP4Config objects, and the IP4Config path itself changes on every new lease - so matching on
     /// a path would miss exactly the changes worth hearing about. The caller de-duplicates.
     /// </remarks>
-    public async Task<IDisposable> WatchPropertiesChanged(Action onChanged, CancellationToken ct = default)
+    static async Task<IDisposable> WatchPropertiesChanged(DBusConnection conn, Action onChanged)
     {
-        var conn = await this.GetConnection(ct).ConfigureAwait(false);
         var rule = new MatchRule
         {
             Type = MessageType.Signal,
@@ -537,6 +667,49 @@ internal sealed class NmClient : IAsyncDisposable
             emitOnCapturedContext: false,
             ObserverFlags.None,
             onChanged
+        ).ConfigureAwait(false);
+    }
+
+
+    /// <summary>
+    /// Watches the bus for NetworkManager's name changing hands. A restarted daemon keeps the bus
+    /// connection alive but renumbers every object, so the cached device path is dropped and the
+    /// network re-read.
+    /// </summary>
+    async Task<IDisposable> WatchNetworkManagerRestart(DBusConnection conn, Action onChanged)
+    {
+        var rule = new MatchRule
+        {
+            Type = MessageType.Signal,
+            Sender = "org.freedesktop.DBus",
+            Path = "/org/freedesktop/DBus",
+            Interface = "org.freedesktop.DBus",
+            Member = "NameOwnerChanged",
+            Arg0 = NmConstants.Service
+        };
+
+        return await conn.AddMatchAsync(
+            rule,
+            static (Message msg, object? _) => msg,
+            static (MessageNotification n) =>
+            {
+                if (n.IsCompletion)
+                    return;
+
+                try
+                {
+                    var (client, callback) = ((NmClient, Action))n.State!;
+                    client.ForgetDevice();
+                    callback.Invoke();
+                }
+                catch
+                {
+                    // never let a subscriber's failure take the shared connection down
+                }
+            },
+            emitOnCapturedContext: false,
+            ObserverFlags.None,
+            (this, onChanged)
         ).ConfigureAwait(false);
     }
 

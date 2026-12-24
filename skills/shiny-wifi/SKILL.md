@@ -255,8 +255,12 @@ catch (WifiConnectionException ex)
 }
 ```
 
-`Connect` returns only once an address has been assigned, not when association completes - a
-`WifiNetworkInfo` with no IP on it is useless to the caller. On iOS, where `ApplyConfiguration` can
+`Connect` returns only once the device is on the requested SSID with an address assigned, not when
+association completes - a `WifiNetworkInfo` with no IP on it is useless to the caller, and the old
+network keeps its address while a switch is in flight, so an address alone is not proof of the join.
+Where the platform withholds the SSID (no location permission) only the address can be checked.
+Windows' `Connect(id)` joins by profile name, which may differ from the SSID, so it waits for an
+address only. On iOS, where `ApplyConfiguration` can
 report success without joining (a wrong passphrase, typically), `Connect` also waits for the current
 network to name the requested SSID and throws `WifiConnectionException` if the device stays on another
 one - this check needs location access (`RequestAccess`), without which the SSID cannot be read.
@@ -401,7 +405,9 @@ if (wifi.Capabilities.HasFlag(WifiCapabilities.HotspotClients))
 ```
 
 - **The session is the hotspot's lifetime.** Disposing it (or calling `Stop`) brings the access
-  point down. Android in particular tears its reservation down when the owning process exits.
+  point down. Android in particular tears its reservation down when the owning process exits. On
+  Linux a `Stop` that NetworkManager refuses throws `WifiException` and the session stays running
+  (call it again); an access point that already went down counts as stopped. Disposing never throws.
 - **`HotspotCustomConfiguration`** tells you whether the SSID/passphrase you passed were honoured.
   Windows and Linux honour them; Android does not.
 - **`GetClients()` is a snapshot, not a subscription** - poll it for a live count. A client appears
@@ -468,6 +474,9 @@ OS, but *not* on a systemd-networkd or netplan-only server. Reading and scanning
 Connecting, disconnecting, hotspot and radio toggling go through polkit: interactive on a desktop,
 and in a headless session needing rules for
 `org.freedesktop.NetworkManager.network-control` and `…enable-disable-wifi`.
+`Disconnect` always deactivates whatever the device has active now, not the connection the last
+`Connect` made. `Changed` survives a NetworkManager or D-Bus restart: the watch is re-added with
+backoff and the network re-read, and bursts of NetworkManager signals are gathered into one re-read.
 
 ## Exceptions
 

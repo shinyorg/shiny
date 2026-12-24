@@ -43,6 +43,15 @@ sealed class MdnsBrowseSession(
     /// </summary>
     static readonly TimeSpan maxQueryInterval = TimeSpan.FromSeconds(60);
 
+    /// <summary>
+    /// The most instances one browse tracks. Anything on the link can answer into the group, so
+    /// without a ceiling a flood of PTRs (or a very busy network) grows the cache without bound.
+    /// </summary>
+    internal const int MaxInstances = 1024;
+
+    /// <summary>The most addresses kept for one host - real hosts have a handful.</summary>
+    internal const int MaxAddressesPerHost = 32;
+
     readonly Lock sync = new();
     readonly Dictionary<DnsName, InstanceState> instances = new();
     readonly Dictionary<DnsName, CachedRecord<SrvRecord>> srvRecords = new();
@@ -172,15 +181,27 @@ sealed class MdnsBrowseSession(
     }
 
 
-    internal void OnMessageReceived(DnsMessage message, IPEndPoint from)
+    internal void OnMessageReceived(DnsMessage message, IPEndPoint from, int interfaceIndex = 0)
     {
         lock (this.sync)
         {
             var now = this.clock.GetUtcNow();
-            foreach (var record in message.CacheableRecords)
-                this.Apply(record, now);
+            var touched = new HashSet<DnsName>();
 
-            this.Emit(now);
+            // PTR, then SRV/TXT, then addresses: a record is only kept when it belongs to something
+            // already tracked, and one packet usually carries the whole chain in any order
+            var records = message.CacheableRecords.ToList();
+            foreach (var record in records.Where(x => x is PtrRecord))
+                this.Apply(record, now, touched);
+
+            foreach (var record in records.Where(x => x is SrvRecord or TxtRecord))
+                this.Apply(record, now, touched);
+
+            foreach (var record in records.Where(x => x is AddressRecord))
+                this.Apply(record, now, touched);
+
+            // only the instances this packet changed are rebuilt and compared
+            this.Emit(now, this.instances.Values.Where(x => touched.Contains(x.FullName)).ToList());
         }
     }
 
@@ -189,32 +210,47 @@ sealed class MdnsBrowseSession(
     internal ChannelReader<MdnsBrowseResult> Results => this.channel.Reader;
 
 
-    void Apply(DnsResourceRecord record, DateTimeOffset now)
+    void Apply(DnsResourceRecord record, DateTimeOffset now, HashSet<DnsName> touched)
     {
         switch (record)
         {
             case PtrRecord ptr when ptr.Name.Equals(this.typeName):
                 this.ApplyPtr(ptr, now);
+                touched.Add(ptr.Target);
                 break;
 
-            // only instances of the browsed type - every responder on the link answers into the same
-            // group, and caching everyone's records grows without bound on a busy network
-            case SrvRecord srv when this.IsInstanceName(srv.Name):
+            // only instances being tracked - every responder on the link answers into the same group,
+            // and caching everyone's records grows without bound on a busy network
+            case SrvRecord srv when this.instances.ContainsKey(srv.Name):
                 if (srv.IsGoodbye)
                     this.srvRecords.Remove(srv.Name);
                 else
                     this.srvRecords[srv.Name] = new CachedRecord<SrvRecord>(srv, now);
+
+                touched.Add(srv.Name);
                 break;
 
-            case TxtRecord txt when this.IsInstanceName(txt.Name):
+            case TxtRecord txt when this.instances.ContainsKey(txt.Name):
                 if (txt.IsGoodbye)
                     this.txtRecords.Remove(txt.Name);
                 else
                     this.txtRecords[txt.Name] = new CachedRecord<TxtRecord>(txt, now);
+
+                touched.Add(txt.Name);
                 break;
 
+            // only the hosts our instances' SRV records point at - not every A/AAAA on the link
             case AddressRecord address:
-                this.ApplyAddress(address, now);
+                var owners = this.srvRecords
+                    .Where(x => x.Value.Record.Target.Equals(address.Name))
+                    .Select(x => x.Key)
+                    .ToList();
+
+                if (owners.Count > 0)
+                {
+                    this.ApplyAddress(address, now);
+                    touched.UnionWith(owners);
+                }
                 break;
         }
     }
@@ -238,9 +274,15 @@ sealed class MdnsBrowseSession(
         if (!this.instances.TryGetValue(ptr.Target, out var state))
         {
             // the target must be "<instance label>.<the type we asked about>" - anything else is noise
-            if (ptr.Target.Count != this.typeName.Count + 1 || !ptr.Target.EndsWith(this.typeName))
+            if (!this.IsInstanceName(ptr.Target))
             {
                 logger.LogTrace("Ignoring PTR target {Target} that is not an instance of {Type}", ptr.Target, this.typeName);
+                return;
+            }
+
+            if (this.instances.Count >= MaxInstances)
+            {
+                logger.LogWarning("Ignoring {Target} - this browse already tracks {Max} instances of {Type}", ptr.Target, MaxInstances, this.typeName);
                 return;
             }
 
@@ -269,7 +311,7 @@ sealed class MdnsBrowseSession(
 
         if (record.IsGoodbye)
             addresses.Remove(record.Address);
-        else
+        else if (addresses.ContainsKey(record.Address) || addresses.Count < MaxAddressesPerHost)
             addresses[record.Address] = now + TimeSpan.FromSeconds(record.Ttl);
     }
 
@@ -287,11 +329,16 @@ sealed class MdnsBrowseSession(
         lock (this.sync)
         {
             var now = this.clock.GetUtcNow();
+            var touched = new HashSet<DnsName>();
 
-            foreach (var addresses in this.addressRecords.Values)
+            foreach (var (host, addresses) in this.addressRecords)
             {
-                foreach (var expired in addresses.Where(x => x.Value <= now).Select(x => x.Key).ToList())
-                    addresses.Remove(expired);
+                var expired = addresses.Where(x => x.Value <= now).Select(x => x.Key).ToList();
+                foreach (var address in expired)
+                    addresses.Remove(address);
+
+                if (expired.Count > 0)
+                    touched.UnionWith(this.srvRecords.Where(x => x.Value.Record.Target.Equals(host)).Select(x => x.Key));
             }
 
             foreach (var host in this.addressRecords.Where(x => x.Value.Count == 0).Select(x => x.Key).ToList())
@@ -312,40 +359,56 @@ sealed class MdnsBrowseSession(
             {
                 state.RequeryPending = config.ResolveServices;
                 state.HoldUntil = config.ResolveServices ? now + config.ResolveTimeout : DateTimeOffset.MinValue;
+                touched.Add(state.FullName);
             }
 
-            this.Emit(now);
+            // time alone can only move an instance that is still waiting on its resolve deadline or
+            // on a hold - the rest only change when a packet or an expiry touches them
+            var candidates = this.instances.Values
+                .Where(x => touched.Contains(x.FullName) || !x.Emitted || x.HoldUntil != DateTimeOffset.MinValue)
+                .ToList();
+
+            this.Emit(now, candidates);
         }
     }
 
 
     /// <summary>
-    /// Emits Found for every instance that is now resolved, or whose resolve deadline passed.
-    /// Callers must hold <see cref="sync"/>.
+    /// Emits Found for each of <paramref name="candidates"/> that is now resolved, or whose resolve
+    /// deadline passed. Callers must hold <see cref="sync"/>.
     /// </summary>
-    void Emit(DateTimeOffset now)
+    void Emit(DateTimeOffset now, IReadOnlyList<InstanceState> candidates)
     {
-        foreach (var state in this.instances.Values)
+        foreach (var state in candidates)
         {
-            var service = this.Build(state);
-            var complete = !config.ResolveServices || service.IsResolved;
+            var missing = !this.srvRecords.ContainsKey(state.FullName) || !this.txtRecords.ContainsKey(state.FullName);
 
             // an SRV/TXT that expired under a live PTR is being asked for again - keep what was
             // reported rather than flicker to a half-empty service, unless the answer never comes
-            var held = state.Emitted &&
-                       now < state.HoldUntil &&
-                       (!this.srvRecords.ContainsKey(state.FullName) || !this.txtRecords.ContainsKey(state.FullName));
-
-            if (!held && (complete || now >= state.ResolveDeadline))
+            var held = state.Emitted && now < state.HoldUntil && missing;
+            if (!held)
             {
-                var signature = Signature(service);
-                if (!state.Emitted || state.Signature != signature)
-                {
-                    state.Emitted = true;
-                    state.Signature = signature;
-                    this.Enqueue(new MdnsBrowseResult(MdnsBrowseStatus.Found, service));
-                }
+                // the hold is over (answered or timed out), so time no longer moves this instance
+                state.HoldUntil = DateTimeOffset.MinValue;
+                this.EmitIfChanged(now, state);
             }
+        }
+    }
+
+
+    void EmitIfChanged(DateTimeOffset now, InstanceState state)
+    {
+        var service = this.Build(state);
+        var complete = !config.ResolveServices || service.IsResolved;
+        if (!complete && now < state.ResolveDeadline)
+            return;
+
+        var signature = Signature(service);
+        if (!state.Emitted || state.Signature != signature)
+        {
+            state.Emitted = true;
+            state.Signature = signature;
+            this.Enqueue(new MdnsBrowseResult(MdnsBrowseStatus.Found, service));
         }
     }
 

@@ -24,6 +24,9 @@ sealed class ManagedPublication : IMdnsPublication
     /// <summary>PTR and TXT rarely change, so they get the long TTL.</summary>
     const uint SharedTtl = 4500;
 
+    /// <summary>RFC 6762 section 6.7 - a legacy unicast answer should not be cached for longer than this.</summary>
+    const uint LegacyTtl = 10;
+
     /// <summary>RFC 6762 section 8.1 - three probes, 250ms apart.</summary>
     const int ProbeCount = 3;
 
@@ -42,8 +45,12 @@ sealed class ManagedPublication : IMdnsPublication
     DnsName fullName;
     int disposed;
 
+    // set once probing won the name - before that nothing is ours to say goodbye to, and a goodbye
+    // for a name we lost would knock its real owner out of every cache on the link
+    volatile bool claimed;
 
-    ManagedPublication(
+
+    internal ManagedPublication(
         MdnsMulticastClient client,
         ILogger logger,
         IDisposable lease,
@@ -103,6 +110,7 @@ sealed class ManagedPublication : IMdnsPublication
         try
         {
             await publication.ClaimName(registration.InstanceName, serviceType, ct).ConfigureAwait(false);
+            publication.MarkClaimed();
             client.MessageReceived += publication.OnMessageReceived;
             await publication.Announce(ct).ConfigureAwait(false);
             return publication;
@@ -153,7 +161,7 @@ sealed class ManagedPublication : IMdnsPublication
         // ourselves. mDNS ignores the transaction id, so it is free to use as one.
         var probeId = (ushort)Random.Shared.Next(1, ushort.MaxValue);
 
-        void OnProbeReply(DnsMessage message, IPEndPoint from)
+        void OnProbeReply(DnsMessage message, IPEndPoint from, int interfaceIndex)
         {
             if (message.Id == probeId)
                 return;
@@ -202,12 +210,22 @@ sealed class ManagedPublication : IMdnsPublication
     }
 
 
+    /// <summary>The name is won: it is ours to answer for and to say goodbye to, and so are the host's address records.</summary>
+    internal void MarkClaimed()
+    {
+        this.claimed = true;
+        this.client.AddHostRecordUser();
+    }
+
+
     async Task Announce(CancellationToken ct)
     {
         // RFC 6762 section 8.3 - announce at least twice, a second apart
         for (var i = 0; i < 2; i++)
         {
-            await this.client.Send(this.BuildResponse(true, true, true, null), ct).ConfigureAwait(false);
+            await this.client
+                .SendPerInterface(index => this.BuildResponse(true, true, this.client.GetInterfaceAddresses(index), null), null, ct)
+                .ConfigureAwait(false);
 
             if (i == 0)
                 await Task.Delay(announceInterval, ct).ConfigureAwait(false);
@@ -215,7 +233,7 @@ sealed class ManagedPublication : IMdnsPublication
     }
 
 
-    void OnMessageReceived(DnsMessage message, IPEndPoint from)
+    void OnMessageReceived(DnsMessage message, IPEndPoint from, int interfaceIndex)
     {
         if (message.IsResponse || Volatile.Read(ref this.disposed) == 1)
             return;
@@ -237,11 +255,11 @@ sealed class ManagedPublication : IMdnsPublication
         // datagram for a reused port to exactly one of those sockets - which may not be the
         // prober's. Defending a name by multicast reaches every prober, which is also what
         // RFC 6762 section 8.2 wants when a unique record is contested.
-        _ = this.Respond(wantsType, wantsInstance, wantsHost);
+        _ = this.Respond(message, from, interfaceIndex, wantsType, wantsInstance, wantsHost);
     }
 
 
-    async Task Respond(bool includePtr, bool includeInstance, bool includeHost)
+    async Task Respond(DnsMessage query, IPEndPoint from, int interfaceIndex, bool includePtr, bool includeInstance, bool includeHost)
     {
         try
         {
@@ -257,8 +275,24 @@ sealed class ManagedPublication : IMdnsPublication
             if (Volatile.Read(ref this.disposed) == 1)
                 return;
 
-            var response = this.BuildResponse(includePtr, includeInstance, includeHost, null);
-            await this.client.Send(response).ConfigureAwait(false);
+            if (IsLegacyQuery(from))
+            {
+                // RFC 6762 section 6.7 - a query from a port other than 5353 is a plain DNS resolver
+                // (dig, nslookup, an embedded stack) that only listens on its own socket, so the
+                // multicast answer never reaches it
+                var legacy = this.BuildLegacyResponse(query, includePtr, includeInstance, includeHost, this.client.GetInterfaceAddresses(interfaceIndex));
+                await this.client.Send(legacy, from).ConfigureAwait(false);
+                return;
+            }
+
+            // RFC 6762 sections 6 and 15 - answer on the link the query came from, with that link's
+            // addresses; with the interface unknown, every link gets its own
+            await this.client
+                .SendPerInterface(
+                    index => this.BuildResponse(includePtr, includeInstance, this.client.GetInterfaceAddresses(index), null),
+                    interfaceIndex == 0 ? null : interfaceIndex
+                )
+                .ConfigureAwait(false);
         }
         catch (Exception ex)
         {
@@ -267,25 +301,90 @@ sealed class ManagedPublication : IMdnsPublication
     }
 
 
-    DnsMessage BuildResponse(bool includePtr, bool includeInstance, bool includeHost, uint? ttlOverride)
+    /// <summary>A querier on a port other than 5353 is a legacy resolver that needs a unicast answer.</summary>
+    internal static bool IsLegacyQuery(IPEndPoint from) => from.Port != MdnsConstants.Port;
+
+
+    /// <summary>
+    /// The answer for the records asked about. Any question at all (type, instance or host) carries
+    /// the host's addresses, so the querier can connect without another round trip.
+    /// </summary>
+    internal DnsMessage BuildResponse(bool includePtr, bool includeInstance, IReadOnlyList<IPAddress> addresses, uint? ttlOverride)
     {
         var response = DnsMessage.CreateResponse();
+        foreach (var record in this.BuildRecords(includePtr, includeInstance, addresses, ttlOverride, false))
+            response.Answers.Add(record);
+
+        return response;
+    }
+
+
+    /// <summary>
+    /// RFC 6762 section 6.7 - a conventional unicast DNS answer: the query id and question repeated,
+    /// no cache flush bit, and a TTL of at most ten seconds.
+    /// </summary>
+    internal DnsMessage BuildLegacyResponse(DnsMessage query, bool includePtr, bool includeInstance, bool includeHost, IReadOnlyList<IPAddress> addresses)
+    {
+        var response = new DnsMessage { Id = query.Id, Flags = DnsMessage.CreateResponse().Flags };
+        foreach (var question in query.Questions)
+        {
+            response.Questions.Add(new DnsQuestion
+            {
+                Name = question.Name,
+                Type = question.Type,
+                Class = question.Class
+            });
+        }
+
+        var records = includePtr || includeInstance || includeHost
+            ? this.BuildRecords(includePtr, includeInstance, addresses, null, true)
+            : [];
+
+        // a conventional resolver expects the answer section to answer the question - the rest
+        // (the SRV, TXT and addresses behind a PTR) is additional data
+        foreach (var record in records)
+        {
+            var answers = query.Questions.Any(q => q.Name.Equals(record.Name) && (q.Type == record.Type || q.Type == DnsRecordType.ANY));
+            (answers ? response.Answers : response.Additionals).Add(record);
+        }
+        return response;
+    }
+
+
+    /// <summary>
+    /// The goodbye - the same records with a zero TTL (RFC 6762 section 10.1). Null when probing never
+    /// won the name, so there is nothing of ours to withdraw. The host's address records are shared by
+    /// every publication on this client and only withdrawn by the last one.
+    /// </summary>
+    internal DnsMessage? BuildGoodbye(bool lastHostUser, IReadOnlyList<IPAddress> addresses)
+        => this.claimed
+            ? this.BuildResponse(true, true, lastHostUser ? addresses : [], 0)
+            : null;
+
+
+    List<DnsResourceRecord> BuildRecords(bool includePtr, bool includeInstance, IReadOnlyList<IPAddress> addresses, uint? ttlOverride, bool legacy)
+    {
+        uint Ttl(uint normal)
+        {
+            var ttl = ttlOverride ?? normal;
+            return legacy ? Math.Min(ttl, LegacyTtl) : ttl;
+        }
+
+        // legacy resolvers do not know the cache flush bit and would read it as part of the class
+        var unique = !legacy;
+        var records = new List<DnsResourceRecord>();
 
         if (includePtr)
-            response.Answers.Add(this.BuildPtr(ttlOverride ?? SharedTtl));
+            records.Add(this.BuildPtr(Ttl(SharedTtl)));
 
         if (includePtr || includeInstance)
         {
-            response.Answers.Add(this.BuildSrv(ttlOverride ?? HostTtl));
-            response.Answers.Add(this.BuildTxt(ttlOverride ?? SharedTtl));
+            records.Add(this.BuildSrv(Ttl(HostTtl), unique));
+            records.Add(this.BuildTxt(Ttl(SharedTtl), unique));
         }
 
-        if (includePtr || includeInstance || includeHost)
-        {
-            foreach (var record in this.BuildAddresses(ttlOverride ?? HostTtl))
-                response.Answers.Add(record);
-        }
-        return response;
+        records.AddRange(this.BuildAddresses(addresses, Ttl(HostTtl), unique));
+        return records;
     }
 
 
@@ -299,34 +398,33 @@ sealed class ManagedPublication : IMdnsPublication
     };
 
 
-    SrvRecord BuildSrv(uint ttl) => new()
+    SrvRecord BuildSrv(uint ttl, bool cacheFlush = true) => new()
     {
         Name = this.fullName,
         Ttl = ttl,
-        CacheFlush = true,
+        CacheFlush = cacheFlush,
         Port = (ushort)this.Port,
         Target = this.hostName
     };
 
 
-    TxtRecord BuildTxt(uint ttl) => new()
+    TxtRecord BuildTxt(uint ttl, bool cacheFlush = true) => new()
     {
         Name = this.fullName,
         Ttl = ttl,
-        CacheFlush = true,
+        CacheFlush = cacheFlush,
         Data = this.txtData
     };
 
 
-    IEnumerable<AddressRecord> BuildAddresses(uint ttl)
-        => this.client
-            .LocalAddresses
+    IEnumerable<AddressRecord> BuildAddresses(IReadOnlyList<IPAddress> addresses, uint ttl, bool cacheFlush)
+        => addresses
             .Where(x => x.AddressFamily is AddressFamily.InterNetwork or AddressFamily.InterNetworkV6)
             .Select(x => new AddressRecord
             {
                 Name = this.hostName,
                 Ttl = ttl,
-                CacheFlush = true,
+                CacheFlush = cacheFlush,
                 Address = x
             });
 
@@ -339,11 +437,17 @@ sealed class ManagedPublication : IMdnsPublication
         this.client.MessageReceived -= this.OnMessageReceived;
         try
         {
-            // RFC 6762 section 10.1 - a goodbye is the same records with a zero TTL, sent twice
-            var goodbye = this.BuildResponse(true, true, true, 0);
-            await this.client.Send(goodbye, CancellationToken.None).ConfigureAwait(false);
-            await Task.Delay(probeInterval).ConfigureAwait(false);
-            await this.client.Send(goodbye, CancellationToken.None).ConfigureAwait(false);
+            if (this.claimed)
+            {
+                // decided once, so both copies of the goodbye agree
+                var lastHostUser = this.client.ReleaseHostRecordUser();
+                DnsMessage Goodbye(int index) => this.BuildGoodbye(lastHostUser, this.client.GetInterfaceAddresses(index))!;
+
+                // RFC 6762 section 10.1 - a goodbye is sent twice
+                await this.client.SendPerInterface(Goodbye, null, CancellationToken.None).ConfigureAwait(false);
+                await Task.Delay(probeInterval).ConfigureAwait(false);
+                await this.client.SendPerInterface(Goodbye, null, CancellationToken.None).ConfigureAwait(false);
+            }
         }
         catch (Exception ex)
         {

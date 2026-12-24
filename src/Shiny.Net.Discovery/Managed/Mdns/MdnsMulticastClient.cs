@@ -46,14 +46,50 @@ sealed class MdnsMulticastClient : IDisposable
     }
 
 
+    readonly Lock hostLock = new();
+    int hostRecordUsers;
+
+
     /// <summary>
-    /// Raised for every well-formed packet received. Handlers must not throw.
+    /// Raised for every well-formed packet received, with the index of the interface it arrived on
+    /// (0 when the platform did not say). Handlers must not throw.
     /// </summary>
-    public event Action<DnsMessage, IPEndPoint>? MessageReceived;
+    public event Action<DnsMessage, IPEndPoint, int>? MessageReceived;
 
 
     /// <inheritdoc cref="MulticastSocketSet.LocalAddresses"/>
     public IReadOnlyList<IPAddress> LocalAddresses => this.sockets.LocalAddresses;
+
+
+    /// <inheritdoc cref="MulticastSocketSet.GetInterfaceAddresses"/>
+    public IReadOnlyList<IPAddress> GetInterfaceAddresses(int interfaceIndex) => this.sockets.GetInterfaceAddresses(interfaceIndex);
+
+
+    /// <summary>
+    /// Counts a publication in as a user of the host name's address records. Every publication on
+    /// this client shares them, so only the last one out may send their goodbye.
+    /// </summary>
+    public void AddHostRecordUser()
+    {
+        lock (this.hostLock)
+            this.hostRecordUsers++;
+    }
+
+
+    /// <summary>
+    /// Counts a publication out of the host name's address records. True when it was the last user,
+    /// so the addresses are no longer advertised by anyone and may be said goodbye to.
+    /// </summary>
+    public bool ReleaseHostRecordUser()
+    {
+        lock (this.hostLock)
+        {
+            if (this.hostRecordUsers > 0)
+                this.hostRecordUsers--;
+
+            return this.hostRecordUsers == 0;
+        }
+    }
 
 
     /// <inheritdoc cref="MulticastSocketSet.Acquire"/>
@@ -81,6 +117,30 @@ sealed class MdnsMulticastClient : IDisposable
     }
 
 
+    /// <summary>
+    /// Multicasts a message built per interface - each carries that interface's own addresses
+    /// (RFC 6762 section 15). With <paramref name="interfaceIndex"/> set, only that interface is
+    /// sent on; null means every joined interface.
+    /// </summary>
+    public Task SendPerInterface(Func<int, DnsMessage> build, int? interfaceIndex, CancellationToken ct = default)
+    {
+        var built = new Dictionary<int, byte[]>();
+        return this.sockets.SendMulticastPerInterface(
+            (index, _) =>
+            {
+                if (!built.TryGetValue(index, out var payload))
+                {
+                    payload = build(index).ToArray();
+                    built[index] = payload;
+                }
+                return payload;
+            },
+            interfaceIndex,
+            ct
+        );
+    }
+
+
     void OnDatagramReceived(MulticastDatagram datagram)
     {
         DnsMessage message;
@@ -96,7 +156,7 @@ sealed class MdnsMulticastClient : IDisposable
 
         try
         {
-            this.MessageReceived?.Invoke(message, datagram.Source);
+            this.MessageReceived?.Invoke(message, datagram.Source, datagram.InterfaceIndex);
         }
         catch (Exception ex)
         {

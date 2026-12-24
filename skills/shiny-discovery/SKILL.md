@@ -336,7 +336,12 @@ await using var publication = await mdns.Publish(
 Console.WriteLine($"advertising as {publication.InstanceName}");
 ```
 
-Disposing the publication sends a goodbye packet and stops advertising.
+Disposing the publication sends a goodbye packet and stops advertising. With the managed responder
+(Windows, Linux, macOS console, server) a publish that failed or was cancelled before it won its name
+sends no goodbye (the name may belong to someone else), and the host's address records - shared by
+every publication from the same manager - are only withdrawn by the last one disposed. Answers carry
+the addresses of the interface the query arrived on (RFC 6762 section 15), and a query from a port
+other than 5353 (`dig`, a plain DNS resolver) gets a unicast legacy answer (section 6.7).
 
 ### Resolving a known instance
 
@@ -357,9 +362,9 @@ Returns `null` when the instance did not answer within the timeout.
 | `InstanceName`  | Human readable, unescaped; may contain spaces, dots, and UTF8              |
 | `ServiceType`   | eg `_http._tcp`                                                           |
 | `Domain`        | Almost always `local`                                                     |
-| `HostName`      | SRV target, eg `printer.local`; null when unresolved                       |
+| `HostName`      | SRV target, eg `printer.local`; null when unresolved. Android's NSD does not expose the SRV target, so it is the address literal there |
 | `Port`          | 0 when unresolved                                                          |
-| `Addresses`     | `IReadOnlyList<IPAddress>`; often both IPv4 and IPv6                       |
+| `Addresses`     | `IReadOnlyList<IPAddress>`; often both IPv4 and IPv6. Link-local IPv6 carries its scope id (`fe80::1%4`) |
 | `TxtRecords`    | Case-insensitive key/value map; empty when there are none                   |
 | `FullName`      | `"Allan's Laptop._myapp._tcp.local"` — use this as the dictionary key       |
 | `IsResolved`    | `Port > 0 && Addresses.Count > 0`                                          |

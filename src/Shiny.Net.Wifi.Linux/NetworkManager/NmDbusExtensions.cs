@@ -189,8 +189,11 @@ internal static class NmDbusExtensions
     /// <remarks>
     /// There is no VariantValue factory for a nested dictionary, so the two levels are written with
     /// the low-level dictionary primitives rather than <c>WriteDictionary</c>.
+    /// <para>By <c>ref</c>: <see cref="MessageWriter"/> is a ref struct, and writing through a copy
+    /// leaves the caller's offset behind, so everything written after this is misaligned (CLAUDE.md,
+    /// D-Bus rule 1).</para>
     /// </remarks>
-    public static void WriteConnectionSettings(this MessageWriter writer, NmConnectionSettings settings)
+    public static void WriteConnectionSettings(this ref MessageWriter writer, NmConnectionSettings settings)
     {
         var outer = writer.WriteDictionaryStart();
         foreach (var group in settings.Groups)
