@@ -9,7 +9,7 @@ namespace Shiny.Locations;
 [BroadcastReceiver(
     Name = MotionActivityManager.ReceiverName,
     Enabled = true,
-    Exported = true
+    Exported = false
 )]
 public class MotionActivityBroadcastReceiver : ShinyBroadcastReceiver
 {

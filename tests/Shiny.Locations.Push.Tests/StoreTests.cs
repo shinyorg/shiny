@@ -74,6 +74,50 @@ public class StoreTests : IDisposable
 
 
     [Fact]
+    public void AppendAfterATornLineKeepsTheRecord()
+    {
+        // an append cut short (no trailing newline) must not glue the next record onto it
+        var store = new LocationQueryStore(this.dir, 50);
+        store.Enqueue(Record("before", 1), LocationPushPlatform.Android);
+        File.AppendAllText(Path.Combine(this.dir, "queue.jsonl"), "{\"queryId\":\"torn\",\"replyU");
+        store.Enqueue(Record("after", 2), LocationPushPlatform.Android);
+
+        Assert.Equal(["before", "after"], store.Drain(LocationPushPlatform.Android).Select(x => x.Query.QueryId));
+    }
+
+
+    [Fact]
+    public void DrainWaitsForTheQueueLock()
+    {
+        var store = new LocationQueryStore(this.dir, 50);
+        store.Enqueue(Record("a", 1), LocationPushPlatform.Android);
+
+        // the extension holding the lock (a separate open of queue.lock behaves the same as another process)
+        var held = store.LockQueue();
+        var drain = Task.Run(() => store.Drain(LocationPushPlatform.Android));
+        Thread.Sleep(300);
+        Assert.False(drain.IsCompleted);
+
+        held.Dispose();
+        Assert.True(drain.Wait(TimeSpan.FromSeconds(5)));
+        Assert.Equal(["a"], drain.Result.Select(x => x.Query.QueryId));
+    }
+
+
+    [Fact]
+    public void DrainGivesUpOnAStuckLock_AndLosesNothing()
+    {
+        var store = new LocationQueryStore(this.dir, 50);
+        store.Enqueue(Record("a", 1), LocationPushPlatform.Android);
+
+        using (store.LockQueue())
+            Assert.ThrowsAny<IOException>(() => store.Drain(LocationPushPlatform.Android));
+
+        Assert.Equal(["a"], store.Drain(LocationPushPlatform.Android).Select(x => x.Query.QueryId));
+    }
+
+
+    [Fact]
     public void NothingQueuedIsEmpty()
     {
         var store = new LocationQueryStore(Path.Combine(this.dir, "missing"), 50);

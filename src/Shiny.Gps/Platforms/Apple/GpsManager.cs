@@ -297,8 +297,7 @@ public class GpsManager(
                     if (update.Location == null || this.updater == null)
                         return;
 
-                    var epochTimestamp = Convert.ToInt64(update.Location.Timestamp.SecondsSince1970);
-                    var timestamp = DateTimeOffset.FromUnixTimeSeconds(epochTimestamp);
+                    var timestamp = update.Location.Timestamp.ToTimestamp();
 
                     // update.Location.Floor.Level
                     var reading = new GpsReading(
@@ -306,7 +305,7 @@ public class GpsManager(
                         update.Location.HorizontalAccuracy,
                         timestamp,
                         update.Location.Course,
-                        update.Location.VerticalAccuracy,
+                        update.Location.CourseAccuracy,
                         update.Location.Altitude,
                         update.Location.Speed,
                         update.Location.SpeedAccuracy,

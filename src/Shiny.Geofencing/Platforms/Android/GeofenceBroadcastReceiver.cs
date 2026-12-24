@@ -9,7 +9,7 @@ namespace Shiny.Locations;
 [BroadcastReceiver(
     Name = GeofenceManager.ReceiverName,
     Enabled = true,
-    Exported = true
+    Exported = false
 )]
 public class GeofenceBroadcastReceiver : ShinyBroadcastReceiver
 {

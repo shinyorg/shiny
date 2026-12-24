@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 
 namespace Shiny.Locations.Infrastructure;
 
@@ -74,22 +75,26 @@ internal sealed class VisitDetector
     /// Feeds one reading. Readings must come oldest first; a reading no newer than the last one processed is
     /// ignored.
     /// </summary>
-    /// <returns>An arrival or a departure, or null when this reading changes nothing worth reporting.</returns>
-    public LocationVisit? Process(GpsReading reading)
+    /// <returns>
+    /// The arrivals and departures this reading causes, oldest first - usually none or one, but a departure can be
+    /// followed by the arrival at the new place when <see cref="VisitOptions.DwellTime"/> is zero.
+    /// </returns>
+    public IReadOnlyList<LocationVisit> Process(GpsReading reading)
     {
         var accuracy = NormalizeAccuracy(reading.PositionAccuracy);
         var usable = accuracy <= this.options.MaxAccuracyMeters &&
                      (this.State.LastProcessed is not { } last || reading.Timestamp > last);
 
-        LocationVisit? result = null;
+        var results = new List<LocationVisit>(2);
         if (usable)
         {
             this.State.LastProcessed = reading.Timestamp;
-            result = this.State.HasCandidate
-                ? this.ProcessAgainstCandidate(reading, accuracy)
-                : this.StartCandidate(reading, accuracy);
+            if (this.State.HasCandidate)
+                this.ProcessAgainstCandidate(reading, accuracy, results);
+            else
+                this.StartCandidate(reading, accuracy, results);
         }
-        return result;
+        return results;
     }
 
 
@@ -97,48 +102,50 @@ internal sealed class VisitDetector
     public void Reset() => this.State = new VisitDetectorState();
 
 
-    LocationVisit? ProcessAgainstCandidate(GpsReading reading, double accuracy)
+    void ProcessAgainstCandidate(GpsReading reading, double accuracy, List<LocationVisit> results)
     {
         var center = new Position(this.State.Latitude, this.State.Longitude);
         var distance = center.GetDistanceTo(reading.Position).TotalMeters;
 
         if (distance <= this.options.DwellRadiusMeters)
-            return this.Absorb(reading, accuracy);
-
-        if (!this.State.Arrived)
-            return this.StartCandidate(reading, accuracy);
-
-        // arrived: only a reading that cannot be inside ends the visit
-        var certainlyOutside = distance - accuracy > this.options.DwellRadiusMeters;
-        if (!certainlyOutside)
-            return null;
-
-        var departure = this.CreateVisit(this.State.LastSeen);
-        this.StartCandidate(reading, accuracy);
-        return departure;
+        {
+            this.Absorb(reading, accuracy, results);
+        }
+        else if (!this.State.Arrived)
+        {
+            this.StartCandidate(reading, accuracy, results);
+        }
+        else if (distance - accuracy > this.options.DwellRadiusMeters)
+        {
+            // arrived: only a reading that cannot be inside ends the visit - the departure comes first, then
+            // (with a zero dwell time) the arrival at the new place
+            results.Add(this.CreateVisit(this.State.LastSeen));
+            this.StartCandidate(reading, accuracy, results);
+        }
     }
 
 
-    LocationVisit? Absorb(GpsReading reading, double accuracy)
+    void Absorb(GpsReading reading, double accuracy, List<LocationVisit> results)
     {
         var s = this.State;
         s.Samples++;
         s.Latitude += (reading.Position.Latitude - s.Latitude) / s.Samples;
-        s.Longitude += (reading.Position.Longitude - s.Longitude) / s.Samples;
+
+        // averaged as the shortest signed difference, so readings either side of the antimeridian (179.99 and
+        // -179.99) average to 180 rather than 0
+        s.Longitude = NormalizeLongitude(s.Longitude + LongitudeDelta(s.Longitude, reading.Position.Longitude) / s.Samples);
         s.AccuracySum += accuracy;
         s.LastSeen = reading.Timestamp;
 
-        LocationVisit? arrival = null;
         if (!s.Arrived && s.LastSeen - s.FirstSeen >= this.options.DwellTime)
         {
             s.Arrived = true;
-            arrival = this.CreateVisit(null);
+            results.Add(this.CreateVisit(null));
         }
-        return arrival;
     }
 
 
-    LocationVisit? StartCandidate(GpsReading reading, double accuracy)
+    void StartCandidate(GpsReading reading, double accuracy, List<LocationVisit> results)
     {
         var lastProcessed = this.State.LastProcessed;
         this.State = new VisitDetectorState
@@ -154,13 +161,35 @@ internal sealed class VisitDetector
         };
 
         // a zero dwell time arrives on the first reading
-        LocationVisit? arrival = null;
         if (this.options.DwellTime <= TimeSpan.Zero)
         {
             this.State.Arrived = true;
-            arrival = this.CreateVisit(null);
+            results.Add(this.CreateVisit(null));
         }
-        return arrival;
+    }
+
+
+    // the signed difference to - from, in (-180, 180]
+    static double LongitudeDelta(double from, double to)
+    {
+        var delta = (to - from) % 360;
+        if (delta > 180)
+            delta -= 360;
+        else if (delta <= -180)
+            delta += 360;
+
+        return delta;
+    }
+
+
+    // into [-180, 180)
+    static double NormalizeLongitude(double longitude)
+    {
+        var lon = (longitude + 180) % 360;
+        if (lon < 0)
+            lon += 360;
+
+        return lon - 180;
     }
 
 

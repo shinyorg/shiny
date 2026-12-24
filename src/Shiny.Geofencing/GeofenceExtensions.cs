@@ -11,7 +11,8 @@ namespace Shiny.Locations;
 public static class GeofenceExtensions
 {
     /// <summary>
-    /// Tries to create the geofence region if the identifier does not already exist - returns true if it exists
+    /// Tries to create the geofence region if the identifier does not already exist - returns true if it exists.
+    /// Identifiers are case-sensitive, as they are everywhere else in the geofence manager
     /// </summary>
     /// <param name="geofenceManager">The geofence manager abstraction</param>
     /// <param name="region">The geofence region</param>
@@ -25,7 +26,7 @@ public static class GeofenceExtensions
     {
         var exists = geofenceManager
             .GetMonitorRegions()
-            .Any(x => x.Identifier.Equals(region.Identifier, StringComparison.InvariantCultureIgnoreCase));
+            .Any(x => x.Identifier.Equals(region.Identifier, StringComparison.Ordinal));
 
         if (exists)
         {

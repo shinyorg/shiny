@@ -33,8 +33,7 @@ public class VisitDetectorTests
 
     static List<LocationVisit> Feed(VisitDetector detector, IEnumerable<GpsReading> readings)
         => readings
-            .Select(detector.Process)
-            .OfType<LocationVisit>()
+            .SelectMany(detector.Process)
             .ToList();
 
 
@@ -115,8 +114,8 @@ public class VisitDetectorTests
         Feed(detector, Enumerable.Range(0, 10).Select(i => R(Home, i)));
 
         // 150 m away with 80 m accuracy - could still be inside a 100 m radius
-        Assert.Null(detector.Process(R(North(Home, 150), 11, accuracy: 80)));
-        Assert.Null(detector.Process(R(Home, 12)));
+        Assert.Empty(detector.Process(R(North(Home, 150), 11, accuracy: 80)));
+        Assert.Empty(detector.Process(R(Home, 12)));
         Assert.True(detector.State.Arrived);
     }
 
@@ -127,8 +126,7 @@ public class VisitDetectorTests
         var detector = new VisitDetector(Options());
         Feed(detector, Enumerable.Range(0, 10).Select(i => R(Home, i)));
 
-        var departure = detector.Process(R(North(Home, 150), 11, accuracy: 10));
-        Assert.NotNull(departure);
+        var departure = Assert.Single(detector.Process(R(North(Home, 150), 11, accuracy: 10)));
         Assert.True(departure.IsDeparture);
         Assert.Equal(T0.AddMinutes(9), departure.Departure);
     }
@@ -153,7 +151,7 @@ public class VisitDetectorTests
         Feed(detector, Enumerable.Range(0, 10).Select(i => R(Home, i)));
 
         // a cell-tower fix 2 km off with 1.5 km accuracy must not end the visit
-        Assert.Null(detector.Process(R(North(Home, 2000), 11, accuracy: 1500)));
+        Assert.Empty(detector.Process(R(North(Home, 2000), 11, accuracy: 1500)));
         Assert.True(detector.State.Arrived);
         Assert.Equal(T0.AddMinutes(9), detector.State.LastSeen);
     }
@@ -167,8 +165,8 @@ public class VisitDetectorTests
         Assert.True(detector.State.Arrived);
 
         // an older reading far away (a late batch) must not end the visit
-        Assert.Null(detector.Process(R(Work, 3)));
-        Assert.Null(detector.Process(R(Work, 6)));
+        Assert.Empty(detector.Process(R(Work, 3)));
+        Assert.Empty(detector.Process(R(Work, 6)));
         Assert.True(detector.State.Arrived);
     }
 
@@ -213,8 +211,7 @@ public class VisitDetectorTests
         var json = JsonSerializer.Serialize(detector.State);
         var restored = new VisitDetector(Options(), JsonSerializer.Deserialize<VisitDetectorState>(json));
 
-        var departure = restored.Process(R(Work, 20));
-        Assert.NotNull(departure);
+        var departure = Assert.Single(restored.Process(R(Work, 20)));
         Assert.Equal(T0, departure.Arrival);
         Assert.Equal(T0.AddMinutes(9), departure.Departure);
     }
@@ -229,7 +226,50 @@ public class VisitDetectorTests
 
         Assert.False(detector.State.HasCandidate);
         Assert.Null(detector.State.LastProcessed);
-        Assert.Null(detector.Process(R(Work, 1))); // an "older" reading is accepted again after a reset
+        Assert.Empty(detector.Process(R(Work, 1))); // an "older" reading is accepted again after a reset
+    }
+
+
+    [Fact]
+    public void ZeroDwellTime_ReportsDepartureThenArrivalAtTheNewPlace()
+    {
+        var detector = new VisitDetector(Options(dwellMinutes: 0));
+
+        var first = Assert.Single(detector.Process(R(Home, 0)));
+        Assert.False(first.IsDeparture);
+        Assert.Empty(detector.Process(R(Home, 5)));
+
+        // leaving Home for Work in one reading: the departure from Home, then the arrival at Work
+        var visits = detector.Process(R(Work, 10, accuracy: 10));
+        Assert.Equal(2, visits.Count);
+        Assert.True(visits[0].IsDeparture);
+        Assert.Equal(T0, visits[0].Arrival);
+        Assert.Equal(T0.AddMinutes(5), visits[0].Departure);
+        Assert.False(visits[1].IsDeparture);
+        Assert.Equal(T0.AddMinutes(10), visits[1].Arrival);
+        Assert.True(visits[1].Position.GetDistanceTo(Work).TotalMeters < 1);
+
+        // and Work's departure later pairs with that arrival
+        var departure = Assert.Single(detector.Process(R(Home, 20, accuracy: 10)), x => x.IsDeparture);
+        Assert.Equal(T0.AddMinutes(10), departure.Arrival);
+    }
+
+
+    [Fact]
+    public void CandidateAcrossTheAntimeridian_StaysOneVisit()
+    {
+        // ~22 m either side of 180 degrees at the equator
+        var east = new Position(0, 179.9998);
+        var west = new Position(0, -179.9998);
+        var detector = new VisitDetector(Options());
+
+        var visits = Feed(detector, Enumerable.Range(0, 12).Select(i => R(i % 2 == 0 ? east : west, i)));
+
+        var arrival = Assert.Single(visits);
+        Assert.False(arrival.IsDeparture);
+        Assert.True(Math.Abs(arrival.Position.Longitude) > 179.99, $"center longitude {arrival.Position.Longitude}");
+        Assert.True(arrival.Position.GetDistanceTo(east).TotalMeters < 50);
+        Assert.Equal(12, detector.State.Samples);
     }
 }
 

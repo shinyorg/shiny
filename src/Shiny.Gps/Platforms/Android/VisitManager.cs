@@ -182,10 +182,7 @@ public class VisitManager : IVisitManager, IShinyStartupTask
             // a late batch after Stop still arrives - drop it
             if (this.IsStarted)
             {
-                visits.AddRange(readings
-                    .Select(this.detector.Process)
-                    .OfType<LocationVisit>()
-                );
+                visits.AddRange(readings.SelectMany(this.detector.Process));
 
                 // saved before the delegates run: a delegate that takes the process down loses a visit rather
                 // than reporting it twice

@@ -35,12 +35,12 @@ sealed class GetCurrentLocationFunction : LocationAIFunctionBase
     }
 }
 
-/// <summary>Computes great-circle distance and bearing from the current location to a destination.</summary>
+/// <summary>Computes great-circle distance and the initial great-circle bearing from the current location to a destination.</summary>
 sealed class GetDistanceToFunction : LocationAIFunctionBase
 {
     public GetDistanceToFunction(IGpsManager gps)
         : base(gps, "get_distance_to",
-            "Compute the straight-line (great-circle) distance and compass bearing from the device's current location to a destination latitude/longitude. This is as-the-crow-flies, not a routed driving/walking distance.",
+            "Compute the straight-line (great-circle) distance and the initial compass bearing along that great circle from the device's current location to a destination latitude/longitude. This is as-the-crow-flies, not a routed driving/walking distance.",
             BuildSchema())
     { }
 
@@ -64,7 +64,7 @@ sealed class GetDistanceToFunction : LocationAIFunctionBase
 
         var here = reading!.Position;
         var distance = here.GetDistanceTo(dest);
-        var bearing = here.GetCompassBearingTo(dest);
+        var bearing = InitialBearing(here, dest);
 
         return new JsonObject
         {
@@ -72,8 +72,21 @@ sealed class GetDistanceToFunction : LocationAIFunctionBase
             ["distanceMiles"] = Math.Round(distance.TotalMiles, 3),
             ["distanceMeters"] = Math.Round(distance.TotalMeters, 1),
             ["bearingDegrees"] = Math.Round(bearing, 1),
-            ["note"] = "Great-circle (straight-line) distance, not a routed travel distance."
+            ["note"] = "Great-circle (straight-line) distance and the initial bearing along it, not a routed travel distance."
         };
+    }
+
+
+    // the initial bearing of the great-circle route (Position.GetCompassBearingTo is the constant rhumb-line bearing,
+    // which differs from it over long distances)
+    internal static double InitialBearing(Position from, Position to)
+    {
+        var lat1 = Position.ToRad(from.Latitude);
+        var lat2 = Position.ToRad(to.Latitude);
+        var dLon = Position.ToRad(to.Longitude - from.Longitude);
+        var y = Math.Sin(dLon) * Math.Cos(lat2);
+        var x = Math.Cos(lat1) * Math.Sin(lat2) - Math.Sin(lat1) * Math.Cos(lat2) * Math.Cos(dLon);
+        return Position.ToBearing(Math.Atan2(y, x));
     }
 
     internal static bool TryGetDestination(AIFunctionArguments args, out Position dest, out JsonObject? error)
@@ -88,9 +101,10 @@ sealed class GetDistanceToFunction : LocationAIFunctionBase
             error = new JsonObject { ["error"] = "'latitude' and 'longitude' are required." };
             return false;
         }
-        if (lat is < -90 or > 90 || lng is < -180 or > 180)
+        // NaN slips through range comparisons, so finiteness is checked explicitly
+        if (!Double.IsFinite(lat.Value) || !Double.IsFinite(lng.Value) || lat is < -90 or > 90 || lng is < -180 or > 180)
         {
-            error = new JsonObject { ["error"] = "latitude must be -90..90 and longitude -180..180." };
+            error = new JsonObject { ["error"] = "latitude must be a number from -90 to 90 and longitude from -180 to 180." };
             return false;
         }
 
@@ -139,8 +153,8 @@ sealed class EstimateTravelTimeFunction : LocationAIFunctionBase
             return new JsonObject { ["error"] = $"Unknown mode '{mode}'. Use one of: {string.Join(", ", ModeSpeeds.Keys)}, or pass speedKmh." };
 
         var speed = speedKmh ?? ModeSpeeds[mode];
-        if (speed <= 0)
-            return new JsonObject { ["error"] = "speedKmh must be greater than zero." };
+        if (!Double.IsFinite(speed) || speed <= 0)
+            return new JsonObject { ["error"] = "speedKmh must be a finite number greater than zero." };
 
         var (reading, error) = await this.GetReadingAsync().ConfigureAwait(false);
         if (error != null)

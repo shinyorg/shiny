@@ -434,9 +434,10 @@ Enforcement (the tools do this on every call — the model can't work around it)
 - `search_events` searches only readable calendars; an explicit `calendarId` outside the filter errors.
 - `get_event` / `update_event` / `delete_event` resolve the event's calendar first and refuse when it
   isn't allowed.
-- `create_event` refuses a disallowed `calendarId`. With no global `Create` grant, omitting
-  `calendarId` errors too — the device default calendar can't be vetted ahead of time, so the model is
-  told to pick one from `list_calendars`.
+- `create_event` refuses a disallowed `calendarId`. Omitting `calendarId` is only allowed when `Create`
+  applies to every calendar (a global `Create` grant that no per-calendar entry takes away) — the device
+  default calendar can't be vetted ahead of time and may be one of the restricted ones, so otherwise the
+  model is told to pick one from `list_calendars`.
 - A tool is generated when **any** calendar grants that capability, so
   `AddCalendar("work", All)` alone still produces `create_event`/`update_event`/`delete_event`.
 

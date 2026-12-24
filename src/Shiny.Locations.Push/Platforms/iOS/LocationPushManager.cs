@@ -149,7 +149,7 @@ public class LocationPushManager : ShinyLifecycleTask, ILocationPushManager
             return;
 
         // Apple: start monitoring on every launch, like registerForRemoteNotifications; the token can change
-        this.WriteConfig();
+        this.TryWriteConfig();
         _ = this.Restart();
         this.DrainQueue();
     }
@@ -158,8 +158,44 @@ public class LocationPushManager : ShinyLifecycleTask, ILocationPushManager
     /// <inheritdoc />
     protected override void OnStateChanged(bool backgrounding)
     {
-        if (!backgrounding)
-            this.DrainQueue();
+        if (backgrounding)
+            return;
+
+        this.RetryWriteConfig();
+        this.DrainQueue();
+    }
+
+
+    // A launch in the background before the first unlock (the app group's files are still protected) or a full disk
+    // makes the config write fail - that must not take the startup task (and the app) down. The extension keeps
+    // answering from the last config it has; the write is retried once protected data is available, and on every
+    // return to the foreground until it succeeds.
+    bool configWritePending;
+    NSObject? protectedDataObserver;
+
+    void TryWriteConfig()
+    {
+        try
+        {
+            this.WriteConfig();
+            this.configWritePending = false;
+        }
+        catch (Exception ex)
+        {
+            this.logger.LogWarning(ex, "Could not write the location push configuration - retrying once protected data is available or the app returns to the foreground");
+            this.configWritePending = true;
+            this.protectedDataObserver ??= NSNotificationCenter.DefaultCenter.AddObserver(
+                UIKit.UIApplication.ProtectedDataDidBecomeAvailable,
+                _ => this.RetryWriteConfig()
+            );
+        }
+    }
+
+
+    void RetryWriteConfig()
+    {
+        if (this.configWritePending && this.CurrentRegistration != null && this.sharedDirectory != null)
+            this.TryWriteConfig();
     }
 
 
