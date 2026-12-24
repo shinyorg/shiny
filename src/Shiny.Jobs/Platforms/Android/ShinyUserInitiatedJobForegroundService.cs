@@ -73,6 +73,24 @@ public class ShinyUserInitiatedJobForegroundService : ShinyAndroidForegroundServ
     }
 
 
+    public override StartCommandResult OnStartCommand(Intent? intent, StartCommandFlags flags, int startId)
+    {
+        if (intent?.Action != AndroidPlatform.ActionServiceStop)
+            return base.OnStartCommand(intent, flags, startId);
+
+        // The stop goes out when the last run finishes, but another run may have started since: stopSelf() would
+        // then take the service down along with that run's pending start. Decide under the lock and hold it through
+        // the stop, so a run tracked after the check sends its start once the service is down and starts it again.
+        lock (sync)
+        {
+            if (runs.Count > 0)
+                return StartCommandResult.RedeliverIntent;
+
+            return base.OnStartCommand(intent, flags, startId);
+        }
+    }
+
+
     protected override NotificationCompat.Builder CreateNotificationBuilder()
     {
         UserInitiatedRun? run;

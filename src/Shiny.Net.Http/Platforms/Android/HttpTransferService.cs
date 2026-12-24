@@ -12,7 +12,7 @@ namespace Shiny.Net.Http;
 
 [Android.App.Service(
     Enabled = true,
-    Exported = true,
+    Exported = false,
     ForegroundServiceType = ForegroundService.TypeDataSync
 )]
 public class HttpTransferService : ShinyAndroidForegroundService<IHttpTransferManager, IHttpTransferDelegate>

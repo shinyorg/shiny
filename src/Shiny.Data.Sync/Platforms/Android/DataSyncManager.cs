@@ -166,9 +166,19 @@ public class DataSyncManager(
     public event EventHandler<SyncEvent>? Activity;
 
 
+    // Android 12+ refuses a foreground-service start from the background (and Android 15 once the dataSync budget
+    // is spent). The op is already queued, so log it rather than throw to the caller (who might queue it again):
+    // the next app start, or a later Queue from the foreground, starts the service.
     void TryStartService()
     {
-        if (!DataSyncService.IsStarted)
-            platform.StartService(typeof(DataSyncService), true);
+        try
+        {
+            if (!DataSyncService.IsStarted)
+                platform.StartService(typeof(DataSyncService), true);
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "Could not start the data sync foreground service - queued operations are sent on the next app start");
+        }
     }
 }

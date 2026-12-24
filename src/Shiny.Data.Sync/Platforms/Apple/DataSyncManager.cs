@@ -220,7 +220,21 @@ public partial class DataSyncManager(
         this.startedThisProcess[op.Identifier] = 0;
         var task = await this.CreateUploadTask(endpoint, op).ConfigureAwait(false);
         task.TaskDescription = op.Identifier;
-        repository.Set(op with { Attempts = op.Attempts + 1, NextAttemptAt = null });
+
+        // The interceptors / OnBeforeSend ran before the task existed, so a Cancel or CancelAll in that window found
+        // no task and removed the op. Update (not an upsert) so a canceled op isn't put back and uploaded anyway.
+        try
+        {
+            repository.Update(op with { Attempts = op.Attempts + 1, NextAttemptAt = null });
+        }
+        catch (RepositoryException) when (!repository.Exists<SyncOperation>(op.Identifier))
+        {
+            logger.LogDebug("Sync op {id} was canceled while its request was being prepared - not sending it", op.Identifier);
+            this.startedThisProcess.TryRemove(op.Identifier, out _);
+            task.Cancel();
+            this.TryDeleteTempFile(op.Identifier);
+            return;
+        }
         task.Resume();
     }
 

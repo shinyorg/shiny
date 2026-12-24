@@ -39,7 +39,30 @@ public class SingletonJobRunTests
 
     sealed class Manager(IServiceProvider services, JobRegistrar registrar) : AbstractJobManager(services, NullLogger.Instance, registrar)
     {
+        public bool ThrowOnErrorLog { get; set; }
+
         public override Task<AccessState> RequestAccess() => Task.FromResult(AccessState.Available);
+
+        protected override void LogJob(JobState state, Type jobType, JobRegistration reg, Exception? exception = null)
+        {
+            if (this.ThrowOnErrorLog && state == JobState.Error)
+                throw new InvalidOperationException("logger failed");
+        }
+    }
+
+
+    // starts itself from its own Run, the way a job calling jobManager.RunAll() does
+    sealed class SelfStartingJob : IJob
+    {
+        public IJobManager? Manager { get; set; }
+        public int Runs;
+        public JobRunResult? Nested;
+
+        public async Task Run(CancellationToken cancelToken)
+        {
+            Interlocked.Increment(ref this.Runs);
+            this.Nested = await this.Manager!.RunJob(typeof(SelfStartingJob), cancelToken);
+        }
     }
 
 
@@ -105,5 +128,48 @@ public class SingletonJobRunTests
 
         job.Release.TrySetResult();
         Assert.True((await first.WaitAsync(TimeSpan.FromSeconds(5))).Success);
+    }
+
+
+    [Fact]
+    public async Task JobStartingItself_DoesNotWaitForItself()
+    {
+        var services = new ServiceCollection();
+        var registrar = new JobRegistrar(services);
+        registrar.Register<SelfStartingJob>();
+        var provider = services.BuildServiceProvider();
+        var manager = new Manager(provider, registrar);
+        var job = provider.GetRequiredService<SelfStartingJob>();
+        job.Manager = manager;
+
+        var result = await manager.RunJob(typeof(SelfStartingJob)).WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.True(result.Success);
+        Assert.Equal(1, job.Runs);
+        Assert.False(job.Nested!.Success);
+        Assert.IsType<InvalidOperationException>(job.Nested.Exception);
+
+        // the guard is for the job's own flow only - the next run starts normally
+        Assert.True((await manager.RunJob(typeof(SelfStartingJob)).WaitAsync(TimeSpan.FromSeconds(5))).Success);
+        Assert.Equal(2, job.Runs);
+    }
+
+
+    [Fact]
+    public async Task OwnerThrows_JoinerStillCompletes()
+    {
+        var (manager, job) = Create();
+        manager.ThrowOnErrorLog = true;
+
+        var first = manager.RunJob(typeof(GatedJob));
+        await job.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var joiner = manager.RunJob(typeof(GatedJob));
+
+        // the job fails, and logging that failure throws as well
+        job.Release.TrySetException(new InvalidOperationException("job failed"));
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => first.WaitAsync(TimeSpan.FromSeconds(5)));
+        var joined = await joiner.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.False(joined.Success);
     }
 }

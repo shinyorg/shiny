@@ -220,7 +220,7 @@ When generating job-related code, follow these conventions:
 - **Use constraints wisely** — `DeviceCharging = true` or `BatteryNotLow = true` means the job may not run for extended periods under hostile conditions.
 - **Prefer `InternetAccess.Any` over `Unmetered`** unless the job transfers large amounts of data.
 - **Use the `Job` base class with `MinimumTime`** when the OS may invoke your job more often than necessary and you want a simple in-memory throttle.
-- **Use `RunJob(typeof(TJob))`** for event-driven on-demand runs of a registered job. The job runs normally (inline); there is no extended-execution / background-task wrapping.
+- **Use `RunJob(typeof(TJob))`** for event-driven on-demand runs of a registered job. The job runs normally (inline); there is no extended-execution / background-task wrapping. A start while the same job is already running joins that run rather than running it twice. A job must not start itself from its own `Run` (`RunJob` of its own type, or `RunAll()`): that nested start returns a failed `JobRunResult` (`InvalidOperationException`) at once instead of waiting for itself.
 
 ## Reference Files
 
