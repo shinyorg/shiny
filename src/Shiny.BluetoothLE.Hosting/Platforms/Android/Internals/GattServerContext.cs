@@ -1,10 +1,13 @@
 ﻿using System;
 using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.Reactive;
 using System.Reactive.Subjects;
 using System.Threading;
+using System.Threading.Tasks;
 using Android.Bluetooth;
 using Android.Content;
+using Shiny.BluetoothLE.Hosting.Infrastructure;
 using AGattStatus = Android.Bluetooth.GattStatus;
 
 namespace Shiny.BluetoothLE.Hosting.Internals;
@@ -38,6 +41,7 @@ public class GattServerContext : BluetoothGattServerCallback
     {
         this.server?.Close();
         this.server = null!;
+        this.preparedWrites.Clear();
         this.ServerClosed.OnNext(Unit.Default);
     }
 
@@ -96,7 +100,10 @@ public class GattServerContext : BluetoothGattServerCallback
     public override void OnConnectionStateChange(BluetoothDevice device, ProfileState status, ProfileState newState)
     {
         if (newState == ProfileState.Disconnected && device.Address != null)
+        {
             this.mtus.TryRemove(device.Address, out _);
+            this.preparedWrites.TryRemove(device.Address, out _);
+        }
 
         this.ConnectionStateChanged.OnNext(new ConnectionStateChangeEventArgs(device, status, newState));
     }
@@ -131,8 +138,78 @@ public class GattServerContext : BluetoothGattServerCallback
     }
 
 
-    //public override void OnExecuteWrite(BluetoothDevice peripheral, int requestId, bool execute)
-    public Subject<(ProfileState Status, BluetoothGattService Service)> WhenServiceAdded { get; } = new();
-    public override void OnServiceAdded(ProfileState status, BluetoothGattService service) => this.WhenServiceAdded.OnNext((status, service));
+    // ---- long (queued) writes ----------------------------------------------------------------
+    // A write longer than the MTU arrives as prepare requests (preparedWrite = true) followed by one OnExecuteWrite.
+    // The prepares are queued per central and applied on execute; OnExecuteWrite was not overridden at all, so the
+    // execute was never answered and the central timed out (iOS does this on its own for writes up to 512 bytes)
+    readonly ConcurrentDictionary<string, PreparedWriteQueue<IPreparedWriteTarget>> preparedWrites = new();
 
+
+    /// <summary>
+    /// Queues one prepare request for the central. False means it reaches past the longest value an attribute can
+    /// have, and the caller answers it with an error.
+    /// </summary>
+    public bool QueuePreparedWrite(BluetoothDevice device, IPreparedWriteTarget target, int offset, byte[] value)
+    {
+        var queue = this.preparedWrites.GetOrAdd(device.Address!, _ => new());
+        lock (queue)
+            return queue.Add(target, offset, value);
+    }
+
+
+    public override void OnExecuteWrite(BluetoothDevice device, int requestId, bool execute)
+        => _ = this.ExecutePreparedWrites(device, requestId, execute);
+
+
+    async Task ExecutePreparedWrites(BluetoothDevice device, int requestId, bool execute)
+    {
+        // async void territory - whatever happens, the execute request gets exactly one response
+        var status = GattStatus.Success;
+        try
+        {
+            IReadOnlyList<PreparedWrite<IPreparedWriteTarget>> writes = [];
+            if (device.Address != null && this.preparedWrites.TryRemove(device.Address, out var queue))
+            {
+                lock (queue)
+                    writes = queue.Drain();
+            }
+
+            // a cancel (execute = false) discards everything that was queued
+            if (execute)
+            {
+                foreach (var write in writes)
+                {
+                    var result = await write.Target.ExecutePreparedWrite(device, write.Offset, write.Value).ConfigureAwait(false);
+                    if (status == GattStatus.Success)
+                        status = result;
+                }
+            }
+        }
+        catch
+        {
+            status = GattStatus.Failure;
+        }
+
+        try
+        {
+            this.server?.SendResponse(device, requestId, status, 0, null!);
+        }
+        catch
+        {
+            // the central may already be gone
+        }
+    }
+
+
+    public Subject<(GattStatus Status, BluetoothGattService Service)> WhenServiceAdded { get; } = new();
+    public override void OnServiceAdded(GattStatus status, BluetoothGattService service) => this.WhenServiceAdded.OnNext((status, service));
+}
+
+
+/// <summary>
+/// A characteristic that takes long (queued) writes - applied once the central executes them.
+/// </summary>
+public interface IPreparedWriteTarget
+{
+    Task<GattStatus> ExecutePreparedWrite(BluetoothDevice device, int offset, byte[] value);
 }

@@ -50,11 +50,24 @@ public class GattService : IGattService, IGattServiceBuilder, IDisposable
 
         foreach (var ch in this.characteristics)
             await ch.Build(this.serviceProvider);
+
+        // a GattServiceProvider is not published until StartAdvertising is called - without it the service was
+        // created but no central could see it. Connectable so centrals can reach it; not discoverable, so the service
+        // UUID is not put in an advertisement - what is advertised stays up to StartAdvertising / AdvertiseBeacon
+        this.serviceProvider.StartAdvertising(new GattServiceProviderAdvertisingParameters
+        {
+            IsConnectable = true,
+            IsDiscoverable = false
+        });
     }
 
 
     public void Dispose()
     {
+        // unpublishes the service - it used to stay visible to centrals after RemoveService / ClearServices
+        if (this.serviceProvider?.AdvertisementStatus is GattServiceProviderAdvertisementStatus.Started or GattServiceProviderAdvertisementStatus.StartedWithoutAllAdvertisementData)
+            this.serviceProvider.StopAdvertising();
+
         foreach (var ch in this.characteristics)
             ch.Dispose();
     }

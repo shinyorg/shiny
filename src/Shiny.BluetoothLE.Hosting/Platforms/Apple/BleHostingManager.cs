@@ -19,7 +19,11 @@ public partial class BleHostingManager : IBleHostingManager
     {
         get
         {
-            this.manager ??= new();
+            if (this.manager == null)
+            {
+                this.manager = new();
+                this.manager.WriteRequestsReceived += this.OnWriteRequests;
+            }
             return this.manager;
         }
     }
@@ -28,8 +32,10 @@ public partial class BleHostingManager : IBleHostingManager
     {
         CBManagerAuthorization.NotDetermined => AccessState.Unknown,
         CBManagerAuthorization.Denied => AccessState.Denied,
-        //CBManagerAuthorization.Restricted => ToStatus(this.Manager.State),
-        CBManagerAuthorization.AllowedAlways => ToStatus(this.Manager.State)
+        // Restricted (parental controls, MDM) had no arm, so reading the status threw SwitchExpressionException
+        CBManagerAuthorization.Restricted => AccessState.Restricted,
+        CBManagerAuthorization.AllowedAlways => ToStatus(this.Manager.State),
+        _ => AccessState.Unknown
     };
 
     // only one state on iOS/Mac
@@ -304,22 +310,93 @@ public partial class BleHostingManager : IBleHostingManager
     public IReadOnlyList<IGattService> Services => this.services.Values.Cast<IGattService>().ToList();
 
 
+    // CoreBluetooth hands every write of one central's batch - several characteristics at once, or the parts of a
+    // long (queued) write - to a single didReceiveWriteRequests, and wants exactly one answer: respond(to:withResult:)
+    // with the first request and the result for the whole batch. Each characteristic used to subscribe on its own and
+    // answer every request it owned, so a long write was answered once per part and a batch several times over.
+    async void OnWriteRequests(object? sender, CBATTRequestsEventArgs args)
+    {
+        var requests = args.Requests;
+        if (requests == null || requests.Length == 0)
+            return;
+
+        var result = CBATTError.Success;
+        try
+        {
+            var characteristics = this.services
+                .Values
+                .ToList()
+                .SelectMany(x => x.Characteristics)
+                .OfType<GattCharacteristic>()
+                .ToList();
+
+            // the parts of a long write are assembled per characteristic, so each handler runs once with the whole value
+            var queue = new PreparedWriteQueue<GattCharacteristic>();
+            foreach (var request in requests)
+            {
+                var target = characteristics.FirstOrDefault(x => x.HandlesWrite(request.Characteristic));
+                if (target == null)
+                    result = CBATTError.WriteNotPermitted;
+                else if (!queue.Add(target, (int)request.Offset, request.Value?.ToArray() ?? []))
+                    result = CBATTError.InvalidAttributeValueLength;
+            }
+
+            // a batch with any bad request is refused whole, as CoreBluetooth asks - none of it is applied
+            if (result == CBATTError.Success)
+            {
+                var central = requests[0].Central;
+                // applied in order until a handler refuses its part - the rest of the batch is then left unapplied
+                foreach (var write in queue.Drain())
+                {
+                    if (result == CBATTError.Success)
+                        result = await write.Target.ApplyWrite(central, write.Offset, write.Value).ConfigureAwait(false);
+                }
+            }
+        }
+        catch
+        {
+            // async void - an exception here would crash the app; answer so the central isn't left waiting
+            result = CBATTError.UnlikelyError;
+        }
+
+        try
+        {
+            this.Manager.RespondToRequest(requests[0], result);
+        }
+        catch
+        {
+            // the central may already be gone
+        }
+    }
+
+
     public async Task<AccessState> RequestAccess(bool advertise = true, bool connect = true)
     {
-        var status = ToStatus(this.Manager.State);
-        if (status == AccessState.Unknown)
+        var manager = this.Manager;
+        var status = ToStatus(manager.State);
+        if (status != AccessState.Unknown)
+            return status;
+
+        // the handler goes on BEFORE the state is read again: a state update that landed between the first read and
+        // the subscription used to be missed, and RequestAccess then waited for one that never came
+        var tcs = new TaskCompletionSource<AccessState>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var handler = new EventHandler((sender, args) =>
         {
-            var tcs = new TaskCompletionSource<bool>();
-            var handler = new EventHandler((sender, args) =>
-            {
-                status = ToStatus(this.Manager.State);
-                if (status != AccessState.Unknown)
-                    tcs.TrySetResult(true);
-            });
-            // this should not hang...
-            this.Manager.StateUpdated += handler;
-            await tcs.Task.ConfigureAwait(false);
-            this.Manager.StateUpdated -= handler;
+            var current = ToStatus(manager.State);
+            if (current != AccessState.Unknown)
+                tcs.TrySetResult(current);
+        });
+
+        manager.StateUpdated += handler;
+        try
+        {
+            status = ToStatus(manager.State);
+            if (status == AccessState.Unknown)
+                status = await tcs.Task.ConfigureAwait(false);
+        }
+        finally
+        {
+            manager.StateUpdated -= handler;
         }
         return status;
     }

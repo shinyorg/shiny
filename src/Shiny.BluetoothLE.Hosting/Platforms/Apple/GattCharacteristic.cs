@@ -5,13 +5,16 @@ using System.Threading;
 using System.Threading.Tasks;
 using CoreBluetooth;
 using Foundation;
+using Shiny.BluetoothLE.Hosting.Infrastructure;
 
 namespace Shiny.BluetoothLE.Hosting;
 
 
 public class GattCharacteristic : IGattCharacteristic, IGattCharacteristicBuilder, IDisposable
 {
-    readonly CBPeripheralManager manager = new();
+    // set by the constructor - an initializer here created a CBPeripheralManager per characteristic that was
+    // replaced straight away and never released
+    readonly CBPeripheralManager manager;
     readonly PeripheralCache cache = new();
 
     CBMutableCharacteristic? native;
@@ -162,9 +165,8 @@ public class GattCharacteristic : IGattCharacteristic, IGattCharacteristicBuilde
 
     public void Build(CBMutableService service)
     {
-        if (this.onWrite != null)
-            this.manager.WriteRequestsReceived += this.OnWrite!;
-
+        // writes are not subscribed here: CoreBluetooth wants one answer per batch of write requests, which may span
+        // several characteristics, so BleHostingManager takes the batch and calls ApplyWrite for each of them
         if (this.onRead != null)
             this.manager.ReadRequestReceived += this.OnRead!;
 
@@ -195,7 +197,6 @@ public class GattCharacteristic : IGattCharacteristic, IGattCharacteristicBuilde
 
     public void Dispose()
     {
-        this.manager.WriteRequestsReceived -= this.OnWrite!;
         this.manager.ReadRequestReceived -= this.OnRead!;
         this.manager.CharacteristicSubscribed -= this.OnSubscribed!;
         this.manager.CharacteristicUnsubscribed -= this.OnUnSubscribed!;
@@ -228,39 +229,35 @@ public class GattCharacteristic : IGattCharacteristic, IGattCharacteristicBuilde
     void OnUnSubscribed(object sender, CBPeripheralManagerSubscriptionEventArgs args) => this.OnSubChanged(args, false);
 
 
-    async void OnWrite(object sender, CBATTRequestsEventArgs args)
+    /// <summary>True when this characteristic has a write handler and <paramref name="characteristic"/> is it.</summary>
+    internal bool HandlesWrite(CBCharacteristic characteristic) => this.onWrite != null && this.IsThis(characteristic);
+
+
+    /// <summary>
+    /// Runs the write handler for one (assembled) write of a batch and returns the status it chose - the batch is
+    /// answered once, by BleHostingManager, so <see cref="WriteRequest.Respond"/> only records the status.
+    /// </summary>
+    internal async Task<CBATTError> ApplyWrite(CBCentral central, int offset, byte[] value)
     {
-        foreach (var req in args.Requests)
+        try
         {
-            if (this.IsThis(req.Characteristic))
-            {
-                var responded = false;
-                try
-                {
-                    var peripheral = this.cache.GetOrAdd(req.Central);
-                    await this.onWrite!.Invoke(new WriteRequest(
-                        this,
-                        peripheral,
-                        req.Value?.ToArray(),
-                        (int)req.Offset,
-                        true,
-                        (status) =>
-                        {
-                            responded = true;
-                            var nativeStatus = Enum.Parse<CBATTError>(status.ToString(), true);
-                            this.manager.RespondToRequest(req, nativeStatus);
-                        }
-                    ));
-                    if (!responded)
-                        this.manager.RespondToRequest(req, CBATTError.Success);
-                }
-                catch
-                {
-                    // async void - an exception here would crash the app; answer so the central isn't left waiting
-                    if (!responded)
-                        this.TryRespond(req, CBATTError.UnlikelyError);
-                }
-            }
+            var status = GattState.Success;
+            var peripheral = this.cache.GetOrAdd(central);
+            await this.onWrite!.Invoke(new WriteRequest(
+                this,
+                peripheral,
+                value,
+                offset,
+                true,
+                x => status = x
+            )).ConfigureAwait(false);
+
+            return ToNative(status);
+        }
+        catch
+        {
+            // the handler threw - the batch is answered with a generic error rather than crashing the app
+            return CBATTError.UnlikelyError;
         }
     }
 
@@ -285,7 +282,8 @@ public class GattCharacteristic : IGattCharacteristic, IGattCharacteristicBuilde
             }
             else
             {
-                this.manager.RespondToRequest(args.Request, CBATTError.InsufficientEncryption);
+                // every failure used to go back as InsufficientEncryption, which makes an iOS central start pairing
+                this.manager.RespondToRequest(args.Request, ToNative(result.Status));
             }
         }
         catch
@@ -294,6 +292,10 @@ public class GattCharacteristic : IGattCharacteristic, IGattCharacteristicBuilde
             this.TryRespond(args.Request, CBATTError.UnlikelyError);
         }
     }
+
+
+    // CBATTError values are the ATT error codes
+    internal static CBATTError ToNative(GattState status) => (CBATTError)status.ToAttErrorCode();
 
 
     void TryRespond(CBATTRequest request, CBATTError error)

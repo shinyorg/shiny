@@ -298,7 +298,10 @@ public class AndroidBluetoothManager(
     {
         Name = native.Name,
         Paired = native.BondState == Bond.Bonded,
-        ClassOfDevice = native.BluetoothClass is { } cls ? (uint)(int)cls.DeviceClass : null
+        // DeviceClass is only the major and minor device class - the major service bits are read one by one
+        ClassOfDevice = native.BluetoothClass is { } cls
+            ? ClassOfDeviceBits.Compose((int)cls.DeviceClass, mask => cls.HasService((ServiceClass)mask))
+            : null
     };
 
 

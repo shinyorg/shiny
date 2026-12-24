@@ -24,8 +24,13 @@ public class BleHostingManager : IBleHostingManager, IBluezGattHost, IAsyncDispo
     readonly SemaphoreSlim gattLock = new(1, 1);
     readonly ConcurrentDictionary<string, Peripheral> peripherals = new();
     readonly HashSet<string> connectedDevices = new();
+    readonly object connectionLock = new();
+    readonly object advertisementLock = new();
     DBusConnection? connection;
+    Task? connecting;
     LEAdvertisement? advertisement;
+    string? registeringPath;
+    bool registrationCancelled;
     Task? pendingUnregister;
     Task? pendingGattUpdate;
     IDisposable? deviceWatch;
@@ -227,11 +232,19 @@ public class BleHostingManager : IBleHostingManager, IBluezGattHost, IAsyncDispo
 
     public void StopAdvertising()
     {
-        var current = this.advertisement;
+        LEAdvertisement? current;
+        lock (this.advertisementLock)
+        {
+            // a registration still in flight is undone as soon as BlueZ answers it - it used to finish after this
+            // call and leave the advertisement running with IsAdvertising true
+            if (this.registeringPath != null)
+                this.registrationCancelled = true;
+
+            current = this.advertisement;
+            this.advertisement = null;
+        }
         if (current == null)
             return;
-
-        this.advertisement = null;
 
         // Unregistering is a round trip to BlueZ, but the interface is synchronous, so the call is
         // kept as a task the next StartAdvertising awaits rather than being blocked on here. The
@@ -245,32 +258,43 @@ public class BleHostingManager : IBleHostingManager, IBluezGattHost, IAsyncDispo
     {
         await this.EnsureConnectionAsync().ConfigureAwait(false);
 
-        if (this.advertisement != null)
-            throw new InvalidOperationException("An advertisement is already running - call StopAdvertising first");
-
-        // let a Stop that is still in flight finish, so BlueZ is not holding the old registration
-        // when the new one arrives
-        var pending = this.pendingUnregister;
-        if (pending != null)
-        {
-            await pending.ConfigureAwait(false);
-            this.pendingUnregister = null;
-        }
-
         // A fresh path per registration. BlueZ answers "Already Exists" if a path it still knows
         // about is re-registered, and reusing one makes a Stop/Start race unnecessarily fragile.
         var path = BluezConstants.AdvertisementPathPrefix + Interlocked.Increment(ref this.advertisementCounter);
 
-        var export = new LEAdvertisement(
-            path,
-            properties,
-            () => this.OnAdvertisementReleased(path)
-        );
+        // claimed before the first await: the check used to look only at a finished registration, so two starts at
+        // once both passed it and both registered with BlueZ
+        lock (this.advertisementLock)
+        {
+            if (this.advertisement != null || this.registeringPath != null)
+                throw new InvalidOperationException("An advertisement is already running - call StopAdvertising first");
 
-        this.connection!.AddMethodHandler(export);
+            this.registeringPath = path;
+            this.registrationCancelled = false;
+        }
 
+        var exported = false;
+        var registered = false;
         try
         {
+            // let a Stop that is still in flight finish, so BlueZ is not holding the old registration
+            // when the new one arrives
+            var pending = this.pendingUnregister;
+            if (pending != null)
+            {
+                await pending.ConfigureAwait(false);
+                this.pendingUnregister = null;
+            }
+
+            var export = new LEAdvertisement(
+                path,
+                properties,
+                () => this.OnAdvertisementReleased(path)
+            );
+
+            this.connection!.AddMethodHandler(export);
+            exported = true;
+
             var writer = this.connection.GetMessageWriter();
             writer.WriteMethodCallHeader(
                 destination: BluezConstants.Service,
@@ -286,17 +310,45 @@ public class BleHostingManager : IBleHostingManager, IBluezGattHost, IAsyncDispo
             writer.WriteDictionaryEnd(dict);
 
             await this.connection.CallMethodAsync(writer.CreateMessage()).ConfigureAwait(false);
+            registered = true;
+
+            bool cancelled;
+            lock (this.advertisementLock)
+            {
+                cancelled = this.registrationCancelled;
+                if (!cancelled)
+                    this.advertisement = export;
+            }
+
+            if (cancelled)
+            {
+                // StopAdvertising ran while BlueZ was registering it
+                this.connection.RemoveMethodHandler(path);
+                this.pendingUnregister = this.UnregisterAdvertisement(path);
+                this.logger.LogInformation("BlueZ advertisement at {Path} was stopped while it was registering", path);
+            }
+            else
+            {
+                this.logger.LogInformation("Registered BlueZ advertisement at {Path}", path);
+            }
         }
         catch
         {
             // BlueZ read our properties and refused them (or never answered) - do not leave an
             // object exported that nothing is going to call
-            this.connection.RemoveMethodHandler(path);
+            if (exported && !registered)
+                this.connection?.RemoveMethodHandler(path);
+
             throw;
         }
-
-        this.advertisement = export;
-        this.logger.LogInformation("Registered BlueZ advertisement at {Path}", path);
+        finally
+        {
+            lock (this.advertisementLock)
+            {
+                if (this.registeringPath == path)
+                    this.registeringPath = null;
+            }
+        }
     }
 
 
@@ -331,11 +383,15 @@ public class BleHostingManager : IBleHostingManager, IBluezGattHost, IAsyncDispo
         // BlueZ stopped the advertisement on its own - adapter powered down, another client took
         // the slot, or bluetoothd restarted. Drop our side so IsAdvertising stops lying and a
         // later StartAdvertising is not refused as "already running".
-        if (this.advertisement?.Path != path)
-            return;
+        lock (this.advertisementLock)
+        {
+            if (this.advertisement?.Path != path)
+                return;
+
+            this.advertisement = null;
+        }
 
         this.logger.LogInformation("BlueZ released the advertisement at {Path}", path);
-        this.advertisement = null;
         this.connection?.RemoveMethodHandler(path);
     }
 
@@ -347,73 +403,29 @@ public class BleHostingManager : IBleHostingManager, IBluezGattHost, IAsyncDispo
         var (listener, psm) = L2CapSocket.Listen(secure);
         var cts = new CancellationTokenSource();
 
-        _ = Task.Run(() =>
-        {
-            while (!cts.IsCancellationRequested)
+        // a listener that fails every time (the adapter gone, say) used to be retried straight away, forever, at 100% CPU
+        _ = Task.Run(() => AcceptLoop.Run(
+            () =>
             {
-                L2CapSocket.L2CapHandle? client = null;
-                string? peer = null;
-                try
+                var accepted = L2CapSocket.Accept(listener);
+                if (accepted == null || cts.IsCancellationRequested)
                 {
-                    var accepted = L2CapSocket.Accept(listener);
-                    if (accepted == null || cts.IsCancellationRequested)
-                    {
-                        accepted?.Client.Dispose();
-                        return;
-                    }
-                    (client, peer) = (accepted.Value.Client, accepted.Value.PeerAddress);
+                    accepted?.Client.Dispose();
+                    return false;
                 }
-                catch (Exception ex) when (!cts.IsCancellationRequested)
-                {
+
+                this.OnL2CapAccepted(psm, accepted.Value.Client, accepted.Value.PeerAddress, onOpen);
+                return true;
+            },
+            (ex, failures, givingUp) =>
+            {
+                if (givingUp)
+                    this.logger.LogError(ex, "L2CAP accept failed {Failures} times in a row on PSM {Psm} - no longer accepting", failures, psm);
+                else
                     this.logger.LogWarning(ex, "L2CAP accept failed on PSM {Psm}", psm);
-                    continue;
-                }
-
-                var connectionCts = new CancellationTokenSource();
-                var rxSubj = new System.Reactive.Subjects.Subject<byte[]>();
-                var connected = client!;
-
-                _ = Task.Run(() =>
-                {
-                    try
-                    {
-                        while (!connectionCts.IsCancellationRequested)
-                        {
-                            var frame = connected.Receive();
-                            if (frame == null) break;
-                            rxSubj.OnNext(frame);
-                        }
-                        rxSubj.OnCompleted();
-                    }
-                    catch (Exception ex)
-                    {
-                        rxSubj.OnError(ex);
-                    }
-                });
-
-                try
-                {
-                    onOpen(new L2CapChannel(
-                        psm,
-                        peer!,
-                        data => ObservableTask.FromAsync(ct => connected.SendAsync(data, ct)),
-                        rxSubj,
-                        () =>
-                        {
-                            connectionCts.Cancel();
-                            connected.Dispose();
-                        }
-                    ));
-                }
-                catch (Exception ex)
-                {
-                    // a throwing callback used to end the accept loop, so the PSM stopped taking channels
-                    this.logger.LogWarning(ex, "L2CAP channel handler threw on PSM {Psm}", psm);
-                    connectionCts.Cancel();
-                    connected.Dispose();
-                }
-            }
-        });
+            },
+            cts.Token
+        ));
 
         return Task.FromResult(new L2CapInstance(
             psm,
@@ -423,6 +435,53 @@ public class BleHostingManager : IBleHostingManager, IBluezGattHost, IAsyncDispo
                 listener.Dispose();
             }
         ));
+    }
+
+
+    void OnL2CapAccepted(ushort psm, L2CapSocket.L2CapHandle connected, string peer, Action<L2CapChannel> onOpen)
+    {
+        var connectionCts = new CancellationTokenSource();
+        var rxSubj = new System.Reactive.Subjects.Subject<byte[]>();
+
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                while (!connectionCts.IsCancellationRequested)
+                {
+                    var frame = connected.Receive();
+                    if (frame == null) break;
+                    rxSubj.OnNext(frame);
+                }
+                rxSubj.OnCompleted();
+            }
+            catch (Exception ex)
+            {
+                rxSubj.OnError(ex);
+            }
+        });
+
+        try
+        {
+            onOpen(new L2CapChannel(
+                psm,
+                peer,
+                data => ObservableTask.FromAsync(ct => connected.SendAsync(data, ct)),
+                rxSubj,
+                () =>
+                {
+                    connectionCts.Cancel();
+                    connected.Dispose();
+                }
+            ));
+        }
+        catch (Exception ex)
+        {
+            // a throwing callback used to end the accept loop, so the PSM stopped taking channels
+            this.logger.LogWarning(ex, "L2CAP channel handler threw on PSM {Psm}", psm);
+            connectionCts.Cancel();
+            connected.Dispose();
+        }
     }
 
 
@@ -715,11 +774,39 @@ public class BleHostingManager : IBleHostingManager, IBluezGattHost, IAsyncDispo
     }
 
 
-    async Task EnsureConnectionAsync(CancellationToken ct = default)
+    Task EnsureConnectionAsync()
     {
-        if (this.connection != null) return;
-        this.connection = new DBusConnection(DBusAddress.System!);
-        await this.connection.ConnectAsync().ConfigureAwait(false);
+        // Every caller shares one connect, and the connection is only handed out once it is connected. It used to be
+        // assigned before ConnectAsync finished, so a second caller went on to use it unconnected, two first callers
+        // could each create one (leaking the other), and a connect that failed stayed assigned for good
+        lock (this.connectionLock)
+        {
+            if (this.connection != null)
+                return Task.CompletedTask;
+
+            if (this.connecting == null || this.connecting.IsFaulted || this.connecting.IsCanceled)
+                this.connecting = this.Connect();
+
+            return this.connecting;
+        }
+    }
+
+
+    async Task Connect()
+    {
+        var connection = new DBusConnection(DBusAddress.System!);
+        try
+        {
+            await connection.ConnectAsync().ConfigureAwait(false);
+        }
+        catch
+        {
+            connection.Dispose();
+            throw;
+        }
+
+        lock (this.connectionLock)
+            this.connection = connection;
     }
 
 
@@ -797,7 +884,11 @@ public class BleHostingManager : IBleHostingManager, IBluezGattHost, IAsyncDispo
         this.deviceWatch?.Dispose();
         this.deviceWatch = null;
 
-        this.connection?.Dispose();
-        this.connection = null;
+        lock (this.connectionLock)
+        {
+            this.connection?.Dispose();
+            this.connection = null;
+            this.connecting = null;
+        }
     }
 }
