@@ -277,10 +277,14 @@ public class NotificationManager(
 
         if (notification.ScheduleDate != null)
         {
-            var dt = notification.ScheduleDate.Value.ToLocalTime();
+            // UTC components with their time zone (and calendar) set fire at that absolute instant. Bare local
+            // components are "floating" and fire at that wall-clock time in whatever zone the device is in by then
+            var dt = notification.ScheduleDate.Value.UtcDateTime;
             trigger = UNCalendarNotificationTrigger.CreateTrigger(
                 new NSDateComponents
                 {
+                    Calendar = new NSCalendar(NSCalendarType.Gregorian),
+                    TimeZone = NSTimeZone.FromGMT(0),
                     Year = dt.Year,
                     Month = dt.Month,
                     Day = dt.Day,

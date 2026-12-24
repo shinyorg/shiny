@@ -15,6 +15,7 @@
     <ItemGroup>
         <ProjectReference Include="..\..\src\Shiny.Gps\Shiny.Gps.csproj" />
         <ProjectReference Include="..\..\src\Shiny.Core\Shiny.Core.csproj" />
+        <ProjectReference Include="..\..\src\Shiny.Extensions.Configuration\Shiny.Extensions.Configuration.csproj" />
     </ItemGroup>
 
 </Project>

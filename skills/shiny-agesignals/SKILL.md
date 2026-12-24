@@ -145,7 +145,8 @@ public class AgeSignalsException : Exception
 8. Catch `AgeSignalsException` and branch on `Reason` (`Network` / `Transient` → retry later; `StoreUnavailable` /
    `AppNotOwned` → treat as unknown age). `ArgumentOutOfRangeException` means bad gates.
 9. Send `InstallId` to your server for supervised Android installs - Play uses it to notify you of revoked approvals.
-10. `GetEligibility()` shows no UI and is safe to call at startup; `RequestAgeRange` may present UI, so call it from a
+10. `GetEligibility()` shows no UI and is safe to call at startup - check `IsSupported` first (false when the store or OS
+    has no age API, including Apple answering `unsupported`); `IsEligible` null means no answer. `RequestAgeRange` may present UI, so call it from a
     user-visible screen with a window / activity available (otherwise `NoUserInterface`).
 
 ```csharp

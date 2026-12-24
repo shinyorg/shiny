@@ -313,7 +313,7 @@ services.AddSingleton<IPushMessageHandler, MyCallSignalling>();
 6. **Android-specific customization:**
    - `PushNotification` received in `OnReceived` may be an `AndroidPushNotification` with access to the native `RemoteMessage`.
    - Use `AndroidPushNotification.CreateBuilder()` to build a `NotificationCompat.Builder` from the push data.
-   - Use `AndroidPushNotification.SendDefault(notificationId)` for quick notification display, or `SendDefaultAsync(notificationId)` / `CreateBuilderAsync()` to include the push image.
+   - Use `AndroidPushNotification.SendDefault(notificationId)` for quick notification display, or `SendDefaultAsync(notificationId)` / `CreateBuilderAsync()` to include the push image. Both post nothing for a data-only message (no notification payload) - for those, start from `CreateBuilder()` (it already has the tap intent with the data and the default small icon), set the title/text from the data and call `Notify(id, builder)`.
    - Configure `FirebaseConfig.DefaultChannel` to set a default `NotificationChannel`.
    - Configure `FirebaseConfig.IntentAction` to set a custom intent action for notification taps.
    - `OnEntry` runs once per tap - not again when the activity is recreated (rotation) or reopened from recents.

@@ -102,6 +102,7 @@ public class NotificationManager(
     {
         try
         {
+            this.RemoveDelivered();
             var repeating = repository
                 .GetAll<Notification>()
                 .Where(x => x.RepeatInterval != null)
@@ -125,8 +126,24 @@ public class NotificationManager(
 
     public Task<IList<Notification>> GetPendingNotifications()
     {
+        this.RemoveDelivered();
         IList<Notification> list = repository.GetAll<Notification>().ToList();
         return Task.FromResult(list);
+    }
+
+
+    // Windows shows a scheduled toast without telling the app, so a one-shot notification whose time has passed has
+    // been delivered - it is no longer pending (its image stays: the toast in the action center still points at it)
+    void RemoveDelivered()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var delivered = repository
+            .GetAll<Notification>()
+            .Where(x => x.RepeatInterval == null && x.ScheduleDate != null && x.ScheduleDate.Value <= now)
+            .ToList();
+
+        foreach (var notification in delivered)
+            repository.Remove<Notification>(notification.Id.ToString());
     }
 
 

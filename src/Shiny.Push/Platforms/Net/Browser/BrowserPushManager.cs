@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.DependencyInjection;
@@ -138,21 +139,45 @@ public class BrowserPushManager(
     }
 
 
+    // the data payload crosses as a JsonElement: a Web Push sender's data object can hold numbers, booleans and nested
+    // objects, which a Dictionary<string, string> parameter refused (and JSInterop would bind it by reflection)
     [JSInvokable]
-    public Task OnPushReceived(Dictionary<string, string>? data, string? title, string? body, string? image)
+    public Task OnPushReceived(JsonElement data, string? title, string? body, string? image)
     {
         var notification = (title != null || body != null) ? new Notification(title, body, image) : null;
-        var push = new PushNotification(data ?? new Dictionary<string, string>(), notification);
+        var push = new PushNotification(ToData(data), notification);
         return services.RunDelegates<IPushDelegate>(x => x.OnReceived(push), logger);
     }
 
 
     [JSInvokable]
-    public Task OnNotificationClicked(Dictionary<string, string>? data, string? title, string? body, string? image)
+    public Task OnNotificationClicked(JsonElement data, string? title, string? body, string? image)
     {
         var notification = (title != null || body != null) ? new Notification(title, body, image) : null;
-        var push = new PushNotification(data ?? new Dictionary<string, string>(), notification);
+        var push = new PushNotification(ToData(data), notification);
         return services.RunDelegates<IPushDelegate>(x => x.OnEntry(push), logger);
+    }
+
+
+    // strings as they are; numbers, booleans, objects and arrays as their JSON text; nulls left out
+    internal static Dictionary<string, string> ToData(JsonElement data)
+    {
+        var dict = new Dictionary<string, string>();
+        if (data.ValueKind != JsonValueKind.Object)
+            return dict;
+
+        foreach (var property in data.EnumerateObject())
+        {
+            var value = property.Value.ValueKind switch
+            {
+                JsonValueKind.String => property.Value.GetString(),
+                JsonValueKind.Null or JsonValueKind.Undefined => null,
+                _ => property.Value.GetRawText()
+            };
+            if (value != null)
+                dict[property.Name] = value;
+        }
+        return dict;
     }
 
 

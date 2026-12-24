@@ -111,15 +111,18 @@ public static partial class ConfigurationBuilderExtensions
         bool waitForRemoteLoad = true
     )
     {
-        builder.AddJsonFile(configurationFilePath, true, true);
-        var configuration = builder.Build();
+        // the remote provider serves the cached file itself, so no JSON file provider and no intermediate Build() -
+        // that built (and leaked) every source added so far, file watchers included. CurrentConfiguration is the
+        // ConfigurationManager itself when there is one (MAUI, the generic host), otherwise the sources added before
+        // this call, built only if getData actually reads it
+        var current = builder as IConfiguration ?? new DeferredConfiguration(builder.Sources);
         builder.Add(new RemoteConfigurationSource(new RemoteConfig(
             configurationUri,
-            configuration,
+            current,
             waitForRemoteLoad,
             configurationFilePath
         ), getData));
-        
+
         return builder;
     }
 

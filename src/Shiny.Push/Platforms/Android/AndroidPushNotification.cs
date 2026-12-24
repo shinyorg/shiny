@@ -28,48 +28,49 @@ public record AndroidPushNotification(
         var channelId = not?.ChannelId ?? this.Config.DefaultChannel?.Id;
         var builder = new NotificationCompat.Builder(this.Platform.AppContext, channelId!)!;
 
+        // the tap intent and small icon are set for data-only messages too: Android refuses to post a notification
+        // without a small icon, so a builder an app fills in from a data message must already have one
+        var intent = new Intent(not?.ClickAction ?? ShinyPushIntents.NotificationClickAction);
+        foreach (var item in this.NativeMessage.Data)
+            intent.PutExtra(item.Key, item.Value);
+
+        // PendingIntent equality ignores extras, so every push needs its own request code - with a shared one the
+        // second notification on screen was handed the first one's PendingIntent (and data)
+        var pendingIntent = PendingIntent.GetActivity(
+            this.Platform.AppContext,
+            this.NativeMessage.MessageId?.GetHashCode() ?? Environment.TickCount,
+            intent,
+            PendingIntentFlags.OneShot | PendingIntentFlags.UpdateCurrent | PendingIntentFlags.Immutable
+        );
+        builder.SetContentIntent(pendingIntent);
+
+        if (not == null || not.Icon.IsEmpty())
+        {
+            var id = this.Platform.GetDrawableByName("notification");
+            if (id > 0)
+            {
+                builder.SetSmallIcon(id);
+            }
+            else if (this.Platform.AppContext.ApplicationInfo!.Icon > 0)
+            {
+                builder.SetSmallIcon(this.Platform.AppContext.ApplicationInfo!.Icon);
+            }
+        }
+        else
+        {
+            var drawableId = this.Platform.GetDrawableByName(not.Icon);
+            builder.SetSmallIcon(drawableId);
+        }
+
         if (not != null)
         {
-            var intent = new Intent(not.ClickAction ?? ShinyPushIntents.NotificationClickAction);
-            foreach (var item in this.NativeMessage.Data)
-                intent.PutExtra(item.Key, item.Value);
+            builder.SetContentTitle(not.Title);
 
-            // PendingIntent equality ignores extras, so every push needs its own request code - with a shared one the
-            // second notification on screen was handed the first one's PendingIntent (and data)
-            var pendingIntent = PendingIntent.GetActivity(
-                this.Platform.AppContext,
-                this.NativeMessage.MessageId?.GetHashCode() ?? Environment.TickCount,
-                intent,
-                PendingIntentFlags.OneShot | PendingIntentFlags.UpdateCurrent | PendingIntentFlags.Immutable
-            );
-            
-            builder
-                .SetContentTitle(not.Title)
-                .SetContentIntent(pendingIntent);
-            
             if (!not.Body.IsEmpty())
                 builder.SetContentText(not.Body);
 
             if (!not.Ticker.IsEmpty())
                 builder.SetTicker(not.Ticker);
-
-            if (not.Icon.IsEmpty())
-            {
-                var id = this.Platform.GetDrawableByName("notification");
-                if (id > 0)
-                {
-                    builder.SetSmallIcon(id);
-                }
-                else if (this.Platform.AppContext.ApplicationInfo!.Icon > 0)
-                {
-                    builder.SetSmallIcon(this.Platform.AppContext.ApplicationInfo!.Icon);
-                }
-            }
-            else
-            {
-                var drawableId = this.Platform.GetDrawableByName(not.Icon);
-                builder.SetSmallIcon(drawableId);
-            }
 
             if (!not.Color.IsEmpty())
             {
@@ -277,10 +278,14 @@ public record AndroidPushNotification(
 
 
     /// <summary>
-    /// This will create the default builder and send it
+    /// This will create the default builder and send it. A data-only message has nothing to show, so nothing is
+    /// posted - build one yourself from <see cref="CreateBuilder"/> and the data.
     /// </summary>
     public void SendDefault(int notificationId)
     {
+        if (this.NativeMessage.GetNotification() == null)
+            return;
+
         var builder = this.CreateBuilder();
         this.Notify(notificationId, builder);
     }
@@ -291,6 +296,10 @@ public record AndroidPushNotification(
     /// </summary>
     public async Task SendDefaultAsync(int notificationId, CancellationToken cancelToken = default)
     {
+        // a data-only message has nothing to show (see SendDefault)
+        if (this.NativeMessage.GetNotification() == null)
+            return;
+
         var builder = await this.CreateBuilderAsync(cancelToken).ConfigureAwait(false);
         this.Notify(notificationId, builder);
     }

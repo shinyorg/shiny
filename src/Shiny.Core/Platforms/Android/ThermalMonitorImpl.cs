@@ -45,7 +45,9 @@ public class ThermalMonitorImpl : IThermalMonitor
             if (!OperatingSystem.IsAndroidVersionAtLeast(29))
                 return ThermalState.Unknown;
 
-            using var pm = this.platform.GetSystemService<PowerManager>(Context.PowerService);
+            // never dispose a system service: Java.Interop hands every caller the same cached peer, so disposing it
+            // here breaks the listener's PowerManager (and everyone else's)
+            var pm = this.platform.GetSystemService<PowerManager>(Context.PowerService);
             return ThermalStateMapper.FromAndroidStatus((int)pm.CurrentThermalStatus);
         }
     }
@@ -67,8 +69,7 @@ public class ThermalMonitorImpl : IThermalMonitor
         if (this.listener != null && this.listenerPower != null && OperatingSystem.IsAndroidVersionAtLeast(29))
         {
             this.listenerPower.RemoveThermalStatusListener(this.listener);
-            this.listenerPower.Dispose();
-            this.listenerPower = null;
+            this.listenerPower = null; // shared system service peer - not ours to dispose
             this.listener.Dispose();
             this.listener = null;
         }

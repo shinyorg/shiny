@@ -34,11 +34,23 @@ public class ConnectivityManager(IJSRuntime jsRuntime, ILogger<ConnectivityManag
     Task? startTask;
 
 
-    public event EventHandler? Changed;
+    EventHandler? changed;
+
+    // subscribing starts the listener, as the remarks promise - otherwise an app that only listens
+    // (and never reads a property first) would never hear a change
+    public event EventHandler? Changed
+    {
+        add
+        {
+            this.changed += value;
+            this.EnsureStarted();
+        }
+        remove => this.changed -= value;
+    }
 
 
     [JSInvokable]
-    public void OnChange() => this.Changed?.Invoke(this, EventArgs.Empty);
+    public void OnChange() => this.changed?.Invoke(this, EventArgs.Empty);
 
 
     public ConnectionTypes ConnectionTypes

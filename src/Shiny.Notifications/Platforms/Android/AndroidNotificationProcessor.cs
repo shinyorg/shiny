@@ -146,8 +146,9 @@ public class AndroidNotificationProcessor
     public void ProcessAlarm(Intent intent)
     {
         // get notification for alarm
+        // 0 is the only id that is never stored (Send assigns one) - negative ids are valid
         var id = intent.GetIntExtra(IntentNotificationKey, 0);
-        if (id > 0)
+        if (id != 0)
         {
             var notification = this.repository.Get<AndroidNotification>(id.ToString());
             if (notification != null)

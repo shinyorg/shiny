@@ -41,6 +41,19 @@ static class AgeSignalMapper
     }
 
 
+    /// <summary>
+    /// An eligibility error: <c>unsupported</c> is <see cref="AgeSignalsEligibility.NotSupported"/>, another status-type
+    /// error (declined) is a supported "no answer", and anything else throws as <see cref="FromAppleError"/> does.
+    /// </summary>
+    public static AgeSignalsEligibility FromAppleEligibilityError(string json)
+    {
+        var signal = FromAppleError(json);
+        return signal.Status == AgeSignalStatus.NotSupported
+            ? AgeSignalsEligibility.NotSupported
+            : new AgeSignalsEligibility(true);
+    }
+
+
     public static AgeSignal FromAppleRange(string json)
     {
         var native = JsonSerializer.Deserialize(json, AgeSignalsJsonContext.Default.AppleAgeRange)

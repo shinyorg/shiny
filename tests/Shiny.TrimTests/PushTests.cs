@@ -10,7 +10,8 @@ static class PushTests
 {
     public static TrimTest[] All =>
     [
-        new("Push: subscribing and a received push with data", SubscribeAndReceive)
+        new("Push: subscribing and a received push with data", SubscribeAndReceive),
+        new("Push: a clicked push with non-string data values", ClickedWithNonStringData)
     ];
 
 
@@ -46,11 +47,48 @@ static class PushTests
     }
 
 
+    static async Task ClickedWithNonStringData()
+    {
+        var js = new FakeJSRuntime()
+            .HandleImport()
+            .Handle("subscribe", """{"permission":"granted","subscription":"{\"endpoint\":\"https://push.example/2\"}","endpoint":"https://push.example/2"}""");
+
+        var push = new RecordingPushDelegate();
+        var services = new ServiceCollection()
+            .AddSingleton<IPushDelegate>(push)
+            .BuildServiceProvider();
+
+        var manager = new BrowserPushManager(
+            js,
+            new WebPushOptions { VapidPublicKey = "BAbc" },
+            services,
+            new MemoryKeyValueStore(),
+            NullLogger<BrowserPushManager>.Instance
+        );
+        await manager.RequestAccess();
+
+        // a Web Push sender's data object isn't limited to strings
+        await js.InvokeDotNet(js.DotNetObjectIdPassedTo("subscribe"), "OnNotificationClicked", """[{"orderId":42,"urgent":true,"meta":{"a":"b"}},null,"Tap me",null]""");
+
+        var entry = Assert.NotNull(push.Entry, "clicked push");
+        Assert.Equal("42", entry.Data["orderId"], "number value");
+        Assert.Equal("true", entry.Data["urgent"], "boolean value");
+        Assert.Equal("""{"a":"b"}""", entry.Data["meta"], "object value");
+        Assert.Equal("Tap me", entry.Notification?.Message, "body");
+    }
+
+
     class RecordingPushDelegate : IPushDelegate
     {
         public PushNotification? Received { get; private set; }
 
-        public Task OnEntry(PushNotification notification) => Task.CompletedTask;
+        public PushNotification? Entry { get; private set; }
+
+        public Task OnEntry(PushNotification notification)
+        {
+            this.Entry = notification;
+            return Task.CompletedTask;
+        }
         public Task OnReceived(PushNotification notification)
         {
             this.Received = notification;
