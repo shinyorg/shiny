@@ -11,24 +11,25 @@ namespace Shiny.Beacons;
 
 
 /// <summary>
-/// The one iBeacon scan that BLE-scan ranging and monitoring share.
+/// The one beacon scan that BLE-scan ranging, monitoring and Eddystone scanning share.
 /// </summary>
 /// <remarks>
 /// <para>
-/// Ranging and monitoring used to start a scan each. Android and Linux run only one scan at a time, so ranging
-/// threw "There is already an active scan" while monitoring ran - and in the other order monitoring failed, retried
-/// and failed again for as long as ranging lasted. Every consumer now subscribes here instead, and one underlying
-/// scan feeds them all.
+/// Ranging, monitoring and Eddystone used to start a scan each. Android and Linux run only one scan at a time, so
+/// ranging threw "There is already an active scan" while monitoring ran - and in the other order monitoring failed,
+/// retried and failed again for as long as ranging lasted. Every consumer now subscribes here instead, and one
+/// underlying scan feeds them all.
 /// </para>
 /// <para>
-/// The scan runs with the most demanding configuration any consumer needs: the ranging (low latency) one while
-/// anything is ranging, the monitoring (low power) one otherwise. When that changes the scan is restarted with the
-/// new configuration. A scan error is passed to every consumer, which then subscribe again on their own terms
+/// The scan runs with the most demanding configuration any consumer needs: low latency while anything ranges or
+/// reads Eddystone, low power when everything is monitoring, filtered for whichever of iBeacon and Eddystone is
+/// wanted. When that changes the scan is restarted with the new configuration. A scan error is passed to every
+/// consumer and the scan is forgotten, so the next subscriber starts a new scan rather than receiving the old error
 /// (monitoring retries after its exit timeout).
 /// </para>
 /// <para>
 /// There is one feed per <see cref="IBleManager"/>, created with the options of whichever manager asked first - in
-/// an app both come from the same registered <see cref="BeaconRangingOptions"/>.
+/// an app they all come from the same registered <see cref="BeaconRangingOptions"/>.
 /// </para>
 /// </remarks>
 internal sealed class BeaconScanFeed
@@ -41,7 +42,7 @@ internal sealed class BeaconScanFeed
     readonly BeaconRangingOptions options;
     Consumer[] snapshot = [];
     IDisposable? scan;
-    bool? scanIsForMonitoring;
+    ScanShape? scanShape;
     int generation;
 
 
@@ -63,9 +64,37 @@ internal sealed class BeaconScanFeed
     /// <param name="forMonitoring">
     /// True for a monitoring consumer, which is content with the low power scan; false for ranging.
     /// </param>
-    public IObservable<Beacon> WhenBeaconSeen(bool forMonitoring) => Observable.Create<Beacon>(ob =>
+    public IObservable<Beacon> WhenBeaconSeen(bool forMonitoring) => Observable.Defer(() =>
     {
-        var consumer = new Consumer(ob, forMonitoring);
+        // distance filtering state belongs to the subscription - the scan delivers serially
+        var converter = new IBeaconConverter(this.options);
+        return this
+            .WhenScanResult(forMonitoring ? ConsumerKind.Monitoring : ConsumerKind.Ranging)
+            .Select(converter.Convert)
+            .Where(x => x != null)
+            .Select(x => x!)
+            .Finally(converter.Clear);
+    });
+
+
+    /// <summary>
+    /// Every Eddystone frame while subscribed.
+    /// </summary>
+    public IObservable<EddystoneFrame> WhenEddystoneFrame() => Observable.Defer(() =>
+    {
+        var converter = new EddystoneConverter(this.options);
+        return this
+            .WhenScanResult(ConsumerKind.Eddystone)
+            .Select(converter.Convert)
+            .Where(x => x != null)
+            .Select(x => x!)
+            .Finally(converter.Clear);
+    });
+
+
+    IObservable<ScanResult> WhenScanResult(ConsumerKind kind) => Observable.Create<ScanResult>(ob =>
+    {
+        var consumer = new Consumer(ob, kind);
         lock (this.sync)
         {
             this.consumers.Add(consumer);
@@ -88,30 +117,33 @@ internal sealed class BeaconScanFeed
     {
         this.snapshot = this.consumers.ToArray();
 
-        bool? wanted = this.consumers.Count == 0
+        ScanShape? wanted = this.consumers.Count == 0
             ? null
-            : this.consumers.All(x => x.ForMonitoring);
+            : new ScanShape(
+                LowPower: this.consumers.All(x => x.Kind == ConsumerKind.Monitoring),
+                IBeacon: this.consumers.Any(x => x.Kind != ConsumerKind.Eddystone),
+                Eddystone: this.consumers.Any(x => x.Kind == ConsumerKind.Eddystone)
+            );
 
-        if (wanted == this.scanIsForMonitoring)
+        if (wanted == this.scanShape)
             return;
 
         // stopped before the next one starts - the platforms refuse a second concurrent scan
         var previous = this.scan;
         this.scan = null;
-        this.scanIsForMonitoring = wanted;
+        this.scanShape = wanted;
         var current = ++this.generation;
         previous?.Dispose();
 
         if (wanted == null)
             return;
 
-        // a fresh scanner per scan: BleBeaconScanner publishes its scan, and a published sequence that failed
-        // fails every later subscriber straight away instead of scanning again
-        var scanner = new BleBeaconScanner(this.bleManager, this.options, BeaconScanConfigFactory.Create(wanted.Value, this.options));
-        var sub = scanner
-            .WhenBeaconSeen()
+        // IBleManager.Scan is cold - every subscribe is a new scan, so a failed one is never replayed
+        var config = BeaconScanConfigFactory.CreateShared(wanted.LowPower, wanted.IBeacon, wanted.Eddystone, this.options);
+        var sub = this.bleManager
+            .Scan(config)
             .Subscribe(
-                this.OnBeacon,
+                this.OnScanResult,
                 ex => this.OnScanFailed(ex, current)
             );
 
@@ -123,10 +155,10 @@ internal sealed class BeaconScanFeed
     }
 
 
-    void OnBeacon(Beacon beacon)
+    void OnScanResult(ScanResult result)
     {
         foreach (var consumer in Volatile.Read(ref this.snapshot))
-            consumer.Observer.OnNext(beacon);
+            consumer.Observer.OnNext(result);
     }
 
 
@@ -142,7 +174,7 @@ internal sealed class BeaconScanFeed
             this.consumers.Clear();
             this.snapshot = [];
             this.scan = null;
-            this.scanIsForMonitoring = null;
+            this.scanShape = null;
             this.generation++;
         }
 
@@ -151,5 +183,7 @@ internal sealed class BeaconScanFeed
     }
 
 
-    sealed record Consumer(IObserver<Beacon> Observer, bool ForMonitoring);
+    enum ConsumerKind { Ranging, Monitoring, Eddystone }
+    sealed record Consumer(IObserver<ScanResult> Observer, ConsumerKind Kind);
+    sealed record ScanShape(bool LowPower, bool IBeacon, bool Eddystone);
 }
