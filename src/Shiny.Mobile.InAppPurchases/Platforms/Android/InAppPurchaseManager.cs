@@ -95,7 +95,7 @@ public class InAppPurchaseManager(
             var activity = await this.GetActivity(cancelToken).ConfigureAwait(false);
             var flowParams = BuildFlowParams(details, options);
 
-            var pending = new InFlightPurchase(productId);
+            var pending = new InFlightPurchase(productId, options.Replacement?.OldProductId);
             lock (this.inFlightSync)
                 this.inFlight = pending;
 
@@ -117,6 +117,17 @@ public class InAppPurchaseManager(
                 var purchase = purchases
                     .SelectMany(ToPurchases)
                     .FirstOrDefault(x => x.ProductId == productId);
+
+                // a deferred subscription change succeeds with no purchase for the new product (Play returns the
+                // old subscription, or nothing) - the new one only arrives through PurchaseUpdated at renewal
+                if (purchase == null && pending.OldProductId != null)
+                {
+                    var old = purchases
+                        .SelectMany(ToPurchases)
+                        .FirstOrDefault(x => x.ProductId == pending.OldProductId);
+
+                    return new PurchaseResult(PurchaseResultStatus.Pending, old);
+                }
 
                 if (purchase == null)
                     throw new InAppPurchaseException(InAppPurchaseErrorCode.Unknown, $"Google Play reported success but returned no purchase for '{productId}'");
@@ -272,15 +283,19 @@ public class InAppPurchaseManager(
         lock (this.inFlightSync)
             pending = this.inFlight;
 
+        // an OK result with no purchases at all can only be the flow's answer (a deferred subscription change
+        // returns that, or the old subscription) - leaving it unmatched would hang PurchaseAsync and hold the
+        // purchase lock for the life of the process
         var belongsToInFlight = pending != null && (
             result.ResponseCode != Api.BillingResponseCode.Ok ||
-            list.Any(x => x.Products.Contains(pending.ProductId))
+            list.Count == 0 ||
+            list.Any(pending.Matches)
         );
 
         if (belongsToInFlight && pending!.Completion.TrySetResult((result, list)))
         {
             // other products delivered alongside the awaited one are still out-of-band updates
-            list = list.Where(x => !x.Products.Contains(pending.ProductId)).ToList();
+            list = list.Where(x => !pending.Matches(x)).ToList();
         }
         else if (result.ResponseCode != Api.BillingResponseCode.Ok)
         {
@@ -638,9 +653,17 @@ public class InAppPurchaseManager(
     static decimal FromMicros(long micros) => micros / 1_000_000m;
 
 
-    sealed class InFlightPurchase(string productId)
+    sealed class InFlightPurchase(string productId, string? oldProductId)
     {
         public string ProductId { get; } = productId;
+
+        /// <summary>The subscription being replaced, when this purchase is a subscription change.</summary>
+        public string? OldProductId { get; } = oldProductId;
+
+        public bool Matches(Api.Purchase purchase)
+            => purchase.Products.Contains(this.ProductId) ||
+               (this.OldProductId != null && purchase.Products.Contains(this.OldProductId));
+
         public TaskCompletionSource<(Api.BillingResult Result, List<Api.Purchase> Purchases)> Completion { get; }
             = new(TaskCreationOptions.RunContinuationsAsynchronously);
     }

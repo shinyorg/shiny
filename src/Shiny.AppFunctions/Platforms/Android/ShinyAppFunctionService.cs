@@ -65,6 +65,11 @@ public class ShinyAppFunctionService : AppFunctionService
             {
                 callback.OnError(ToJava(ex.Code, ex.Message));
             }
+            catch (System.OperationCanceledException) when (cts.IsCancellationRequested)
+            {
+                // the system cancelled the call - e.g. while it was still waiting for the host to start
+                callback.OnError(ToJava(AppFunctionErrorCode.Cancelled, "The call was cancelled"));
+            }
             catch (Exception ex)
             {
                 callback.OnError(ToJava(AppFunctionErrorCode.AppError, ex.Message));

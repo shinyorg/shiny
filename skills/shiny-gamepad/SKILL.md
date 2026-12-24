@@ -323,7 +323,8 @@ if (pad.Supports(GamepadCapabilities.Light))
 
 Battery levels are coarse - four steps is common. Treat the level as a gauge to draw, not a number
 to do arithmetic on. Acceleration **includes gravity**: a controller resting on a table reads about
-1g on whichever axis points up, not zero.
+1g on whichever axis points up, not zero. Angular velocity is radians per second on every platform (Linux
+included - the kernel reports degrees per second and Shiny converts).
 
 ## Identifying controllers
 

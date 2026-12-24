@@ -361,15 +361,17 @@ class LinuxGamepad : AbstractGamepad
             case EvdevCodes.EV_ABS:
                 // hid-playstation's motion node reports acceleration on X/Y/Z and rotation on
                 // RX/RY/RZ, with resolution published per axis: units per g for the accelerometer
-                // and units per radian per second for the gyroscope
+                // and units per *degree* per second for the gyroscope (the kernel's
+                // INPUT_PROP_ACCELEROMETER convention) - converted to rad/s, as GamepadMotion is
+                // everywhere else
                 switch (e.Code)
                 {
                     case EvdevCodes.ABS_X: this.accelX = this.Scale(e.Code, e.Value); break;
                     case EvdevCodes.ABS_Y: this.accelY = this.Scale(e.Code, e.Value); break;
                     case EvdevCodes.ABS_Z: this.accelZ = this.Scale(e.Code, e.Value); break;
-                    case EvdevCodes.ABS_RX: this.gyroX = this.Scale(e.Code, e.Value); break;
-                    case EvdevCodes.ABS_RY: this.gyroY = this.Scale(e.Code, e.Value); break;
-                    case EvdevCodes.ABS_RZ: this.gyroZ = this.Scale(e.Code, e.Value); break;
+                    case EvdevCodes.ABS_RX: this.gyroX = this.Scale(e.Code, e.Value) * DegreesToRadians; break;
+                    case EvdevCodes.ABS_RY: this.gyroY = this.Scale(e.Code, e.Value) * DegreesToRadians; break;
+                    case EvdevCodes.ABS_RZ: this.gyroZ = this.Scale(e.Code, e.Value) * DegreesToRadians; break;
                     default: return;
                 }
                 break;
@@ -385,11 +387,14 @@ class LinuxGamepad : AbstractGamepad
     }
 
 
+    const float DegreesToRadians = MathF.PI / 180f;
+
+
     float Scale(ushort code, int value)
     {
         var range = this.motionDevice?.GetAxisRange(code);
 
-        // resolution is units per g (or per rad/s); a driver that does not publish one leaves the
+        // resolution is units per g (or per degree/s); a driver that does not publish one leaves the
         // value raw, which is still usable for relative motion even though the units are unknown
         if (range is { Resolution: > 0 })
             return value / (float)range.Value.Resolution;

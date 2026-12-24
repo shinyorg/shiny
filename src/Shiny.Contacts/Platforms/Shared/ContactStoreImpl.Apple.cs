@@ -68,7 +68,8 @@ public class ContactStoreImpl : IContactStore
             if (error != null)
                 tcs.TrySetResult(AccessState.Denied);
             else
-                tcs.TrySetResult(granted ? AccessState.Available : AccessState.Denied);
+                // granted is also true for iOS 18 limited access, which GetCurrentAccess reports as Restricted
+                tcs.TrySetResult(granted ? this.GetCurrentAccess() : AccessState.Denied);
         });
         return tcs.Task;
     }
@@ -396,63 +397,132 @@ public class ContactStoreImpl : IContactStore
         cn.JobTitle = contact.Organization?.Title ?? string.Empty;
         cn.DepartmentName = contact.Organization?.Department ?? string.Empty;
 
-        cn.PhoneNumbers = contact.Phones
-            .Select(p => new CNLabeledValue<CNPhoneNumber>(
-                FromPhoneType(p.Type, p.Label),
-                new CNPhoneNumber(p.Number)))
-            .ToArray();
+        // On update cn is a mutable copy of the stored contact, so each value is merged into the labeled value it was
+        // read from: its identifier, an exact label the model folds together (main / iPhone) and the parts of an
+        // address the model does not carry (sub-locality, ISO country code) all survive
+        cn.PhoneNumbers = Merge(
+            cn.PhoneNumbers,
+            contact.Phones,
+            p => RowReconciler.Key(p.Number),
+            v => RowReconciler.Key(v.StringValue),
+            (p, label) => SameType(ToPhoneType(label), p.Type, p.Label),
+            p => FromPhoneType(p.Type, p.Label),
+            (p, _) => new CNPhoneNumber(p.Number)
+        );
 
-        cn.EmailAddresses = contact.Emails
-            .Select(e => new CNLabeledValue<NSString>(
-                FromEmailType(e.Type, e.Label),
-                new NSString(e.Address)))
-            .ToArray();
+        cn.EmailAddresses = Merge(
+            cn.EmailAddresses,
+            contact.Emails,
+            e => RowReconciler.Key(e.Address),
+            v => RowReconciler.Key(v.ToString()),
+            (e, label) => SameType(ToEmailType(label), e.Type, e.Label),
+            e => FromEmailType(e.Type, e.Label),
+            (e, _) => new NSString(e.Address)
+        );
 
-        cn.PostalAddresses = contact.Addresses
-            .Select(a =>
+        cn.PostalAddresses = Merge(
+            cn.PostalAddresses,
+            contact.Addresses,
+            a => RowReconciler.Key(a.Street, a.City, a.State, a.PostalCode, a.Country),
+            v => RowReconciler.Key(v.Street, v.City, v.State, v.PostalCode, v.Country),
+            (a, label) => SameType(ToAddressType(label), a.Type, a.Label),
+            a => FromAddressType(a.Type, a.Label),
+            (a, existing) =>
             {
-                var addr = new CNMutablePostalAddress
-                {
-                    Street = a.Street ?? string.Empty,
-                    City = a.City ?? string.Empty,
-                    State = a.State ?? string.Empty,
-                    PostalCode = a.PostalCode ?? string.Empty,
-                    Country = a.Country ?? string.Empty
-                };
-                return new CNLabeledValue<CNPostalAddress>(
-                    FromAddressType(a.Type, a.Label), addr);
-            })
-            .ToArray();
+                // editing keeps the parts the model does not carry
+                var addr = existing?.MutableCopy() as CNMutablePostalAddress ?? new CNMutablePostalAddress();
+                addr.Street = a.Street ?? string.Empty;
+                addr.City = a.City ?? string.Empty;
+                addr.State = a.State ?? string.Empty;
+                addr.PostalCode = a.PostalCode ?? string.Empty;
+                addr.Country = a.Country ?? string.Empty;
+                return addr;
+            }
+        );
 
         // Birthday is set separately on CNContact
         var birthday = contact.Dates.FirstOrDefault(d => d.Type == ContactDateType.Birthday);
         cn.Birthday = birthday != null ? ToNSDateComponents(birthday.Date) : null;
 
         var otherDates = contact.Dates.Where(d => d.Type != ContactDateType.Birthday).ToList();
-        cn.Dates = otherDates
-            .Select(d => new CNLabeledValue<NSDateComponents>(
-                FromContactDateType(d.Type, d.Label),
-                ToNSDateComponents(d.Date)))
-            .ToArray();
+        cn.Dates = Merge(
+            cn.Dates,
+            otherDates,
+            d => ContactDates.Format(d.Date),
+            v => ToDateOnly(v) is { } date ? ContactDates.Format(date) : string.Empty,
+            (d, label) => SameType(ToContactDateType(label), d.Type, d.Label),
+            d => FromContactDateType(d.Type, d.Label),
+            (d, _) => ToNSDateComponents(d.Date)
+        );
 
         if (HasNotesEntitlement)
         {
-            cn.ContactRelations = contact.Relationships
-                .Select(r => new CNLabeledValue<CNContactRelation>(
-                    FromRelationshipType(r.Type, r.Label),
-                    new CNContactRelation(r.Name)))
-                .ToArray();
+            cn.ContactRelations = Merge(
+                cn.ContactRelations,
+                contact.Relationships,
+                r => RowReconciler.Key(r.Name),
+                v => RowReconciler.Key(v.Name),
+                (r, label) => SameType(ToRelationshipType(label), r.Type, r.Label),
+                r => FromRelationshipType(r.Type, r.Label),
+                (r, _) => new CNContactRelation(r.Name)
+            );
         }
 
-        cn.UrlAddresses = contact.Websites
-            .Select(w => new CNLabeledValue<NSString>(
-                w.Label != null ? new NSString(w.Label) : CNLabelKey.Other,
-                new NSString(w.Url)))
-            .ToArray();
+        cn.UrlAddresses = Merge(
+            cn.UrlAddresses,
+            contact.Websites,
+            w => RowReconciler.Key(w.Url),
+            v => RowReconciler.Key(v.ToString()),
+            (w, label) => w.Label == null || RowReconciler.Same(label, w.Label),
+            w => w.Label != null ? new NSString(w.Label) : CNLabelKey.Other,
+            (w, _) => new NSString(w.Url)
+        );
 
         if (contact.Photo != null)
             cn.ImageData = NSData.FromArray(contact.Photo);
     }
+
+    /// <summary>
+    /// Builds the labeled values for one property from the model, reusing the stored labeled value each item was read
+    /// from (see <see cref="RowReconciler"/>) and changing only its label or value where the model differs.
+    /// </summary>
+    static CNLabeledValue<T>[] Merge<TItem, T>(
+        CNLabeledValue<T>[]? existing,
+        IEnumerable<TItem> items,
+        Func<TItem, string> itemKey,
+        Func<T, string> valueKey,
+        Func<TItem, string?, bool> readsAsSameType,
+        Func<TItem, NSString> label,
+        Func<TItem, T?, T> value
+    ) where T : NSObject, INSCopying, INSSecureCoding
+    {
+        var indexed = items.Select((item, index) => (Item: item, Index: index)).ToList();
+        var plan = RowReconciler.Match(indexed, existing ?? [], x => itemKey(x.Item), lv => valueKey(lv.Value));
+        var result = new CNLabeledValue<T>[indexed.Count];
+
+        foreach (var (x, lv) in plan.Matched)
+        {
+            var sameValue = String.Equals(itemKey(x.Item), valueKey(lv.Value), StringComparison.Ordinal);
+            var sameLabel = readsAsSameType(x.Item, lv.Label);
+
+            // the binding's labeledValueBySettingLabel: (GetLabeledValue) is typed as returning the value, not a
+            // labeled value, so a changed one is rebuilt - from the stored value object, so its extra parts stay
+            result[x.Index] = sameValue && sameLabel
+                ? lv
+                : new CNLabeledValue<T>(
+                    sameLabel ? lv.Label : label(x.Item),
+                    sameValue ? lv.Value : value(x.Item, lv.Value)
+                );
+        }
+
+        foreach (var x in plan.Inserts)
+            result[x.Index] = new CNLabeledValue<T>(label(x.Item), value(x.Item, null));
+
+        return result;
+    }
+
+    static bool SameType<TType>((TType Type, string? Label) read, TType type, string? label) where TType : struct, Enum
+        => EqualityComparer<TType>.Default.Equals(read.Type, type) && (read.Label == null || RowReconciler.Same(read.Label, label));
 
     // ── Phone type mapping ───────────────────────────────────────────
 

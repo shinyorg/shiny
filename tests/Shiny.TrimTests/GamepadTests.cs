@@ -9,7 +9,8 @@ static class GamepadTests
     public static TrimTest[] All =>
     [
         new("Gamepad: a controller connects and its state arrives", ConnectAndState),
-        new("Gamepad: a controller already present at start is reported", AlreadyConnected)
+        new("Gamepad: a controller already present at start is reported", AlreadyConnected),
+        new("Gamepad: a failed start stops the page loop and a retry still receives controllers", FailedStartRetries)
     ];
 
 
@@ -44,6 +45,43 @@ static class GamepadTests
         Assert.True(state.Buttons.HasFlag(GamepadButton.A), $"A should be pressed, buttons were {state.Buttons}");
         Assert.True(state.Buttons.HasFlag(GamepadButton.LeftTrigger), "left trigger past the threshold should press");
         Assert.Equal(0.5f, state.LeftStick.X, "left stick X");
+
+        await manager.DisposeAsync();
+    }
+
+
+    // a failed start used to leave its DotNetObjectReference (and the page loop) behind; the retry must hand
+    // the page a live reference of its own
+    static async Task FailedStartRetries()
+    {
+        var starts = 0;
+        var stops = 0;
+        var js = new FakeJSRuntime()
+            .HandleImport()
+            .Handle("probe", """{"supported":true,"secureContext":true}""")
+            .Handle("start", _ => ++starts == 1 ? throw new InvalidOperationException("start failed") : "[]")
+            .Handle("stop", _ => { stops++; return null; });
+        var manager = new BlazorGamepadManager(js, NullLogger<BlazorGamepadManager>.Instance);
+
+        var failed = false;
+        try
+        {
+            await manager.GetGamepads();
+        }
+        catch (Exception)
+        {
+            failed = true;
+        }
+        Assert.True(failed, "the first start should fail");
+        Assert.Equal(1, stops, "stop calls after the failed start");
+
+        await manager.GetGamepads();
+        var dotNet = js.DotNetObjectIdPassedTo("start");
+        await js.InvokeDotNet(dotNet, "OnConnected",
+            """[{"index":0,"id":"Xbox Wireless Controller (STANDARD GAMEPAD Vendor: 045e Product: 0b13)","mapping":"standard","connected":true,"canVibrate":true}]""");
+
+        var pads = await manager.GetGamepads();
+        Assert.Equal(1, pads.Count, "controllers after the retry");
 
         await manager.DisposeAsync();
     }

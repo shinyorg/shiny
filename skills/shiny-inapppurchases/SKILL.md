@@ -211,6 +211,9 @@ Delegates are resolved lazily, so they may inject `IInAppPurchaseManager`. At ap
 - Google upgrades/downgrades:
   `PurchaseOptions.Replacement = new SubscriptionReplacement(oldProductId, oldPurchaseToken, SubscriptionReplacementMode.ChargeProratedPrice)`.
   Apple handles changes within a subscription group and ignores `Replacement`.
+  With `SubscriptionReplacementMode.Deferred` the change only takes effect at the next renewal, so `PurchaseAsync`
+  returns `PurchaseResultStatus.Pending` (its `Purchase` is the current, old subscription when Play returns it); the
+  new subscription arrives through `PurchaseUpdated` / `IPurchaseDelegate` when it starts.
 - `PurchaseOptions.Quantity`: Apple consumables only (1–10).
 
 ### Purchase record mapping

@@ -71,9 +71,16 @@ public class CalendarStoreImpl : ICalendarStore
     {
         // Access is only ever decided once - iOS will not re-present the prompt after the user has
         // answered, so requesting again on a Denied/Restricted status just returns Denied without any UI.
-        // Only run the request flow when the status is still undetermined.
+        // Only run the request flow when the status is still undetermined - or, on iOS 17+ / macOS 14+, when a
+        // write-only app asks for full access, which presents the upgrade prompt.
+        var useNewApi =
+            OperatingSystem.IsIOSVersionAtLeast(17) ||
+            OperatingSystem.IsMacCatalystVersionAtLeast(17) ||
+            OperatingSystem.IsMacOSVersionAtLeast(14);
+
         var current = EKEventStore.GetAuthorizationStatus(EKEntityType.Event);
-        if (current != EKAuthorizationStatus.NotDetermined)
+        var canUpgrade = useNewApi && current == EKAuthorizationStatus.WriteOnly && accessType == CalendarAccessType.ReadWrite;
+        if (current != EKAuthorizationStatus.NotDetermined && !canUpgrade)
             return Task.FromResult(FromNative(current));
 
         var tcs = new TaskCompletionSource<AccessState>();
@@ -85,11 +92,6 @@ public class CalendarStoreImpl : ICalendarStore
         {
             try
             {
-                var useNewApi =
-                    OperatingSystem.IsIOSVersionAtLeast(17) ||
-                    OperatingSystem.IsMacCatalystVersionAtLeast(17) ||
-                    OperatingSystem.IsMacOSVersionAtLeast(14);
-
                 if (useNewApi)
                 {
                     if (accessType == CalendarAccessType.WriteOnly)
@@ -221,8 +223,14 @@ public class CalendarStoreImpl : ICalendarStore
             calendars = [cal];
         }
 
-        var predicate = this.store.PredicateForEvents(ToNsDate(from), ToNsDate(to), calendars);
-        return this.store.EventsMatching(predicate) ?? [];
+        // EventKit silently cuts a predicate's range to its first four years, so a longer range is queried in windows;
+        // an event that spans a window boundary comes back from both, hence the de-duplication
+        var seen = new HashSet<string>();
+        return DateWindows
+            .Split(from, to, DateWindows.EventKitMaxSpan)
+            .SelectMany(w => this.store.EventsMatching(this.store.PredicateForEvents(ToNsDate(w.From), ToNsDate(w.To), calendars)) ?? [])
+            .Where(x => seen.Add(x.EventIdentifier + "|" + (x.OccurrenceDate?.SecondsSinceReferenceDate.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? String.Empty)))
+            .ToArray();
     }
 
     public Task<string> CreateEvent(CalendarEvent calendarEvent, CancellationToken ct = default)
@@ -303,6 +311,9 @@ public class CalendarStoreImpl : ICalendarStore
 
     void PopulateEvent(EKEvent ev, CalendarEvent src, bool isNew)
     {
+        // reminder offsets as they were read, before the start moves - see the alarm reconciliation below
+        var existingAlarms = (ev.Alarms ?? []).Select(x => (Alarm: x, Offset: ReadOffset(x, ev.StartDate))).ToList();
+
         ev.Title = src.Title ?? string.Empty;
         ev.Notes = src.Description;
         ev.Location = src.Location;
@@ -324,14 +335,17 @@ public class CalendarStoreImpl : ICalendarStore
         else if (isNew)
             ev.Calendar = this.store.DefaultCalendarForNewEvents ?? ev.Calendar;
 
-        // Reminders (replace existing)
-        if (ev.Alarms != null)
+        // Reminders: an alarm whose offset still matches a requested reminder is kept as it is, so an absolute-date
+        // alarm ("at 9:00 Monday"), which reads back as an offset from the start, survives an unrelated update rather
+        // than being rebuilt as a relative one. The rest are removed, and new offsets added as relative alarms.
+        var requested = src.Reminders.Select(x => x.Offset).ToList();
+        foreach (var (alarm, offset) in existingAlarms)
         {
-            foreach (var existing in ev.Alarms)
-                ev.RemoveAlarm(existing);
+            if (!requested.Remove(offset))
+                ev.RemoveAlarm(alarm);
         }
-        foreach (var reminder in src.Reminders)
-            ev.AddAlarm(EKAlarm.FromTimeInterval(-reminder.Offset.TotalSeconds));
+        foreach (var offset in requested)
+            ev.AddAlarm(EKAlarm.FromTimeInterval(-offset.TotalSeconds));
 
         // NOTE: EventKit does not allow setting attendees programmatically - src.Attendees is ignored on Apple.
     }
@@ -369,7 +383,7 @@ public class CalendarStoreImpl : ICalendarStore
         if (ev.Alarms != null)
         {
             foreach (var alarm in ev.Alarms)
-                result.Reminders.Add(new EventReminder(TimeSpan.FromSeconds(-alarm.RelativeOffset)));
+                result.Reminders.Add(new EventReminder(ReadOffset(alarm, ev.StartDate)));
         }
 
         if (ev.Attendees != null)
@@ -383,6 +397,12 @@ public class CalendarStoreImpl : ICalendarStore
 
         return result;
     }
+
+    // an absolute-date alarm has no relative offset (it reads 0), so it is expressed as its distance before the start
+    static TimeSpan ReadOffset(EKAlarm alarm, NSDate? start)
+        => alarm.AbsoluteDate != null && start != null
+            ? TimeSpan.FromSeconds(start.SecondsSinceReferenceDate - alarm.AbsoluteDate.SecondsSinceReferenceDate)
+            : TimeSpan.FromSeconds(-alarm.RelativeOffset);
 
     static EventAttendee ToAttendee(EKParticipant p) => new()
     {

@@ -59,9 +59,20 @@ public sealed class BrowserPrinterConnection : IPrinterConnection, IAsyncDisposa
             if (opened is null)
                 throw new OperationCanceledException("The user dismissed the browser device chooser.");
 
-            var description = await opened
-                .InvokeAsync<BrowserPrinterDescription>("describe", cancellationToken)
-                .ConfigureAwait(false);
+            BrowserPrinterDescription description;
+            try
+            {
+                description = await opened
+                    .InvokeAsync<BrowserPrinterDescription>("describe", cancellationToken)
+                    .ConfigureAwait(false);
+            }
+            catch
+            {
+                // the device is already open (USB interface claimed, GATT connected) - release it, or the next
+                // request fails with "device busy" until the page reloads
+                await CloseQuietly(opened).ConfigureAwait(false);
+                throw;
+            }
 
             this.handle = opened;
             this.Name = description.Name;
@@ -75,6 +86,32 @@ public sealed class BrowserPrinterConnection : IPrinterConnection, IAsyncDisposa
             this.selfRef.Dispose();
             this.selfRef = null;
             throw;
+        }
+    }
+
+
+    static async Task CloseQuietly(IJSObjectReference opened)
+    {
+        try
+        {
+            await opened.InvokeVoidAsync("disconnect", CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (JSException)
+        {
+            // best effort - the describe failure is what the caller hears
+        }
+        catch (JSDisconnectedException)
+        {
+            // the circuit is gone and the device with it
+        }
+
+        try
+        {
+            await opened.DisposeAsync().ConfigureAwait(false);
+        }
+        catch (JSDisconnectedException)
+        {
+            // nothing left to release
         }
     }
 

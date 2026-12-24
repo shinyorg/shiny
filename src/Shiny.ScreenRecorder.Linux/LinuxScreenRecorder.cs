@@ -167,7 +167,8 @@ public class LinuxScreenRecorder : AbstractScreenRecorder, IAsyncDisposable
                 outputPath,
                 monitor,
                 request.IncludeMicrophone,
-                fixedSize: sizeKnown
+                fixedSize: sizeKnown,
+                maxWidth: request.MaxWidth
             );
 
             this.logger.EncoderCommandBuilt(command.Display);

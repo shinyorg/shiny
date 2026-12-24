@@ -415,6 +415,9 @@ session.Faulted += (_, e) =>
 - `Stop` twice returns the same result. `Stop` after `Cancel` throws - there is no output.
 - A `Stop` that fails throws, deletes the partial file (it would not play), and every later `Stop` throws a
   `ScreenRecorderException` whose `InnerException` is the original failure - it is not reported as a cancel.
+- `Stop(ct)`'s token only bounds how long the caller waits. The stop itself always runs to the end, so a
+  token that fires while the file is being finalised does not lose the recording: a later `Stop()` returns it.
+  Likewise a `Start(ct)` cancelled while the browser's picker is open stops the capture the user then picks.
 - Stopping is not instant. Flushing the encoder and writing the container index takes a moment on a
   long recording, and killing the process during it leaves a file with no index that will not play.
 

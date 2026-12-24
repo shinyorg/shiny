@@ -200,21 +200,6 @@ public class ContactStoreImpl(AndroidPlatform platform) : IContactStore
         }, ct);
     }
 
-    // The data kinds this model reads and writes. Update only replaces these, so rows the model does not cover
-    // (group memberships, IM/SIP addresses, other apps' custom rows) survive an update.
-    static readonly string[] ManagedMimeTypes =
-    [
-        CommonColumns.StructuredName.ContentItemType,
-        CommonColumns.Nickname.ContentItemType,
-        CommonColumns.Phone.ContentItemType,
-        CommonColumns.Email.ContentItemType,
-        CommonColumns.StructuredPostal.ContentItemType,
-        CommonColumns.Organization.ContentItemType,
-        CommonColumns.Note.ContentItemType,
-        CommonColumns.Relation.ContentItemType,
-        CommonColumns.Website.ContentItemType
-    ];
-
     public Task Update(Contact contact, CancellationToken ct = default)
     {
         return Task.Run(() =>
@@ -222,39 +207,68 @@ public class ContactStoreImpl(AndroidPlatform platform) : IContactStore
             if (string.IsNullOrWhiteSpace(contact.Id))
                 throw new ArgumentException("Contact.Id is required for update");
 
-            // A contact can aggregate several raw contacts (e.g. a Google and a local one). Reads merge all of them,
-            // so the merged values are written to the first raw contact and the managed rows of the others are
-            // removed - otherwise every phone/email would come back duplicated.
+            // A contact can aggregate several raw contacts (e.g. a Google, a WhatsApp and a local one), and reads merge
+            // all of them. Each value is therefore written back to the row it was read from, changing only the columns
+            // the model carries - deleting and re-inserting would drop what the model does not hold (phonetic names,
+            // PO box, the default number, types outside the enums) and move values into another app's raw contact.
             var rawContactIds = GetRawContactIds(contact.Id);
             if (rawContactIds.Count == 0)
                 throw new InvalidOperationException($"No raw contact found for contact ID {contact.Id}");
 
-            var rawContactId = rawContactIds[0];
+            // new values go to the raw contact least likely to be rewritten by another app's sync adapter
+            var targetRawContactId = PickWritableRawContact(rawContactIds);
             var rawArgs = rawContactIds.Select(x => x.ToString()).ToArray();
             var rawIn = DataColumns.InterfaceConsts.RawContactId + " IN (" + string.Join(",", rawArgs.Select(_ => "?")) + ")";
+            var rows = ReadExistingRows(rawIn, rawArgs);
 
-            var ops = new List<ContentProviderOperation>
-            {
-                ContentProviderOperation
-                    .NewDelete(DataColumns.ContentUri!)!
-                    .WithSelection(
-                        rawIn + " AND " + DataColumns.InterfaceConsts.Mimetype + " IN (" + string.Join(",", ManagedMimeTypes.Select(_ => "?")) + ")",
-                        rawArgs.Concat(ManagedMimeTypes).ToArray())!
-                    .Build()!
-            };
+            var ops = new List<ContentProviderOperation>();
 
-            // Only the dates this store could read are replaced; a value in a format it cannot parse never reached
-            // the Contact, so deleting it would lose it.
-            var readableDateRows = GetReadableDateRowIds(rawIn, rawArgs);
-            if (readableDateRows.Count > 0)
-            {
-                ops.Add(ContentProviderOperation
-                    .NewDelete(DataColumns.ContentUri!)!
-                    .WithSelection(
-                        DataColumns.InterfaceConsts.Id + " IN (" + string.Join(",", readableDateRows.Select(_ => "?")) + ")",
-                        readableDateRows.ToArray())!
-                    .Build()!);
-            }
+            // single values: every existing row is brought to the model's value (reads take any of them)
+            ReconcileSingle(ops, Rows(rows, CommonColumns.StructuredName.ContentItemType), contact, targetRawContactId, NameChanges, AddStructuredNameInsertDirect);
+            ReconcileSingle(ops, Rows(rows, CommonColumns.Nickname.ContentItemType), string.IsNullOrWhiteSpace(contact.Nickname) ? null : contact.Nickname, targetRawContactId,
+                (nick, row) => Changes(row, (1, nick)),
+                (o, nick, raw) => o.Add(Insert(raw, CommonColumns.Nickname.ContentItemType).WithValue(CommonColumns.Nickname.Name, nick).Build()!));
+            ReconcileSingle(ops, Rows(rows, CommonColumns.Organization.ContentItemType), contact.Organization, targetRawContactId,
+                (org, row) => Changes(row, (1, org.Company), (4, org.Title), (5, org.Department)),
+                AddOrganizationInsertDirect);
+            ReconcileSingle(ops, Rows(rows, CommonColumns.Note.ContentItemType), string.IsNullOrWhiteSpace(contact.Note) ? null : contact.Note, targetRawContactId,
+                (note, row) => Changes(row, (1, note)),
+                AddNoteInsertDirect);
+
+            // multi values: matched to the rows they came from
+            Reconcile(ops, Rows(rows, CommonColumns.Phone.ContentItemType), contact.Phones, targetRawContactId,
+                x => RowReconciler.Key(x.Number), r => RowReconciler.Key(r[1]),
+                (x, r) => Changes(r, (1, x.Number)).Concat(TypeChanges(r, FromAndroidPhoneType(r.Type) == x.Type, ToAndroidPhoneType(x.Type), x.Label)),
+                AddPhoneInsertDirect);
+
+            Reconcile(ops, Rows(rows, CommonColumns.Email.ContentItemType), contact.Emails, targetRawContactId,
+                x => RowReconciler.Key(x.Address), r => RowReconciler.Key(r[1]),
+                (x, r) => Changes(r, (1, x.Address)).Concat(TypeChanges(r, FromAndroidEmailType(r.Type) == x.Type, ToAndroidEmailType(x.Type), x.Label)),
+                AddEmailInsertDirect);
+
+            Reconcile(ops, Rows(rows, CommonColumns.StructuredPostal.ContentItemType), contact.Addresses, targetRawContactId,
+                x => RowReconciler.Key(x.Street, x.City, x.State, x.PostalCode, x.Country), r => RowReconciler.Key(r[4], r[7], r[8], r[9], r[10]),
+                (x, r) => Changes(r, (4, x.Street), (7, x.City), (8, x.State), (9, x.PostalCode), (10, x.Country))
+                    .Concat(TypeChanges(r, FromAndroidAddressType(r.Type) == x.Type, ToAndroidAddressType(x.Type), x.Label)),
+                AddAddressInsertDirect);
+
+            // only the dates this store could read take part; a value in a format it cannot parse never reached the
+            // Contact, so it is left alone rather than deleted
+            Reconcile(ops, Rows(rows, CommonColumns.Event.ContentItemType).Where(r => ContactDates.Parse(r[1]) != null).ToList(), contact.Dates, targetRawContactId,
+                x => ContactDates.Format(x.Date), r => ContactDates.Format(ContactDates.Parse(r[1])!.Value),
+                (x, r) => DateChanges(r, x.Date)
+                    .Concat(TypeChanges(r, FromAndroidEventType(r.Type) == x.Type, ToAndroidEventType(x.Type), x.Label)),
+                AddDateInsertDirect);
+
+            Reconcile(ops, Rows(rows, CommonColumns.Relation.ContentItemType), contact.Relationships, targetRawContactId,
+                x => RowReconciler.Key(x.Name), r => RowReconciler.Key(r[1]),
+                (x, r) => Changes(r, (1, x.Name)).Concat(TypeChanges(r, FromAndroidRelationType(r.Type) == x.Type, ToAndroidRelationType(x.Type), x.Label)),
+                AddRelationshipInsertDirect);
+
+            Reconcile(ops, Rows(rows, CommonColumns.Website.ContentItemType), contact.Websites, targetRawContactId,
+                x => RowReconciler.Key(x.Url), r => RowReconciler.Key(r[1]),
+                (x, r) => Changes(r, (1, x.Url), (3, x.Label)),
+                AddWebsiteInsertDirect);
 
             // Bulk reads only load the thumbnail, so a null Photo means "unchanged", not "remove the photo".
             if (contact.Photo != null && contact.Photo.Length > 0)
@@ -265,72 +279,260 @@ public class ContactStoreImpl(AndroidPlatform platform) : IContactStore
                         rawIn + " AND " + DataColumns.InterfaceConsts.Mimetype + " = ?",
                         rawArgs.Append(CommonColumns.Photo.ContentItemType).ToArray())!
                     .Build()!);
+
+                AddPhotoInsertDirect(ops, contact.Photo, targetRawContactId);
             }
 
-            // Re-insert all managed data rows
-            AddStructuredNameInsertDirect(ops, contact, rawContactId);
-
-            if (!string.IsNullOrWhiteSpace(contact.Nickname))
-            {
-                ops.Add(ContentProviderOperation
-                    .NewInsert(DataColumns.ContentUri)!
-                    .WithValue(DataColumns.InterfaceConsts.RawContactId, rawContactId)
-                    .WithValue(DataColumns.InterfaceConsts.Mimetype, CommonColumns.Nickname.ContentItemType)
-                    .WithValue(CommonColumns.Nickname.Name, contact.Nickname)
-                    .Build()!);
-            }
-
-            foreach (var phone in contact.Phones)
-                AddPhoneInsertDirect(ops, phone, rawContactId);
-
-            foreach (var email in contact.Emails)
-                AddEmailInsertDirect(ops, email, rawContactId);
-
-            foreach (var address in contact.Addresses)
-                AddAddressInsertDirect(ops, address, rawContactId);
-
-            if (contact.Organization != null)
-                AddOrganizationInsertDirect(ops, contact.Organization, rawContactId);
-
-            if (!string.IsNullOrWhiteSpace(contact.Note))
-                AddNoteInsertDirect(ops, contact.Note, rawContactId);
-
-            foreach (var date in contact.Dates)
-                AddDateInsertDirect(ops, date, rawContactId);
-
-            foreach (var rel in contact.Relationships)
-                AddRelationshipInsertDirect(ops, rel, rawContactId);
-
-            foreach (var website in contact.Websites)
-                AddWebsiteInsertDirect(ops, website, rawContactId);
-
-            if (contact.Photo != null && contact.Photo.Length > 0)
-                AddPhotoInsertDirect(ops, contact.Photo, rawContactId);
-
-            Resolver.ApplyBatch(ContactsContract.Authority, ops);
+            if (ops.Count > 0)
+                Resolver.ApplyBatch(ContactsContract.Authority, ops);
         }, ct);
     }
 
-    static List<string> GetReadableDateRowIds(string rawIn, string[] rawArgs)
+    // ── Update: row reconciliation ───────────────────────────────────
+
+    /// <summary>A data row as stored: its id, raw contact, mimetype and data1..data10 (index 1-10).</summary>
+    sealed class DataRow(long id, long rawContactId, string mimeType, string?[] data)
     {
-        var ids = new List<string>();
+        public long Id => id;
+        public long RawContactId => rawContactId;
+        public string MimeType => mimeType;
+        public string? this[int column] => data[column];
+
+        // data2 is the TYPE column for every typed kind
+        public int Type => int.TryParse(data[2], out var type) ? type : 0;
+    }
+
+    static List<DataRow> ReadExistingRows(string rawIn, string[] rawArgs)
+    {
+        var mimeTypes = new[]
+        {
+            CommonColumns.StructuredName.ContentItemType,
+            CommonColumns.Nickname.ContentItemType,
+            CommonColumns.Phone.ContentItemType,
+            CommonColumns.Email.ContentItemType,
+            CommonColumns.StructuredPostal.ContentItemType,
+            CommonColumns.Organization.ContentItemType,
+            CommonColumns.Note.ContentItemType,
+            CommonColumns.Event.ContentItemType,
+            CommonColumns.Relation.ContentItemType,
+            CommonColumns.Website.ContentItemType
+        };
+
+        var rows = new List<DataRow>();
         using var cursor = Resolver.Query(
             DataColumns.ContentUri!,
-            [DataColumns.InterfaceConsts.Id, CommonColumns.Event.StartDate],
-            rawIn + " AND " + DataColumns.InterfaceConsts.Mimetype + " = ?",
-            rawArgs.Append(CommonColumns.Event.ContentItemType).ToArray(),
-            null
+            [
+                DataColumns.InterfaceConsts.Id,
+                DataColumns.InterfaceConsts.RawContactId,
+                DataColumns.InterfaceConsts.Mimetype,
+                DataColumns.InterfaceConsts.Data1,
+                DataColumns.InterfaceConsts.Data2,
+                DataColumns.InterfaceConsts.Data3,
+                DataColumns.InterfaceConsts.Data4,
+                DataColumns.InterfaceConsts.Data5,
+                DataColumns.InterfaceConsts.Data6,
+                DataColumns.InterfaceConsts.Data7,
+                DataColumns.InterfaceConsts.Data8,
+                DataColumns.InterfaceConsts.Data9,
+                DataColumns.InterfaceConsts.Data10
+            ],
+            rawIn + " AND " + DataColumns.InterfaceConsts.Mimetype + " IN (" + string.Join(",", mimeTypes.Select(_ => "?")) + ")",
+            rawArgs.Concat(mimeTypes).ToArray(),
+            DataColumns.InterfaceConsts.Id + " ASC"
         );
         if (cursor == null)
-            return ids;
+            return rows;
 
         while (cursor.MoveToNext())
         {
-            var id = cursor.GetString(0);
-            if (id != null && ContactDates.Parse(cursor.GetString(1)) != null)
-                ids.Add(id);
+            var data = new string?[11];
+            for (var i = 1; i <= 10; i++)
+                data[i] = cursor.GetString(2 + i);
+
+            rows.Add(new DataRow(cursor.GetLong(0), cursor.GetLong(1), cursor.GetString(2) ?? string.Empty, data));
         }
-        return ids;
+        return rows;
+    }
+
+    static List<DataRow> Rows(List<DataRow> rows, string mimeType)
+        => rows.Where(x => x.MimeType == mimeType).ToList();
+
+    /// <summary>
+    /// The raw contact new values are inserted into: a local or Google one where there is one, as third-party sync
+    /// adapters (WhatsApp, Signal, Exchange) rewrite their own raw contacts and would drop what was added there.
+    /// </summary>
+    static long PickWritableRawContact(List<long> rawContactIds)
+    {
+        var ranks = new Dictionary<long, int>();
+        using (var cursor = Resolver.Query(
+            RawContactsColumns.ContentUri!,
+            [RawContactsColumns.InterfaceConsts.Id, RawContactsColumns.InterfaceConsts.AccountType],
+            RawContactsColumns.InterfaceConsts.Id + " IN (" + string.Join(",", rawContactIds.Select(_ => "?")) + ")",
+            rawContactIds.Select(x => x.ToString()).ToArray(),
+            null))
+        {
+            while (cursor != null && cursor.MoveToNext())
+                ranks[cursor.GetLong(0)] = RankAccountType(cursor.GetString(1));
+        }
+
+        return rawContactIds
+            .OrderBy(x => ranks.TryGetValue(x, out var rank) ? rank : int.MaxValue)
+            .ThenBy(x => x)
+            .First();
+    }
+
+    static int RankAccountType(string? accountType)
+    {
+        if (string.IsNullOrEmpty(accountType))
+            return 0; // the device's own (unsynced) contacts
+
+        if (accountType == "com.google")
+            return 1;
+
+        // OEM device-local accounts (vnd.sec.contact.phone, com.android.localphone, ...)
+        if (accountType.Contains("phone", StringComparison.OrdinalIgnoreCase) || accountType.Contains("local", StringComparison.OrdinalIgnoreCase))
+            return 2;
+
+        return 3;
+    }
+
+    static void Reconcile<T>(
+        List<ContentProviderOperation> ops,
+        List<DataRow> rows,
+        IEnumerable<T> items,
+        long targetRawContactId,
+        Func<T, string> itemKey,
+        Func<DataRow, string> rowKey,
+        Func<T, DataRow, IEnumerable<(string Column, Java.Lang.Object? Value)>> changes,
+        Action<List<ContentProviderOperation>, T, long> insert)
+    {
+        var plan = RowReconciler.Match(items, rows, itemKey, rowKey);
+
+        foreach (var (item, row) in plan.Matched)
+            AddUpdate(ops, row, changes(item, row));
+
+        foreach (var item in plan.Inserts)
+            insert(ops, item, targetRawContactId);
+
+        foreach (var row in plan.Deletes)
+            AddDelete(ops, row);
+    }
+
+    static void ReconcileSingle<T>(
+        List<ContentProviderOperation> ops,
+        List<DataRow> rows,
+        T? item,
+        long targetRawContactId,
+        Func<T, DataRow, IEnumerable<(string Column, Java.Lang.Object? Value)>> changes,
+        Action<List<ContentProviderOperation>, T, long> insert) where T : class
+    {
+        if (item == null)
+        {
+            foreach (var row in rows)
+                AddDelete(ops, row);
+        }
+        else if (rows.Count == 0)
+        {
+            insert(ops, item, targetRawContactId);
+        }
+        else
+        {
+            foreach (var row in rows)
+                AddUpdate(ops, row, changes(item, row));
+        }
+    }
+
+    static void AddUpdate(List<ContentProviderOperation> ops, DataRow row, IEnumerable<(string Column, Java.Lang.Object? Value)> changes)
+    {
+        var list = changes.ToList();
+        if (list.Count == 0)
+            return;
+
+        var builder = ContentProviderOperation
+            .NewUpdate(DataColumns.ContentUri!)!
+            .WithSelection(DataColumns.InterfaceConsts.Id + " = ?", [row.Id.ToString()])!;
+
+        foreach (var (column, value) in list)
+            builder = builder.WithValue(column, value)!;
+
+        ops.Add(builder.Build()!);
+    }
+
+    static void AddDelete(List<ContentProviderOperation> ops, DataRow row)
+        => ops.Add(ContentProviderOperation
+            .NewDelete(DataColumns.ContentUri!)!
+            .WithSelection(DataColumns.InterfaceConsts.Id + " = ?", [row.Id.ToString()])!
+            .Build()!);
+
+    static ContentProviderOperation.Builder Insert(long rawContactId, string mimeType)
+        => ContentProviderOperation
+            .NewInsert(DataColumns.ContentUri)!
+            .WithValue(DataColumns.InterfaceConsts.RawContactId, rawContactId)!
+            .WithValue(DataColumns.InterfaceConsts.Mimetype, mimeType)!;
+
+    static string DataColumn(int column) => "data" + column;
+
+    static Java.Lang.Object? JavaString(string? value) => value == null ? null : new Java.Lang.String(value);
+
+    /// <summary>The value columns whose stored text differs from the model's.</summary>
+    static IEnumerable<(string Column, Java.Lang.Object? Value)> Changes(DataRow row, params (int Column, string? Value)[] values)
+        => values
+            .Where(x => !RowReconciler.Same(row[x.Column], x.Value))
+            .Select(x => (DataColumn(x.Column), JavaString(x.Value)))
+            .ToList();
+
+    // compared as dates, so a row stored in another accepted format is not rewritten for nothing
+    static IEnumerable<(string Column, Java.Lang.Object? Value)> DateChanges(DataRow row, DateOnly date)
+    {
+        var stored = ContactDates.Parse(row[1]);
+        if (stored == date)
+            return [];
+
+        return [(DataColumn(1), JavaString(ContactDates.Format(date)))];
+    }
+
+    /// <summary>
+    /// TYPE / LABEL, written only when the row does not already read as the model's type and label - so a type
+    /// outside the enums (a work mobile, a domestic partner) that reads back unchanged keeps its stored value.
+    /// </summary>
+    static IEnumerable<(string Column, Java.Lang.Object? Value)> TypeChanges(DataRow row, bool sameType, int type, string? label)
+    {
+        if (sameType && RowReconciler.Same(row[3], label))
+            return [];
+
+        return [(DataColumn(2), new Java.Lang.Integer(type)), (DataColumn(3), JavaString(label))];
+    }
+
+    static IEnumerable<(string Column, Java.Lang.Object? Value)> NameChanges(Contact contact, DataRow row)
+    {
+        var partsChanged =
+            !RowReconciler.Same(row[2], contact.GivenName) ||
+            !RowReconciler.Same(row[3], contact.FamilyName) ||
+            !RowReconciler.Same(row[4], contact.NamePrefix) ||
+            !RowReconciler.Same(row[5], contact.MiddleName) ||
+            !RowReconciler.Same(row[6], contact.NameSuffix);
+
+        var displayName = StructuredDisplayName(contact);
+
+        // the parts only - phonetic names (data7-9) are kept
+        if (partsChanged)
+        {
+            return
+            [
+                (DataColumn(1), JavaString(displayName)),
+                (DataColumn(2), JavaString(contact.GivenName)),
+                (DataColumn(3), JavaString(contact.FamilyName)),
+                (DataColumn(4), JavaString(contact.NamePrefix)),
+                (DataColumn(5), JavaString(contact.MiddleName)),
+                (DataColumn(6), JavaString(contact.NameSuffix))
+            ];
+        }
+
+        // no parts at all: the display name is the whole name
+        if (displayName != null && !RowReconciler.Same(row[1], displayName))
+            return [(DataColumn(1), JavaString(displayName))];
+
+        return [];
     }
 
     public Task Delete(string contactId, CancellationToken ct = default)

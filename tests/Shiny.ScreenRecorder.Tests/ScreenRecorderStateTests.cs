@@ -278,6 +278,31 @@ public class ScreenRecorderStateTests
 
 
     [Fact]
+    public async Task AStopWhoseCallerGivesUpStillFinishesTheRecording()
+    {
+        var recorder = new FakeScreenRecorder(Full);
+        var recording = await recorder.Start(new ScreenRecordingRequest());
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        recorder.Current!.StopGate = gate;
+
+        using var cts = new CancellationTokenSource();
+        var first = recording.Stop(cts.Token);
+        await cts.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => first);
+        Assert.Equal(0, recorder.Current.DeleteCount);
+
+        var second = recording.Stop();
+        gate.SetResult();
+        var result = await second;
+
+        Assert.Equal(1234, result.ByteSize);
+        Assert.Equal(1, recorder.Current.StopCount);
+        Assert.Equal(0, recorder.Current.DeleteCount);
+        Assert.Equal(ScreenRecorderState.Idle, recorder.State);
+    }
+
+
+    [Fact]
     public async Task MaxDurationStopsTheRecordingAndReportsIt()
     {
         var recorder = new FakeScreenRecorder(Full);

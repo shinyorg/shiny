@@ -240,6 +240,25 @@ public class CalendarStoreImpl(AndroidPlatform platform) : ICalendarStore
             ?? throw new InvalidOperationException($"Event with Id '{eventId}' not found.");
 
         var uri = ContentUris.WithAppendedId(EventsColumns.ContentUri!, id);
+
+        // a moved/edited occurrence is an exception row; deleting it outright would bring the original occurrence back
+        // at its old time, so it is cancelled instead (or, for "this and future", the series is cut at its original start)
+        if (row.IsException)
+        {
+            var seriesId = row.OriginalId!.Value;
+            var series = deleteSeries ? ReadEventRow(seriesId) : null;
+            if (series is { IsRecurring: true })
+            {
+                DeleteFromSeries(seriesId, series, row.OriginalInstanceTime!.Value, true);
+                return;
+            }
+
+            var cancelled = new ContentValues();
+            cancelled.Put(EventsColumns.InterfaceConsts.Status, (int)EventsStatus.Canceled);
+            Resolver.Update(uri!, cancelled, null, null);
+            return;
+        }
+
         if (!row.IsRecurring)
         {
             Resolver.Delete(uri!, null, null);
@@ -247,7 +266,12 @@ public class CalendarStoreImpl(AndroidPlatform platform) : ICalendarStore
         }
 
         // a series id (rather than an occurrence id) stands for the series' first occurrence
-        var instanceTime = occurrence?.ToUnixTimeMilliseconds() ?? row.Dtstart;
+        DeleteFromSeries(id, row, occurrence?.ToUnixTimeMilliseconds() ?? row.Dtstart, deleteSeries);
+    }, ct);
+
+    static void DeleteFromSeries(long id, EventRow row, long instanceTime, bool deleteSeries)
+    {
+        var uri = ContentUris.WithAppendedId(EventsColumns.ContentUri!, id);
 
         if (deleteSeries)
         {
@@ -276,7 +300,7 @@ public class CalendarStoreImpl(AndroidPlatform platform) : ICalendarStore
 
         var exceptionUri = ContentUris.WithAppendedId(EventsColumns.ContentExceptionUri!, id);
         Resolver.Insert(exceptionUri!, cancel);
-    }, ct);
+    }
 
     // ── Calendar reading ─────────────────────────────────────────────
 
@@ -456,7 +480,9 @@ public class CalendarStoreImpl(AndroidPlatform platform) : ICalendarStore
                 EventsColumns.InterfaceConsts.Rrule,
                 EventsColumns.InterfaceConsts.Dtstart,
                 EventsColumns.InterfaceConsts.AllDay,
-                EventsColumns.InterfaceConsts.EventTimezone
+                EventsColumns.InterfaceConsts.EventTimezone,
+                EventsColumns.InterfaceConsts.OriginalId,
+                EventsColumns.InterfaceConsts.OriginalInstanceTime
             ],
             EventsColumns.InterfaceConsts.Id + " = ?",
             [eventId.ToString()],
@@ -465,12 +491,22 @@ public class CalendarStoreImpl(AndroidPlatform platform) : ICalendarStore
         if (cursor == null || !cursor.MoveToFirst())
             return null;
 
-        return new EventRow(cursor.GetString(0), cursor.GetLong(1), cursor.GetInt(2) == 1, cursor.GetString(3));
+        return new EventRow(
+            cursor.GetString(0),
+            cursor.GetLong(1),
+            cursor.GetInt(2) == 1,
+            cursor.GetString(3),
+            cursor.IsNull(4) ? null : cursor.GetLong(4),
+            cursor.IsNull(5) ? null : cursor.GetLong(5)
+        );
     }
 
-    sealed record EventRow(string? Rrule, long Dtstart, bool AllDay, string? Timezone)
+    sealed record EventRow(string? Rrule, long Dtstart, bool AllDay, string? Timezone, long? OriginalId = null, long? OriginalInstanceTime = null)
     {
         public bool IsRecurring => !string.IsNullOrWhiteSpace(this.Rrule);
+
+        /// <summary>A modified occurrence of a series: its own row, pointing back at the series and the start it replaced.</summary>
+        public bool IsException => this.OriginalId != null && this.OriginalInstanceTime != null;
     }
 
     static void LoadChildren(List<(long EventId, CalendarEvent Event)> events)

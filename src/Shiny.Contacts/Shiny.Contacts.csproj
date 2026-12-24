@@ -16,4 +16,8 @@
         <ProjectReference Include="..\Shiny.Core\Shiny.Core.csproj" />
     </ItemGroup>
 
+    <ItemGroup>
+        <InternalsVisibleTo Include="Shiny.Contacts.Tests" />
+    </ItemGroup>
+
 </Project>

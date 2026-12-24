@@ -127,7 +127,9 @@ if (access != AccessState.Available)
 var current = calendarStore.GetCurrentAccess();
 ```
 
-`CalendarAccessType`: `ReadOnly`, `WriteOnly` (iOS 17+ add-only), `ReadWrite` (default).
+`CalendarAccessType`: `ReadOnly`, `WriteOnly` (iOS 17+ add-only), `ReadWrite` (default). An app that has
+write-only access can call `RequestAccess(CalendarAccessType.ReadWrite)` later to show the iOS 17+ / macOS 14+
+upgrade prompt.
 
 - `AccessState.Available` — access granted
 - `AccessState.Restricted` — partial (e.g. iOS write-only, or Android read-only/write-only)
@@ -306,16 +308,17 @@ Platform behaviour:
 |---|---|---|
 | iOS / Mac Catalyst / macOS | `EKSpan.ThisEvent` | `EKSpan.FutureEvents` |
 | Android | Inserts a cancellation exception for the occurrence | Ends the series before the occurrence (`RRULE` `UNTIL`); deletes the series when it is the first occurrence |
-| Windows | Deletes the appointment — no per-instance delete exists in `AppointmentStore`, so the flag has no effect | Same |
+| Windows | Deletes that instance (`DeleteAppointmentInstanceAsync`); a series id deletes the appointment | Deletes the appointment and its recurrence |
 
 #### Recurring event ids
 
 `GetEvents` / `Query()` return every occurrence inside the window (Android reads the `Instances`
-table, Apple expands with `EventsMatching`). All occurrences of a series share the platform event id,
+table, Apple expands with `EventsMatching`, Windows with `FindAppointmentsAsync`). All occurrences of a series share the platform event id,
 so an occurrence carries an **occurrence id** - `{eventId}|{original start, unix ms}`. Pass it back
 unchanged: `GetEvent`, `UpdateEvent` and `DeleteEvent` use it to reach exactly that occurrence
 (Android writes an exception row, Apple saves/removes that occurrence with `EKSpan.ThisEvent` /
-`FutureEvents`). Treat ids as opaque strings - don't parse or build them. A plain series id (from an
+`FutureEvents`, Windows saves or deletes that appointment instance). Deleting a moved/edited occurrence
+cancels it rather than bringing the original occurrence back. Treat ids as opaque strings - don't parse or build them. A plain series id (from an
 older read or stored elsewhere) still works: `GetEvent` returns the first occurrence, and `UpdateEvent`
 with a series id edits **the whole series** on every platform (Apple saves with `EKSpan.FutureEvents` from
 the first occurrence, Android updates the series row). `UpdateEvent` with a null `CalendarId` leaves the

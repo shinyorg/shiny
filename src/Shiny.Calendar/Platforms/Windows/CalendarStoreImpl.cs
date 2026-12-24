@@ -185,6 +185,7 @@ public class CalendarStoreImpl : ICalendarStore
         options.FetchProperties.Add(AppointmentProperties.Organizer);
         options.FetchProperties.Add(AppointmentProperties.Recurrence);
         options.FetchProperties.Add(AppointmentProperties.Uri);
+        options.FetchProperties.Add(AppointmentProperties.OriginalStartTime);
         if (!string.IsNullOrWhiteSpace(calendarId))
             options.CalendarIds.Add(calendarId);
 
@@ -197,7 +198,11 @@ public class CalendarStoreImpl : ICalendarStore
         var store = await this.GetReadStore();
         try
         {
-            var appt = await store.GetAppointmentAsync(eventId);
+            // an occurrence id (see ToEvent) names one instance of a series
+            var (id, occurrence) = EventOccurrenceId.Decode(eventId);
+            var appt = occurrence is { } instanceStart
+                ? await store.GetAppointmentInstanceAsync(id, instanceStart)
+                : await store.GetAppointmentAsync(id);
             return appt == null ? null : ToEvent(appt);
         }
         catch
@@ -229,8 +234,14 @@ public class CalendarStoreImpl : ICalendarStore
         if (string.IsNullOrWhiteSpace(calendarEvent.Id))
             throw new ArgumentException("Event Id is required for update.", nameof(calendarEvent));
 
+        // FindAppointmentsAsync expands a series into instances that share the master's LocalId, so an instance carries
+        // its original start in its id - editing the 10th occurrence must save an exception for that instance, not
+        // move the whole series to start on that date
+        var (id, occurrence) = EventOccurrenceId.Decode(calendarEvent.Id);
         var cal = await this.ResolveWritableCalendar(calendarEvent.CalendarId);
-        var appt = await cal.GetAppointmentAsync(calendarEvent.Id)
+        var appt = (occurrence is { } instanceStart
+                ? await cal.GetAppointmentInstanceAsync(id, instanceStart)
+                : await cal.GetAppointmentAsync(id))
             ?? throw new NotSupportedException("Only events in an app-owned calendar can be updated on Windows.");
 
         Populate(appt, calendarEvent);
@@ -239,16 +250,20 @@ public class CalendarStoreImpl : ICalendarStore
 
     public async Task DeleteEvent(string eventId, bool deleteSeries = false, CancellationToken ct = default)
     {
+        var (id, occurrence) = EventOccurrenceId.Decode(eventId);
         var store = await this.GetWriteStore();
         var appCals = await store.FindAppointmentCalendarsAsync();
         foreach (var cal in appCals)
         {
-            var appt = await cal.GetAppointmentAsync(eventId);
+            var appt = await cal.GetAppointmentAsync(id);
             if (appt != null)
             {
-                // AppointmentStore has no per-instance delete for an app-owned calendar - removing the
-                // appointment removes its recurrence with it, so deleteSeries makes no difference here.
-                await cal.DeleteAppointmentAsync(eventId);
+                // one occurrence of a series is removed on its own; a series id, or deleteSeries, removes the
+                // appointment and its recurrence with it
+                if (occurrence is { } instanceStart && !deleteSeries)
+                    await cal.DeleteAppointmentInstanceAsync(id, instanceStart);
+                else
+                    await cal.DeleteAppointmentAsync(id);
                 return;
             }
         }
@@ -314,7 +329,10 @@ public class CalendarStoreImpl : ICalendarStore
     {
         var evt = new CalendarEvent
         {
-            Id = appt.LocalId,
+            // an instance of a series shares the master's LocalId; its original start tells the instances apart
+            Id = appt.OriginalStartTime is { } originalStart
+                ? EventOccurrenceId.Encode(appt.LocalId, originalStart)
+                : appt.LocalId,
             CalendarId = appt.CalendarId,
             Title = appt.Subject ?? string.Empty,
             Description = appt.Details,

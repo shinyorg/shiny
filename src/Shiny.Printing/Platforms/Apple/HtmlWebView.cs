@@ -19,6 +19,7 @@ sealed class HtmlWebView : WKNavigationDelegate
 
     readonly TaskCompletionSource<WKWebView> tcs = new();
     readonly WKWebView webView;
+    CancellationTokenRegistration cancellation;
 
 
     HtmlWebView(CGRect frame)
@@ -41,8 +42,10 @@ sealed class HtmlWebView : WKNavigationDelegate
         var loader = new HtmlWebView(frame);
         lock (loading)
             loading.Add(loader);
+        // disposed on completion - with an app- or page-lifetime token the registration's closure would
+        // otherwise keep every loader and its WKWebView alive for as long as the token lives
         if (cancellationToken.CanBeCanceled)
-            cancellationToken.Register(() => loader.Complete(new OperationCanceledException(cancellationToken)));
+            loader.cancellation = cancellationToken.Register(() => loader.Complete(new OperationCanceledException(cancellationToken)));
 
         start(loader.webView);
         return loader.tcs.Task;
@@ -64,6 +67,9 @@ sealed class HtmlWebView : WKNavigationDelegate
         // cancellation can arrive off the main thread
         lock (loading)
             loading.Remove(this);
+
+        // Unregister, not Dispose: Dispose waits for a running callback, and this may be that callback
+        this.cancellation.Unregister();
 
         if (error == null)
             this.tcs.TrySetResult(this.webView);
