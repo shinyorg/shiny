@@ -50,7 +50,17 @@ public partial class Peripheral : ICanPairPeripherals
                     }
                 });
 
-            if (!this.Native.CreateBond())
+            // CreateBond returns false while a bond is already in progress - an encrypted read can make the OS start
+            // pairing on its own - so wait for that one's BOND_STATE_CHANGED instead of failing
+            var started = this.Native.CreateBond();
+            if (!started && this.Native.BondState == Bond.Bonded)
+            {
+                // finished between the check above and now - no further broadcast is coming
+                sub?.Dispose();
+                sub = null;
+                ob.Respond(true);
+            }
+            else if (!started && this.Native.BondState != Bond.Bonding)
             {
                 // throwing out of Subscribe never returns the disposer below, so the intent subscription leaked
                 sub?.Dispose();

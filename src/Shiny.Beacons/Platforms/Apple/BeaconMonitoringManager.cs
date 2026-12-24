@@ -44,9 +44,13 @@ public class BeaconMonitoringManager(
 
     volatile CLMonitor? monitor;
     readonly SemaphoreSlim monitorLock = new(1, 1);
-    readonly ConcurrentDictionary<string, byte> initialFires = new();
+    // identifiers that have had an event since the monitor was opened - the first one for a condition that was not just
+    // added is the cold-start replay. Recorded in the event handler itself: populated after RequestMonitorAsync, a
+    // replay delivered before that ran reached the delegate as a real transition.
+    readonly ConcurrentDictionary<string, byte> seenEvents = new();
     readonly ConcurrentDictionary<string, byte> freshConditions = new();
     CLServiceSession? session;
+    readonly object sessionLock = new();
 
 
     /// <inheritdoc />
@@ -168,6 +172,15 @@ public class BeaconMonitoringManager(
     /// <inheritdoc />
     public async Task StopAllMonitoring()
     {
+        // CLMonitor persists its conditions at the OS level - disposing the monitor alone left them monitored, waking
+        // or relaunching the app for regions it no longer has and counting against the condition limit
+        var mon = await this.GetMonitor().ConfigureAwait(false);
+        await platform.InvokeOnMainThreadAsync(() =>
+        {
+            foreach (var identifier in mon.MonitoredIdentifiers ?? [])
+                mon.RemoveCondition(identifier);
+        }).ConfigureAwait(false);
+
         await this.DestroyMonitor().ConfigureAwait(false);
         repository.Clear<BeaconRegion>();
         repository.Clear<BeaconMonitorState>();
@@ -212,7 +225,6 @@ public class BeaconMonitoringManager(
 
         // The first event of a condition the app has just added is its current state, not a replay of
         // an older one - it must not be swallowed like the cold-start replays are.
-        this.initialFires.TryRemove(region.Identifier, out _);
         this.freshConditions[region.Identifier] = 0;
         repository.Remove<BeaconMonitorState>(region.Identifier);
         mon.AddCondition(region.ToCondition(), region.Identifier);
@@ -221,12 +233,23 @@ public class BeaconMonitoringManager(
 
     void EnsureSession()
     {
-        if (this.session != null)
-            return;
+        // Start and StartMonitoring can both get here from any thread - a second session created by a race was never
+        // invalidated and kept an "always" session alive after StopAllMonitoring
+        lock (this.sessionLock)
+        {
+            if (this.session != null)
+                return;
 
+            this.session = this.CreateSession();
+        }
+    }
+
+
+    CLServiceSession CreateSession()
+    {
         // Background beacon monitoring is an "always" capability; a session is what tells
         // CoreLocation this app intends to keep monitoring while it is not in front of the user.
-        this.session = CLServiceSession.CreateSession(
+        return CLServiceSession.CreateSession(
             CLServiceSessionAuthorizationRequirement.Always,
             String.Empty,
             DispatchQueue.MainQueue,
@@ -276,15 +299,7 @@ public class BeaconMonitoringManager(
         {
             try
             {
-                var mon = await CLMonitor.RequestMonitorAsync(this.BuildConfiguration()).ConfigureAwait(false);
-
-                await platform.InvokeOnMainThreadAsync(() =>
-                {
-                    foreach (var id in mon.MonitoredIdentifiers ?? [])
-                        this.initialFires.TryAdd(id, 0);
-                }).ConfigureAwait(false);
-
-                return mon;
+                return await CLMonitor.RequestMonitorAsync(this.BuildConfiguration()).ConfigureAwait(false);
             }
             catch (Exception ex) when (attempt < maxAttempts)
             {
@@ -316,7 +331,7 @@ public class BeaconMonitoringManager(
                 }
 
                 var fresh = this.freshConditions.TryRemove(evt.Identifier, out _);
-                var initial = !fresh && this.initialFires.TryRemove(evt.Identifier, out _);
+                var initial = this.seenEvents.TryAdd(evt.Identifier, 0) && !fresh;
 
                 var region = repository.Get<BeaconRegion>(evt.Identifier);
                 if (region == null)
@@ -378,11 +393,14 @@ public class BeaconMonitoringManager(
         {
             this.monitor?.Dispose();
             this.monitor = null;
-            this.initialFires.Clear();
+            this.seenEvents.Clear();
             this.freshConditions.Clear();
 
-            this.session?.Invalidate();
-            this.session = null;
+            lock (this.sessionLock)
+            {
+                this.session?.Invalidate();
+                this.session = null;
+            }
         }
         finally
         {

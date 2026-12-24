@@ -116,8 +116,9 @@ on its own (Windows, Linux and Blazor restart the BLE scan as a startup task), a
 
 Where ranging, monitoring and Eddystone scanning are a BLE scan (Android, Windows, Linux, Blazor; Eddystone on Apple
 too) they share **one** scan - the platforms allow only one at a time. Ranging or `WhenFrameReceived()` while monitoring
-runs is fine (the scan switches to the low-latency configuration while anything ranges or reads Eddystone, then back to
-low power); never stop monitoring to range, and never start your own `IBleManager.Scan()` alongside them (that one is
+runs is fine (the scan switches to the low-latency configuration as soon as anything ranges or reads Eddystone, and
+back to low power about 10 seconds after the last one leaves; restarts are rate limited to stay under Android's 5 scan
+starts per 30 seconds, past which Android silently delivers nothing); never stop monitoring to range, and never start your own `IBleManager.Scan()` alongside them (that one is
 refused while theirs runs). A scan error ends every current subscription; subscribing again starts a fresh scan. On Linux, iBeacon and Eddystone data now reach the scan (BlueZ manufacturer and service data are parsed).
 
 On Linux or any plain-.NET host, register a `IBleManager` first (`AddBluetoothLE()` from
@@ -362,16 +363,26 @@ distance directly, so the filter and estimator are bypassed there — only the t
 
 **Android `AndroidManifest.xml`**
 ```xml
-<uses-permission android:name="android.permission.BLUETOOTH_SCAN"
-                 android:usesPermissionFlags="neverForLocation" />
+<!-- NO neverForLocation: Android filters beacon advertisements out of a scan declared that way -->
+<uses-permission android:name="android.permission.BLUETOOTH_SCAN" />
+<!-- required: RequestAccess returns NotSetup (and StartMonitoring throws) without both SCAN and CONNECT -->
+<uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+<!-- without neverForLocation, Android 12+ withholds scan results until fine location is granted -->
+<uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
 <uses-permission android:name="android.permission.BLUETOOTH_ADVERTISE" />
 <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 <!-- monitoring only -->
 <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
 <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
 ```
-The foreground service type is `connectedDevice`, **not** `location` — Android 14 rejects a mismatched
-type, and a BLE scan is not a location activity.
+- **Do not add `android:usesPermissionFlags="neverForLocation"` to `BLUETOOTH_SCAN`** in a beacon app (the generic
+  BLE guidance recommends it for non-location scanning) - Android documents that it filters beacons out of the scan.
+- When `ACCESS_FINE_LOCATION` is declared, the ranging and monitoring managers' `RequestAccess()` request it on
+  Android 12+ along with the Bluetooth permissions.
+- The foreground service type is `connectedDevice`, **not** `location` — Android 14 rejects a mismatched
+  type, and a BLE scan is not a location activity.
+- Monitoring keeps running after the app is swiped away (the foreground service no longer stops with the task), and
+  it comes back up in-process when the app is relaunched in the background.
 
 **Windows** — `bluetooth` capability in the app manifest for a packaged app.
 

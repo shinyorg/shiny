@@ -13,7 +13,9 @@ static class BleTests
         new("BLE: a chooser pick connects and lists characteristics", ChooserAndCharacteristics),
         new("BLE: an advertisement without a TX power reports none", AdvertisementWithoutTxPower),
         new("BLE: StopScan stops the browser scan", StopScanStopsTheBrowserScan),
-        new("BLE: two notify subscribers share one browser subscription", SharedNotifications)
+        new("BLE: two notify subscribers share one browser subscription", SharedNotifications),
+        new("BLE: a notify subscription kept across a reconnect resubscribes", NotificationsAfterReconnect),
+        new("BLE: GetService and GetDescriptor accept short UUIDs", ShortUuidLookups)
     ];
 
 
@@ -174,7 +176,8 @@ static class BleTests
         var first = new List<byte[]>();
         var second = new List<byte[]>();
         var firstSub = peripheral.NotifyCharacteristic("180D", "2A37").Subscribe(x => { lock (first) first.Add(x.Data!); });
-        var secondSub = peripheral.NotifyCharacteristic("180d", "2a37").Subscribe(x => { lock (second) second.Add(x.Data!); });
+        // the short and full spellings are one characteristic - ble.js keys them the same way
+        var secondSub = peripheral.NotifyCharacteristic("0000180d-0000-1000-8000-00805f9b34fb", "2a37").Subscribe(x => { lock (second) second.Add(x.Data!); });
 
         for (var i = 0; i < 100 && Volatile.Read(ref starts) == 0; i++)
             await Task.Delay(20);
@@ -198,6 +201,87 @@ static class BleTests
         for (var i = 0; i < 100 && Volatile.Read(ref stops) == 0; i++)
             await Task.Delay(20);
         Assert.Equal(1, Volatile.Read(ref stops), "stopNotifications once the last subscriber leaves");
+
+        await manager.DisposeAsync();
+    }
+
+
+    static async Task NotificationsAfterReconnect()
+    {
+        var starts = 0;
+        var js = new FakeJSRuntime()
+            .HandleImport()
+            .Handle("scanSupport", """{"advertisements":false,"chooser":true}""")
+            .Handle("requestDevice", Advertisement)
+            .Handle("connect", (string?)null)
+            .Handle("disconnect", (string?)null)
+            .Handle("startNotifications", _ =>
+            {
+                Interlocked.Increment(ref starts);
+                return null;
+            })
+            .Handle("stopNotifications", (string?)null);
+
+        var manager = new BrowserBleManager(js);
+        var scan = await manager.Scan().FirstAsync().ToTask().WaitAsync(TimeSpan.FromSeconds(5));
+        var peripheral = scan.Peripheral;
+        peripheral.Connect(null);
+        await peripheral.WhenStatusChanged().Where(x => x == ConnectionState.Connected).FirstAsync().ToTask().WaitAsync(TimeSpan.FromSeconds(5));
+
+        var received = new List<byte[]>();
+        var kept = peripheral.NotifyCharacteristic("180D", "2A37").Subscribe(x => { lock (received) received.Add(x.Data!); });
+        for (var i = 0; i < 100 && Volatile.Read(ref starts) == 0; i++)
+            await Task.Delay(20);
+        Assert.Equal(1, Volatile.Read(ref starts), "startNotifications on the first connection");
+
+        // the link drops (gattserverdisconnected) and comes back
+        var dotNet = js.DotNetObjectIdPassedTo("connect");
+        await js.InvokeDotNet(dotNet, "OnConnectionStateChanged", "[false]");
+        Assert.Equal(ConnectionState.Disconnected, peripheral.Status, "status after the drop");
+
+        peripheral.Connect(null);
+        await peripheral.WhenStatusChanged().Where(x => x == ConnectionState.Connected).FirstAsync().ToTask().WaitAsync(TimeSpan.FromSeconds(5));
+
+        // a subscriber joining now used to share the dead subscription, and startNotifications never ran again
+        var joined = new List<byte[]>();
+        var late = peripheral.NotifyCharacteristic("180D", "2A37").Subscribe(x => { lock (joined) joined.Add(x.Data!); });
+        for (var i = 0; i < 100 && Volatile.Read(ref starts) < 2; i++)
+            await Task.Delay(20);
+        await Task.Delay(100);
+        Assert.Equal(2, Volatile.Read(ref starts), "startNotifications on the new connection");
+
+        await js.InvokeDotNet(dotNet, "OnNotification", """["180D","2A37","AEg="]""");
+        Assert.Equal(1, received.Count, "kept subscriber notified");
+        Assert.Equal(1, joined.Count, "late subscriber notified");
+
+        kept.Dispose();
+        late.Dispose();
+        await manager.DisposeAsync();
+    }
+
+
+    static async Task ShortUuidLookups()
+    {
+        var js = new FakeJSRuntime()
+            .HandleImport()
+            .Handle("scanSupport", """{"advertisements":false,"chooser":true}""")
+            .Handle("requestDevice", Advertisement)
+            .Handle("connect", (string?)null)
+            .Handle("disconnect", (string?)null)
+            .Handle("getServices", """["0000180d-0000-1000-8000-00805f9b34fb"]""")
+            .Handle("getDescriptors", """["00002902-0000-1000-8000-00805f9b34fb"]""");
+
+        var manager = new BrowserBleManager(js);
+        var scan = await manager.Scan().FirstAsync().ToTask().WaitAsync(TimeSpan.FromSeconds(5));
+        var peripheral = scan.Peripheral;
+        peripheral.Connect(null);
+        await peripheral.WhenStatusChanged().Where(x => x == ConnectionState.Connected).FirstAsync().ToTask().WaitAsync(TimeSpan.FromSeconds(5));
+
+        var service = await peripheral.GetService("180D").ToTask().WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal("0000180d-0000-1000-8000-00805f9b34fb", service.Uuid, "service uuid");
+
+        var descriptor = await peripheral.GetDescriptor("180D", "2A37", "2902").ToTask().WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal("00002902-0000-1000-8000-00805f9b34fb", descriptor.Uuid, "descriptor uuid");
 
         await manager.DisposeAsync();
     }

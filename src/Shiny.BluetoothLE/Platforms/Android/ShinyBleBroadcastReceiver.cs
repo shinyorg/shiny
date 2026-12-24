@@ -8,7 +8,9 @@ namespace Shiny.BluetoothLE;
 [BroadcastReceiver(
     Name = BleManager.BroadcastReceiverName,
     Enabled = true,
-    Exported = true
+    // registered at runtime for system broadcasts only - exported with no intent filter, any app could send it an
+    // explicit intent carrying a spoofed BluetoothDevice
+    Exported = false
 )]
 public class ShinyBleBroadcastReceiver : ShinyBroadcastReceiver
 {

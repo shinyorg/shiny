@@ -468,6 +468,16 @@ public class BleManager : CBCentralManagerDelegate, INativeBleManager
     );
 
 
+    // A wrapper the app held through an eviction and connects again, without a scan result or lookup reviving it,
+    // goes back in the dictionary - left out, GetConnectedPeripherals omitted it and the adapter hooks skipped it
+    internal void Track(Peripheral peripheral)
+    {
+        var identifier = peripheral.Native.Identifier.ToString();
+        this.evicted.TryRemove(identifier, out _);
+        this.peripherals.TryAdd(identifier, peripheral);
+    }
+
+
     Peripheral? Revive(string identifier, CBPeripheral native)
     {
         if (!this.evicted.TryRemove(identifier, out var weak) || !weak.TryGetTarget(out var held))

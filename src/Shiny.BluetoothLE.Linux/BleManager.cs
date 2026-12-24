@@ -178,13 +178,34 @@ public class BleManager : INativeBleManager, IAsyncDisposable
 
     public void StopScan()
     {
-        var scan = Interlocked.Exchange(ref this.activeScan, null);
-        if (scan == null)
+        // torn down (its StopDiscovery queued) before the slot frees up, so a scan started next queues its
+        // StartDiscovery behind it
+        var scan = Volatile.Read(ref this.activeScan);
+        scan?.Dispose();
+        if (scan != null)
+            Interlocked.CompareExchange(ref this.activeScan, null, scan);
+
+        this.IsScanning = Volatile.Read(ref this.activeScan) != null;
+    }
+
+
+    // StopDiscovery and SetDiscoveryFilter/StartDiscovery run in the order they were asked for. The stop used to be
+    // fire-and-forget, so a scan restarted straight away could have BlueZ process its filter before the old stop
+    // (which drops the client's filter - the new scan ran without "le") or the stop after its StartDiscovery (which
+    // ended discovery under a live scan).
+    readonly object discoveryLock = new();
+    Task discoveryChain = Task.CompletedTask;
+
+    Task EnqueueDiscovery(Func<Task> operation)
+    {
+        lock (this.discoveryLock)
         {
-            this.IsScanning = false;
-            return;
+            var next = this.discoveryChain
+                .ContinueWith(_ => operation(), CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default)
+                .Unwrap();
+            this.discoveryChain = next;
+            return next;
         }
-        scan.Dispose();
     }
 
 
@@ -199,8 +220,9 @@ public class BleManager : INativeBleManager, IAsyncDisposable
 
         return () =>
         {
-            Interlocked.CompareExchange(ref this.activeScan, null, session);
             session.Dispose();
+            Interlocked.CompareExchange(ref this.activeScan, null, session);
+            this.IsScanning = Volatile.Read(ref this.activeScan) != null;
         };
     });
 
@@ -228,16 +250,6 @@ public class BleManager : INativeBleManager, IAsyncDisposable
             {
                 var conn = await manager.GetConnectionAsync(ct).ConfigureAwait(false);
                 var adapter = await manager.GetAdapterAsync(ct).ConfigureAwait(false);
-
-                // Set LE discovery filter
-                try
-                {
-                    await adapter.SetDiscoveryFilterAsync("le", ct).ConfigureAwait(false);
-                }
-                catch (Exception ex) when (ex is not OperationCanceledException)
-                {
-                    // filter may not be supported - proceed anyway
-                }
 
                 // Watch for InterfacesAdded signals on ObjectManager for new devices
                 var ifaceRule = new MatchRule
@@ -306,8 +318,21 @@ public class BleManager : INativeBleManager, IAsyncDisposable
                 // Emit scan results for already-known devices
                 await manager.EmitExistingDevicesAsync(conn, this, ct).ConfigureAwait(false);
 
-                // Start discovery
-                await adapter.StartDiscoveryAsync(ct).ConfigureAwait(false);
+                // Set the LE discovery filter and start discovery - behind any StopDiscovery still queued by the
+                // previous scan
+                await manager.EnqueueDiscovery(async () =>
+                {
+                    ct.ThrowIfCancellationRequested();
+                    try
+                    {
+                        await adapter.SetDiscoveryFilterAsync("le", ct).ConfigureAwait(false);
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    {
+                        // filter may not be supported - proceed anyway
+                    }
+                    await adapter.StartDiscoveryAsync(ct).ConfigureAwait(false);
+                }).ConfigureAwait(false);
                 manager.logger.ScanStarted();
             }
             catch (Exception ex)
@@ -357,7 +382,6 @@ public class BleManager : INativeBleManager, IAsyncDisposable
                 this.matches.Clear();
             }
 
-            manager.IsScanning = Volatile.Read(ref manager.activeScan) != null;
             this.cts.Cancel();
             foreach (var match in toDispose)
                 match.Dispose();
@@ -365,7 +389,7 @@ public class BleManager : INativeBleManager, IAsyncDisposable
             this.cts.Dispose();
             manager.logger.ScanStopped();
 
-            _ = Task.Run(async () =>
+            _ = manager.EnqueueDiscovery(async () =>
             {
                 try
                 {

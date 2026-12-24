@@ -188,12 +188,18 @@ public partial class Peripheral : INativePeripheral
                     .AsTask(linkedCts.Token)
                     .ConfigureAwait(false);
 
+                // The services are only fetched to bring the link up. Windows holds a link open while any
+                // GattDeviceService is alive, and these were never tracked, so CancelConnection left the device
+                // connected until the GC finalized them (and every reconnect leaked another set).
+                foreach (var service in result.Services ?? [])
+                    service.Dispose();
+
                 if (result.Status != Windows.Devices.Bluetooth.GenericAttributeProfile.GattCommunicationStatus.Success)
                     throw new BleException($"Failed to connect: {result.Status}");
 
                 await this.AcquireGattSessionAsync(linkedCts.Token).ConfigureAwait(false);
 
-                return result;
+                return result.Status;
             })
             .Subscribe(
                 _ =>
@@ -337,6 +343,7 @@ public partial class Peripheral : INativePeripheral
         {
             this.serviceCache.Clear();
             this.characteristicCache.Clear();
+            this.cacheGeneration++;
         }
 
         this.servicesChangedSubj.OnNext(Unit.Default);
@@ -399,6 +406,7 @@ public partial class Peripheral : INativePeripheral
             this.trackedServices.Clear();
             this.serviceCache.Clear();
             this.characteristicCache.Clear();
+            this.cacheGeneration++;
         }
 
         foreach (var service in services)
