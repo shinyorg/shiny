@@ -22,27 +22,35 @@ jobs:
     # (native/ShinyLiveActivities) through Xcode, which only exists here.
     # Directory.Build.props only adds $(WindowsTarget) on Windows hosts, so the Build step passes
     # EnableWindowsTargeting=true - drop it and every package silently loses its net11.0-windows lib.
-    # xcode-27 (a preview image): macos-latest still defaults to Xcode 26, while the workloads ship the 27.x
-    # iOS/macOS packs and the native Swift shims are written against the Xcode 27 SDKs.
-    runs-on: xcode-27
+    # Pushes and manual runs go to the self-hosted Mac runner (GitHub's macOS arm64 capacity kept cancelling jobs
+    # unacquired). Pull requests stay on GitHub's xcode-27 image: this repo is public, and a fork's PR must never run
+    # on the self-hosted machine. xcode-27 (a preview image): macos-latest still defaults to Xcode 26, while the
+    # workloads ship the 27.x iOS/macOS packs and the native Swift shims are written against the Xcode 27 SDKs.
+    runs-on: ${{ github.event_name == 'pull_request' && 'xcode-27' || 'self-hosted' }}
 
     steps:
     - name: Checkout
       uses: actions/checkout@v7
 
+    # on the self-hosted Mac, install into the runner's tool cache rather than the default ~/.dotnet, so CI's SDK
+    # and workloads don't land in the machine owner's own .NET install
     - name: Setup .NET
       uses: actions/setup-dotnet@v6
+      env:
+          DOTNET_INSTALL_DIR: ${{ runner.environment == 'self-hosted' && format('{0}/dotnet', runner.tool_cache) || '' }}
       with:
           dotnet-version: '11.0.100'
           workloads: maui-ios, maui-android, maui-maccatalyst, maui-windows, macos, tvos, wasm-tools
 
+    # hosted images only: the self-hosted Mac builds with its own selected Xcode (27.x), and sudo would prompt there
     - name: Select Xcode 27.1
+      if: runner.environment == 'github-hosted'
       run: sudo xcode-select -s /Applications/Xcode_27.1.app/Contents/Developer && xcodebuild -version
 
     # release.yml runs the same three steps, so both build the Live Activities binding from a freshly generated
     # project rather than the committed .xcodeproj
     - name: Install xcodegen
-      run: brew install xcodegen
+      run: command -v xcodegen || brew install xcodegen
 
     - name: Regenerate the Xcode project
       working-directory: native/ShinyLiveActivities

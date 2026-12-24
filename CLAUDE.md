@@ -103,6 +103,10 @@ repo - there is no `version.json` / Nerdbank.GitVersioning:
   (trusted publishing) and creates a GitHub release with generated notes. A `-suffix` makes both prerelease.
 - **CI** (`ci.yml`) builds every push / PR to `main` the way a release does and publishes nothing. Its runner
   and toolchain pins match `release.yml` - bump them together.
+- Pushes, manual CI runs and releases run on a **self-hosted Mac runner** (label `self-hosted`), because GitHub's macOS
+  arm64 capacity kept cancelling jobs before any runner picked them up. Pull requests stay on GitHub's `xcode-27`
+  image - the repo is public, so a fork's PR must never reach the self-hosted machine. That Mac uses its own selected
+  Xcode (the `Select Xcode` step is hosted-only) and gets .NET in the runner's tool cache, not `~/.dotnet`.
 - `skills/` syncs to shinyorg/skills only as the last job of a release (`release.yml` calls `sync-skills.yml`), so
   the published skills always match a shipped version. Run **Sync Skills** by hand to re-sync without releasing.
 - Untagged builds are `0.0.0-dev` (`Directory.Build.props`).
