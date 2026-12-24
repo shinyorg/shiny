@@ -23,6 +23,10 @@ public abstract class AbstractGpsManager : IGpsManager, IShinyStartupTask
         this.store = store;
         this.logger = logger;
         this.currentSettings = store.Get<AndroidGpsRequest>(CurrentSettingsKey);
+
+        // the OS can re-create ShinyGpsService (RedeliverIntent) after the process dies - it keeps running only
+        // while a Realtime listener is (or is about to be) restored, see Start()
+        this.realtimeServiceWanted = this.currentSettings is { BackgroundMode: GpsBackgroundMode.Realtime, AutoRestart: true };
         this.Callback = new ShinyLocationCallback
         {
             OnReading = this.OnReading
@@ -69,6 +73,14 @@ public abstract class AbstractGpsManager : IGpsManager, IShinyStartupTask
         if (this.CurrentSettings is not { AutoRestart: true })
         {
             this.CurrentSettings = null;
+            this.StopGpsService();
+            return;
+        }
+        if (!this.CanRestoreFromHere(this.CurrentSettings))
+        {
+            this.logger.LogWarning("The Realtime GPS listener can't be restored while the app is in the background without background location permission");
+            this.CurrentSettings = null;
+            this.StopGpsService();
             return;
         }
         try
@@ -79,6 +91,53 @@ public abstract class AbstractGpsManager : IGpsManager, IShinyStartupTask
         {
             this.logger.LogWarning(ex, "Failed to auto-start GPS");
             this.CurrentSettings = null; // remove the settings since it can't be autostarted
+            this.StopGpsService();
+        }
+    }
+
+
+    // Android 10+ gives a location foreground service started from the background (boot, a push, the OS
+    // re-creating the service) no location access unless background location is granted - Android 14 throws
+    // from startForeground and the process is killed - so a Realtime listener is only restored from the
+    // foreground or with that permission
+    bool CanRestoreFromHere(GpsRequest request)
+    {
+        if (request.BackgroundMode != GpsBackgroundMode.Realtime || !OperatingSystem.IsAndroidVersionAtLeast(29))
+            return true;
+
+        if (this.Platform.GetCurrentPermissionStatus(P.AccessBackgroundLocation) == AccessState.Available)
+            return true;
+
+        var info = new Android.App.ActivityManager.RunningAppProcessInfo();
+        Android.App.ActivityManager.GetMyMemoryState(info);
+        return info.Importance <= Android.App.Importance.Visible;
+    }
+
+
+    volatile bool realtimeServiceWanted;
+
+    /// <summary>
+    /// Whether ShinyGpsService should keep running - false once the Realtime listener is stopped or can't be
+    /// restored, so a service the OS re-created or that was still starting stops itself.
+    /// </summary>
+    internal bool IsRealtimeServiceWanted => this.realtimeServiceWanted;
+
+
+    void StopGpsService()
+    {
+        this.realtimeServiceWanted = false;
+
+        // a service that hasn't run OnStart yet checks IsRealtimeServiceWanted when it does and stops itself
+        if (!ShinyGpsService.IsStarted)
+            return;
+
+        try
+        {
+            this.Platform.StopService(typeof(ShinyGpsService));
+        }
+        catch (Exception ex)
+        {
+            this.logger.LogWarning(ex, "Failed to stop the GPS foreground service");
         }
     }
 
@@ -201,8 +260,8 @@ public abstract class AbstractGpsManager : IGpsManager, IShinyStartupTask
 
         await this.RemoveLocationUpdates();
         this.Callback.ResetStationary();
-        if (this.CurrentListener.BackgroundMode == GpsBackgroundMode.Realtime && ShinyGpsService.IsStarted)
-            this.Platform.StopService(typeof(ShinyGpsService));
+        if (this.CurrentListener.BackgroundMode == GpsBackgroundMode.Realtime)
+            this.StopGpsService();
 
         this.CurrentSettings = null;
     }
@@ -230,10 +289,14 @@ public abstract class AbstractGpsManager : IGpsManager, IShinyStartupTask
         this.Callback.StationarySecondsThreshold = android.StationarySecondsThreshold;
 
         var startedService = false;
-        if (request.BackgroundMode == GpsBackgroundMode.Realtime && !ShinyGpsService.IsStarted)
+        if (request.BackgroundMode == GpsBackgroundMode.Realtime)
         {
-            this.Platform.StartService(typeof(ShinyGpsService), android.StopForegroundServiceWithTask);
-            startedService = true;
+            this.realtimeServiceWanted = true;
+            if (!ShinyGpsService.IsStarted)
+            {
+                this.Platform.StartService(typeof(ShinyGpsService), android.StopForegroundServiceWithTask);
+                startedService = true;
+            }
         }
 
         try
@@ -243,15 +306,19 @@ public abstract class AbstractGpsManager : IGpsManager, IShinyStartupTask
         catch
         {
             // don't leave a foreground service (and its notification) running for a listener that never started
-            if (startedService)
+            if (request.BackgroundMode == GpsBackgroundMode.Realtime)
             {
-                try
+                this.realtimeServiceWanted = false;
+                if (startedService || ShinyGpsService.IsStarted)
                 {
-                    this.Platform.StopService(typeof(ShinyGpsService));
-                }
-                catch (Exception ex)
-                {
-                    this.logger.LogWarning(ex, "Failed to stop the GPS foreground service");
+                    try
+                    {
+                        this.Platform.StopService(typeof(ShinyGpsService));
+                    }
+                    catch (Exception ex)
+                    {
+                        this.logger.LogWarning(ex, "Failed to stop the GPS foreground service");
+                    }
                 }
             }
 

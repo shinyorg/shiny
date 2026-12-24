@@ -29,3 +29,9 @@ public class GeoPosition
     [JsonPropertyName("altitude")]
     public double? RawAltitude { get; set; }
 }
+
+
+// JSInterop's own options: camelCase names, read case-insensitively
+[JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase, PropertyNameCaseInsensitive = true)]
+[JsonSerializable(typeof(GeoPosition))]
+partial class GpsBrowserJsonContext : JsonSerializerContext;

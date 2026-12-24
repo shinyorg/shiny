@@ -340,6 +340,7 @@ When generating code for Shiny.Locations:
    - Add `with { MaxBatchDelay = TimeSpan.FromMinutes(10) }` (an init property, not a constructor parameter) to let **Android** batch readings for low-power trip logging. Every reading still reaches `IGpsDelegate.OnReading`, one at a time, oldest first - just later. It is ignored on iOS / Mac Catalyst / macOS (no batching API), Windows, Linux and Blazor; never claim it batches there. Batching only happens when the delay is at least twice the interval (`AndroidGpsRequest.IntervalMillis`).
    - **Android delegate backlog:** readings are queued for `IGpsDelegate.OnReading` one at a time. A delegate slower than the reading rate builds a backlog, which is capped at 1000 waiting readings - past that the oldest waiting reading is dropped (and a warning logged). Keep `OnReading` quick (store and return) rather than doing network round-trips per reading.
    - **Android background permission:** `RequestAccess` with a `Standard`/`Realtime` request asks for foreground location first and only then, separately, for background location (Android 11+ requires that order and shows the "Allow all the time" settings flow for it).
+   - **Android Realtime restore:** a persisted `Realtime` listener restored while the app is in the background (boot, a push, the OS re-creating the service) needs background location on Android 10+ - without it Shiny skips the restore (logs a warning, clears `CurrentListener`) instead of starting a location foreground service that would get no locations (or crash on 14+). If the app must keep tracking after a reboot, ask for background location too. The foreground service stops itself whenever there is no Realtime listener to keep alive.
 3. **Inject `IGpsManager` or `IGeofenceManager`** via constructor injection. Never instantiate managers directly.
 4. **Implement `IGpsDelegate`** for background GPS processing, or subclass the abstract `GpsDelegate` base class for built-in filtering by distance/time and stationary detection. The `GpsDelegate` supports minimum filters (`MinimumDistance`, `MinimumTime`) that use AND logic when both are set, and maximum filters (`MaximumDistance`, `MaximumTime`) that use OR logic and always override minimums when crossed.
 5. **Implement `IGeofenceDelegate`** for geofence enter/exit events.
@@ -424,6 +425,9 @@ public class MyRegionDelegate : IRegionGeofenceDelegate
   (set "cities", ids `US-CO-denver`). Types `GeoRegion`/`GeoCity`/`NorthAmericaData` live in `Shiny.Locations.NorthAmerica`.
   `MapNorthAmericaData()` also adds source-generated JSON metadata for those types and the seed marker (trim/NativeAOT
   safe) to the store's `JsonSerializerOptions` - assign custom `opts.JsonSerializerOptions` BEFORE calling it, never after.
+- Region outlines come from US Census (states) and Natural Earth (provinces) boundaries, one polygon per region: the
+  mainland (or the part holding its cities), coasts pushed a little out to sea. Islands and exclaves aren't covered
+  (Hawaii is the island of Hawaii only), so a point there finds no region - handle `null`.
 - Geocoder sets: a failed lookup keeps the current region (no false exit while offline); sets share one lookup per
   reading; exits after a restart carry only `RegionId` (`Region`/`RegionName` null). Respect geocoder rate limits -
   keep `MinimumTime` >= 1 minute.
