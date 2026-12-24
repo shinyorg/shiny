@@ -42,6 +42,11 @@ public class AndroidBeaconMonitoringManager : BleScanBeaconMonitoringManager
     /// <inheritdoc />
     public override void Start()
     {
+        // the scan comes up in-process as well: Android 12+ refuses (and only logs) a foreground service start from
+        // a process launched in the background - a push, a job, a broadcast - and monitoring then stayed off until
+        // the user opened the app
+        base.Start();
+
         try
         {
             // regions survive a restart, so monitoring has to come back up with the app
@@ -59,6 +64,7 @@ public class AndroidBeaconMonitoringManager : BleScanBeaconMonitoringManager
     public override async Task<AccessState> RequestAccess()
     {
         var access = await base.RequestAccess().ConfigureAwait(false);
+        access = await AndroidBeaconAccess.RequestLocationIfDeclared(this.platform, access).ConfigureAwait(false);
         if (access != AccessState.Available)
             return access;
 
@@ -103,24 +109,113 @@ public class AndroidBeaconMonitoringManager : BleScanBeaconMonitoringManager
     /// <summary>
     /// Called by the foreground service once it is running, to bring the scan up inside it.
     /// </summary>
-    internal void OnServiceStarted() => _ = this.StartScan();
+    internal void OnServiceStarted()
+    {
+        bool wanted;
+        lock (this.serviceLock)
+        {
+            this.startRequested = false;
+            wanted = this.serviceWanted;
+        }
+
+        // a StopAllMonitoring that came in while this start was queued has its stop intent right behind it
+        if (wanted)
+            _ = this.StartScan();
+    }
+
 
     /// <summary>
     /// Called by the foreground service as it stops.
     /// </summary>
-    internal void OnServiceStopped() => _ = this.StopScan();
+    internal void OnServiceStopped()
+    {
+        bool restart;
+        lock (this.serviceLock)
+            restart = this.serviceWanted;
+
+        if (restart)
+        {
+            // StopAllMonitoring then StartMonitoring: the start saw the service still running and sent nothing,
+            // then this queued stop arrived - the regions are stored, so the service comes back up and the scan
+            // (already running for the new region) is kept
+            this.TryStartService();
+            return;
+        }
+        _ = this.StopScan();
+    }
+
+
+    // What the app last asked for, rather than ShinyBeaconMonitoringService.IsStarted - that only flips once the
+    // service's queued OnStart / OnStop runs on the main looper, so back-to-back stop/start calls read it stale and
+    // left a stored region with no scan or service, or a service notification with no regions.
+    readonly object serviceLock = new();
+    bool serviceWanted;
+    bool startRequested;
 
 
     void StartService()
     {
-        if (!ShinyBeaconMonitoringService.IsStarted)
-            this.platform.StartService(typeof(ShinyBeaconMonitoringService));
+        bool send;
+        lock (this.serviceLock)
+        {
+            this.serviceWanted = true;
+            send = !this.startRequested && !ShinyBeaconMonitoringService.IsStarted;
+            if (send)
+                this.startRequested = true;
+        }
+
+        if (send)
+            this.SendStart();
+    }
+
+
+    void TryStartService()
+    {
+        lock (this.serviceLock)
+            this.startRequested = true;
+
+        try
+        {
+            this.SendStart();
+        }
+        catch (Exception ex)
+        {
+            lock (this.serviceLock)
+                this.startRequested = false;
+
+            this.logger.LogError(ex, "Failed to restart the beacon monitoring service");
+        }
+    }
+
+
+    void SendStart()
+    {
+        try
+        {
+            // stopWithTask: false - monitoring is meant to outlive the app being swiped away. With the default, the
+            // service stopped on task removal and took the scan with it while the regions stayed stored.
+            this.platform.StartService(typeof(ShinyBeaconMonitoringService), false);
+        }
+        catch
+        {
+            lock (this.serviceLock)
+                this.startRequested = false;
+
+            throw;
+        }
     }
 
 
     void StopService()
     {
-        if (ShinyBeaconMonitoringService.IsStarted)
+        bool send;
+        lock (this.serviceLock)
+        {
+            this.serviceWanted = false;
+            send = this.startRequested || ShinyBeaconMonitoringService.IsStarted;
+        }
+
+        if (send)
             this.platform.StopService(typeof(ShinyBeaconMonitoringService));
     }
 }

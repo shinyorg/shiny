@@ -58,7 +58,12 @@ public class SharedBeaconScanTests
             Assert.Single(ranged);
         }
 
-        // ranging gone - monitoring carries on with a scan of its own configuration
+        // ranging gone - the wider scan keeps going for a while (a page reopened soon doesn't restart anything)
+        await Task.Delay(50);
+        Assert.Equal(2, this.ble.Subscriptions);
+
+        // then monitoring carries on with a scan of its own configuration
+        this.clock.Advance(TimeSpan.FromSeconds(10));
         await WaitFor(() => this.ble.Subscriptions == 3);
         Assert.Equal(1, this.ble.ActiveScans);
 
@@ -136,7 +141,8 @@ public class SharedBeaconScanTests
             Assert.Equal("https://shinylib.net/", url.Url);
         }
 
-        // Eddystone gone - ranging carries on alone
+        // Eddystone gone - ranging carries on alone once the change has settled
+        this.clock.Advance(TimeSpan.FromSeconds(10));
         await WaitFor(() => this.ble.Subscriptions == 3);
         Assert.Equal(1, this.ble.ActiveScans);
         Assert.Empty(errors);
@@ -174,6 +180,60 @@ public class SharedBeaconScanTests
         Assert.Empty(second);
         Assert.Single(frames);
         Assert.Equal(2, this.ble.Subscriptions);
+    }
+
+
+    [Fact]
+    public async Task RangingPageOpenedRepeatedly_DoesNotExceedTheStartBudget()
+    {
+        // Android silently registers a scan that never reports anything past 5 starts in 30 seconds
+        using var monitoring = this.CreateMonitoring();
+        await monitoring.StartMonitoring(new BeaconRegion("monitor", Uuid));
+        Assert.Equal(1, this.ble.Subscriptions);
+
+        var ranging = new BleScanBeaconRangingManager(this.ble, this.options);
+        for (var i = 0; i < 6; i++)
+        {
+            using (ranging.WhenBeaconRanged(new BeaconRegion("range", Uuid)).Subscribe())
+                await Task.Delay(10);
+
+            this.clock.Advance(TimeSpan.FromSeconds(1));
+        }
+
+        // one widening restart - the scan was never narrowed again while the page kept coming back
+        Assert.Equal(2, this.ble.Subscriptions);
+        Assert.Equal(1, this.ble.ActiveScans);
+        Assert.Equal(0, this.ble.Rejected);
+
+        // and once it settles, monitoring is back on its low power scan
+        this.clock.Advance(TimeSpan.FromSeconds(10));
+        await WaitFor(() => this.ble.Subscriptions == 3);
+        Assert.Equal(1, this.ble.ActiveScans);
+    }
+
+
+    [Fact]
+    public async Task Starts_AreRateLimited()
+    {
+        var eddystone = new BleEddystoneScanner(this.ble, this.options);
+
+        // each subscribe with nothing else running is a fresh start
+        for (var i = 0; i < 4; i++)
+        {
+            using (eddystone.WhenFrameReceived().Subscribe())
+                await WaitFor(() => this.ble.ActiveScans == 1);
+        }
+        Assert.Equal(4, this.ble.Subscriptions);
+
+        // the fifth waits for the window to free up
+        using var sub = eddystone.WhenFrameReceived().Subscribe();
+        await Task.Delay(50);
+        Assert.Equal(4, this.ble.Subscriptions);
+        Assert.Equal(0, this.ble.ActiveScans);
+
+        this.clock.Advance(TimeSpan.FromSeconds(30));
+        await WaitFor(() => this.ble.ActiveScans == 1);
+        Assert.Equal(5, this.ble.Subscriptions);
     }
 
 

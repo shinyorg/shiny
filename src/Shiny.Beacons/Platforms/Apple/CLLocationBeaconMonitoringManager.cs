@@ -139,36 +139,59 @@ public class CLLocationBeaconMonitoringManager : IBeaconMonitoringManager, IShin
 
 
     /// <inheritdoc />
-    public Task<BeaconRegionState> RequestState(BeaconRegion region, CancellationToken cancelToken = default)
+    public async Task<BeaconRegionState> RequestState(BeaconRegion region, CancellationToken cancelToken = default)
     {
-        var tcs = new TaskCompletionSource<BeaconRegionState>();
+        // CoreLocation answers with DidDetermineState - or with MonitoringFailed, or not at all when monitoring is
+        // unavailable or denied. Awaited on DidDetermineState alone, this used to hang forever.
+        var tcs = new TaskCompletionSource<BeaconRegionState>(TaskCreationOptions.RunContinuationsAsynchronously);
         var native = region.ToNative();
 
-        EventHandler<CLRegionStateDeterminedEventArgs>? handler = null;
-        handler = (_, args) =>
+        void OnState(object? _, CLRegionStateDeterminedEventArgs args)
         {
-            if (args.Region.Identifier != region.Identifier)
-                return;
-
-            this.locationDelegate.StateDetermined -= handler;
-            tcs.TrySetResult(args.State switch
+            if (args.Region.Identifier == region.Identifier)
             {
-                CLRegionState.Inside => BeaconRegionState.Entered,
-                CLRegionState.Outside => BeaconRegionState.Exited,
-                _ => BeaconRegionState.Unknown
-            });
-        };
+                tcs.TrySetResult(args.State switch
+                {
+                    CLRegionState.Inside => BeaconRegionState.Entered,
+                    CLRegionState.Outside => BeaconRegionState.Exited,
+                    _ => BeaconRegionState.Unknown
+                });
+            }
+        }
 
-        this.locationDelegate.StateDetermined += handler;
-        cancelToken.Register(() =>
+        void OnFailed(object? _, (CLRegion? Region, Foundation.NSError? Error) args)
         {
-            this.locationDelegate.StateDetermined -= handler;
-            tcs.TrySetCanceled();
-        });
+            if (args.Region?.Identifier == region.Identifier)
+                tcs.TrySetException(new InvalidOperationException($"Beacon region monitoring failed for '{region.Identifier}': {args.Error?.LocalizedDescription}"));
+        }
 
-        this.manager.RequestState(native);
-        return tcs.Task;
+        this.locationDelegate.StateDetermined += OnState;
+        this.locationDelegate.RegionMonitoringFailed += OnFailed;
+        try
+        {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancelToken);
+            timeout.CancelAfter(RequestStateTimeout);
+            using var registration = timeout.Token.Register(() =>
+            {
+                if (cancelToken.IsCancellationRequested)
+                    tcs.TrySetCanceled(cancelToken);
+                else
+                    tcs.TrySetResult(BeaconRegionState.Unknown);
+            });
+
+            this.manager.RequestState(native);
+            return await tcs.Task.ConfigureAwait(false);
+        }
+        finally
+        {
+            this.locationDelegate.StateDetermined -= OnState;
+            this.locationDelegate.RegionMonitoringFailed -= OnFailed;
+        }
     }
+
+
+    /// <summary>How long <see cref="RequestState"/> waits for CoreLocation before answering Unknown.</summary>
+    static readonly TimeSpan RequestStateTimeout = TimeSpan.FromSeconds(10);
 }
 
 
@@ -193,8 +216,14 @@ class BeaconMonitoringDelegate(
     public override void DidDetermineState(CLLocationManager manager, CLRegionState state, CLRegion region)
         => this.StateDetermined?.Invoke(this, new CLRegionStateDeterminedEventArgs(state, region));
 
+    public event EventHandler<(CLRegion? Region, Foundation.NSError? Error)>? RegionMonitoringFailed;
+
+
     public override void MonitoringFailed(CLLocationManager manager, CLRegion region, Foundation.NSError error)
-        => logger.LogError("Beacon region monitoring failed for {Identifier} - {Error}", region?.Identifier, error?.LocalizedDescription);
+    {
+        logger.LogError("Beacon region monitoring failed for {Identifier} - {Error}", region?.Identifier, error?.LocalizedDescription);
+        this.RegionMonitoringFailed?.Invoke(this, (region, error));
+    }
 
 
     async void Fire(CLRegion native, BeaconRegionState state)

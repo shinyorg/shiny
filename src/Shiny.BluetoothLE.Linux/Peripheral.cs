@@ -87,21 +87,34 @@ public partial class Peripheral : INativePeripheral
                 .Subscribe(_ => this.Reconnect());
         }
 
+        // Connecting is reported here rather than on the background task, so a CancelConnection still finishing
+        // can't land its Disconnected after it
+        var epoch = Interlocked.Increment(ref this.connectionEpoch);
+        this.SetStatus(ConnectionState.Connecting);
+
         _ = Task.Run(async () =>
         {
             try
             {
-                this.SetStatus(ConnectionState.Connecting);
                 await this.device.ConnectAsync().ConfigureAwait(false);
-                this.SetStatus(ConnectionState.Connected);
+                if (Volatile.Read(ref this.connectionEpoch) == epoch)
+                    this.SetStatus(ConnectionState.Connected);
             }
             catch (Exception ex)
             {
-                this.SetStatus(ConnectionState.Disconnected);
-                this.connFailedSubj.OnNext(new BleException(ex.Message));
+                if (Volatile.Read(ref this.connectionEpoch) == epoch)
+                {
+                    this.SetStatus(ConnectionState.Disconnected);
+                    this.connFailedSubj.OnNext(new BleException(ex.Message));
+                }
             }
         });
     }
+
+
+    // bumped by every Connect and CancelConnection - a background task whose epoch has moved on belongs to a
+    // connection attempt the app has since replaced, and reports nothing
+    int connectionEpoch;
 
 
     int reconnecting;
@@ -147,11 +160,17 @@ public partial class Peripheral : INativePeripheral
         this.autoReconnectSub?.Dispose();
         this.autoReconnectSub = null;
 
+        // The watch is stopped and Disconnecting reported here, not on the background task: CancelConnection followed
+        // straight away by Connect (the usual reconnect) used to have the old task remove the new connection's watch
+        // and report Disconnected over the new attempt, which started auto-reconnect against a live link
+        var epoch = Interlocked.Increment(ref this.connectionEpoch);
+        this.StopConnectionWatch();
+        this.SetStatus(ConnectionState.Disconnecting);
+
         _ = Task.Run(async () =>
         {
             try
             {
-                this.SetStatus(ConnectionState.Disconnecting);
                 await this.device.DisconnectAsync().ConfigureAwait(false);
             }
             catch (Exception ex)
@@ -160,8 +179,8 @@ public partial class Peripheral : INativePeripheral
             }
             finally
             {
-                this.SetStatus(ConnectionState.Disconnected);
-                this.StopConnectionWatch();
+                if (Volatile.Read(ref this.connectionEpoch) == epoch)
+                    this.SetStatus(ConnectionState.Disconnected);
             }
         });
     }
@@ -391,7 +410,48 @@ public partial class Peripheral : INativePeripheral
 
     record NotifyContext(string ServiceUuid, string CharacteristicUuid, IObserver<BleCharacteristicResult> Observer);
 
+    // One BlueZ notify session per characteristic, shared by every subscriber: BlueZ answers a second StartNotify from
+    // the same client with org.bluez.Error.InProgress, and one subscriber's StopNotify silenced the others
+    readonly Dictionary<string, IObservable<BleCharacteristicResult>> notifiers = new();
+
     public IObservable<BleCharacteristicResult> NotifyCharacteristic(string serviceUuid, string characteristicUuid, bool useIndicationsIfAvailable = true)
+    {
+        var key = BluezUuid.Normalize(serviceUuid) + "/" + BluezUuid.Normalize(characteristicUuid);
+        lock (this.notifiers)
+        {
+            if (this.notifiers.TryGetValue(key, out var existing))
+                return existing;
+
+            IObservable<BleCharacteristicResult>? shared = null;
+            shared = this
+                .WhenStatusChanged()
+                .DistinctUntilChanged()
+                // BlueZ ends notifications with the link - each connection gets a session of its own, so a
+                // subscriber kept across a reconnect carries on, and one joining after it isn't left on a dead one
+                .Select(x => x == ConnectionState.Connected
+                    ? this.NotifySession(serviceUuid, characteristicUuid)
+                    : Observable.Empty<BleCharacteristicResult>()
+                )
+                .Switch()
+                .Finally(() =>
+                {
+                    lock (this.notifiers)
+                    {
+                        var isCurrent = this.notifiers.TryGetValue(key, out var current) && ReferenceEquals(current, shared);
+                        if (isCurrent)
+                            this.notifiers.Remove(key);
+                    }
+                })
+                .Publish()
+                .RefCount();
+
+            this.notifiers.Add(key, shared);
+            return shared;
+        }
+    }
+
+
+    IObservable<BleCharacteristicResult> NotifySession(string serviceUuid, string characteristicUuid)
         => Observable.Create<BleCharacteristicResult>(ob =>
     {
         var cts = new CancellationTokenSource();
@@ -510,6 +570,12 @@ public partial class Peripheral : INativePeripheral
             cts.Cancel();
             sub?.Dispose();
             cts.Dispose();
+
+            // the link is gone and BlueZ has already ended the session - a StopNotify now could land after the
+            // next connection's StartNotify
+            if (this.Status != ConnectionState.Connected)
+                return;
+
             // best-effort stop notify
             _ = Task.Run(async () =>
             {

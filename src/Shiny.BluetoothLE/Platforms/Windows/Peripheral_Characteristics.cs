@@ -241,14 +241,22 @@ public partial class Peripheral
     readonly Dictionary<Guid, GattDeviceService> serviceCache = new();
     readonly Dictionary<(Guid Service, Guid Characteristic), GattCharacteristic> characteristicCache = new();
 
+    // Bumped (under the trackedServices lock) whenever the caches are cleared. A lookup that awaited across a clear
+    // must not cache what it found - re-cached, an object from the released connection outlived the release and
+    // every later operation on it threw ObjectDisposedException.
+    int cacheGeneration;
+
 
     protected async System.Threading.Tasks.Task<GattDeviceService> GetNativeServiceAsync(string serviceUuid, System.Threading.CancellationToken ct)
     {
         var suid = Utils.ToUuidType(serviceUuid);
+        int generation;
         lock (this.trackedServices)
         {
             if (this.serviceCache.TryGetValue(suid, out var cached))
                 return cached;
+
+            generation = this.cacheGeneration;
         }
 
         var result = await this.Native!
@@ -271,7 +279,8 @@ public partial class Peripheral
             if (this.serviceCache.TryGetValue(suid, out var raced))
                 return raced;
 
-            this.serviceCache[suid] = service;
+            if (this.cacheGeneration == generation)
+                this.serviceCache[suid] = service;
         }
         return service;
     }
@@ -283,10 +292,13 @@ public partial class Peripheral
         System.Threading.CancellationToken ct)
     {
         var key = (Utils.ToUuidType(serviceUuid), Utils.ToUuidType(characteristicUuid));
+        int generation;
         lock (this.trackedServices)
         {
             if (this.characteristicCache.TryGetValue(key, out var cached))
                 return cached;
+
+            generation = this.cacheGeneration;
         }
 
         var service = await this.GetNativeServiceAsync(serviceUuid, ct).ConfigureAwait(false);
@@ -301,7 +313,10 @@ public partial class Peripheral
             ?? throw new BleException($"Characteristic '{characteristicUuid}' not found in service '{serviceUuid}'");
 
         lock (this.trackedServices)
-            this.characteristicCache[key] = ch;
+        {
+            if (this.cacheGeneration == generation)
+                this.characteristicCache[key] = ch;
+        }
 
         return ch;
     }

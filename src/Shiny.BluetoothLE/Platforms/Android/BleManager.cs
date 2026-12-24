@@ -145,9 +145,9 @@ public partial class BleManager : ScanCallback, INativeBleManager, IShinyStartup
                 return;
 
             var device = GetParcel<BluetoothDevice>(intent, BluetoothDevice.ExtraDevice);
-            if (device != null)
+            var peripheral = device == null ? null : this.GetPeripheralForBroadcast(device);
+            if (peripheral != null)
             {
-                var peripheral = this.GetPeripheral(device);
 
                 switch (intent.Action)
                 {
@@ -175,8 +175,10 @@ public partial class BleManager : ScanCallback, INativeBleManager, IShinyStartup
             }
         };
 
+        // not exported: these are all protected system broadcasts, which Android delivers to a non-exported
+        // receiver - exported, any app could feed it a spoofed device
         this.platform.RegisterBroadcastReceiver<ShinyBleBroadcastReceiver>(
-            true,
+            false,
             BluetoothDevice.ActionNameChanged,
             BluetoothDevice.ActionBondStateChanged,
             BluetoothDevice.ActionPairingRequest,
@@ -352,6 +354,40 @@ public partial class BleManager : ScanCallback, INativeBleManager, IShinyStartup
     // for the same device split it in two: GATT callbacks, bond/pairing intents and adapter hooks reached one
     // wrapper while the app's IPeripheral was the other. Weak, so a wrapper nobody holds is still collected.
     readonly ConcurrentDictionary<string, WeakReference<Peripheral>> evicted = new();
+
+    // A wrapper the app held through an eviction and connects again, without a scan result or lookup reviving it,
+    // goes back in the dictionary - left out, GetConnectedPeripherals omitted it and adapter-off skipped its
+    // OnAdapterUnavailable, so on Samsung it stayed "Connected" with a dead GATT
+    internal void Track(Peripheral peripheral)
+    {
+        var address = peripheral.Native.Address;
+        if (address == null)
+            return;
+
+        this.evicted.TryRemove(address, out _);
+        this.peripherals.TryAdd(address, peripheral);
+    }
+
+
+    // The receiver hears ACL, bond, pairing and name broadcasts for every Bluetooth device - headphones and cars
+    // included. Only a device this manager already wraps, or an LE-only one, is a BLE peripheral worth reporting;
+    // the rest used to fire IBleDelegate with a classic device and fill the peripheral cache with them.
+    Peripheral? GetPeripheralForBroadcast(BluetoothDevice device)
+    {
+        var address = device.Address;
+        if (address == null)
+            return null;
+
+        if (this.peripherals.TryGetValue(address, out var known))
+            return known;
+
+        var held = this.evicted.TryGetValue(address, out var weak) && weak.TryGetTarget(out _);
+        if (held || device.Type == BluetoothDeviceType.Le)
+            return this.GetPeripheral(device);
+
+        return null;
+    }
+
 
     Peripheral GetPeripheral(BluetoothDevice device) => this.peripherals.GetOrAdd(
         device.Address!,

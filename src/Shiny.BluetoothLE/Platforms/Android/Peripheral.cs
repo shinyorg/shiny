@@ -97,7 +97,7 @@ public partial class Peripheral : BluetoothGattCallback, INativePeripheral
         // Gatt.Close() prevents the framework from firing OnConnectionStateChange, so
         // break in-flight operations and emit Disconnected here (deduped by EmitConnectionState).
         this.BreakOperations();
-        this.EmitConnectionState(ConnectionState.Disconnected);
+        this.EmitConnectionStateNow(ConnectionState.Disconnected);
     }
 
 
@@ -111,6 +111,7 @@ public partial class Peripheral : BluetoothGattCallback, INativePeripheral
         else
             cfg = new AndroidConnectionConfig(config.AutoConnect);
 
+        this.manager.Track(this);
         this.autoReconnectSub?.Dispose();
         this.autoReconnectSub = null;
         this.lastConfig = cfg;
@@ -238,7 +239,7 @@ public partial class Peripheral : BluetoothGattCallback, INativePeripheral
 
             this.Gatt.RequestConnectionPriority(cfg.ConnectionPriority);
 
-            this.EmitConnectionState(ConnectionState.Connecting);
+            this.EmitConnectionStateNow(ConnectionState.Connecting);
         }
         catch (BleException ex)
         {
@@ -405,20 +406,43 @@ public partial class Peripheral : BluetoothGattCallback, INativePeripheral
     // Emissions leave the binder thread through one chain rather than a Task.Run each, which could run them out of
     // order - a quick Connected/Disconnected pair could land as Disconnected then Connected, leaving the status
     // stream (and auto-reconnect) believing a dropped link was up.
+    //
+    // CancelConnection, DoConnect and the adapter-off teardown emit synchronously. Each bumps emitEpoch, and a binder
+    // emission queued before it is dropped - otherwise a queued Connected could land after an explicit cancel's
+    // Disconnected and leave the status stream at Connected.
     readonly object emitLock = new();
     Task emitChain = Task.CompletedTask;
+    int emitEpoch;
 
     void QueueConnectionState(ConnectionState state)
     {
         lock (this.emitLock)
         {
+            var epoch = this.emitEpoch;
             this.emitChain = this.emitChain.ContinueWith(
-                _ => this.EmitConnectionState(state),
+                _ =>
+                {
+                    bool current;
+                    lock (this.emitLock)
+                        current = this.emitEpoch == epoch;
+
+                    if (current)
+                        this.EmitConnectionState(state);
+                },
                 CancellationToken.None,
                 TaskContinuationOptions.None,
                 TaskScheduler.Default
             );
         }
+    }
+
+
+    void EmitConnectionStateNow(ConnectionState state)
+    {
+        lock (this.emitLock)
+            this.emitEpoch++;
+
+        this.EmitConnectionState(state);
     }
 
 
@@ -453,7 +477,7 @@ public partial class Peripheral : BluetoothGattCallback, INativePeripheral
 
         this.logger.LogDebug("Adapter unavailable - disconnecting peripheral {Uuid}", this.Uuid);
         this.TearDownConnection(this.Gatt);
-        this.EmitConnectionState(ConnectionState.Disconnected);
+        this.EmitConnectionStateNow(ConnectionState.Disconnected);
     }
 
 

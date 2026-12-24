@@ -192,7 +192,10 @@ export async function connect(deviceId, callbackRef) {
     if (device.__shinyDisconnectHandler)
         device.removeEventListener('gattserverdisconnected', device.__shinyDisconnectHandler);
 
-    device.__shinyDisconnectHandler = () => callbackRef.invokeMethodAsync('OnConnectionStateChanged', false);
+    device.__shinyDisconnectHandler = () => {
+        clearNotifyHandlers(deviceId);
+        callbackRef.invokeMethodAsync('OnConnectionStateChanged', false);
+    };
     device.addEventListener('gattserverdisconnected', device.__shinyDisconnectHandler);
 
     await device.gatt.connect();
@@ -209,8 +212,22 @@ export function disconnect(deviceId) {
         device.__shinyDisconnectHandler = null;
     }
 
+    clearNotifyHandlers(deviceId);
     if (device.gatt.connected)
         device.gatt.disconnect();
+}
+
+
+// The link ending ends every notification subscription on it - a stale entry would otherwise outlive it
+function clearNotifyHandlers(deviceId) {
+    const prefix = `${deviceId}|`;
+    Object.keys(notifyHandlers)
+        .filter(key => key.startsWith(prefix))
+        .forEach(key => {
+            const entry = notifyHandlers[key];
+            delete notifyHandlers[key];
+            entry.characteristic.removeEventListener('characteristicvaluechanged', entry.handler);
+        });
 }
 
 

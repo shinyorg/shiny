@@ -18,6 +18,9 @@ public class BleScanBeaconRangingManager : IBeaconRangingManager
 {
     readonly IBleManager bleManager;
     readonly BeaconRangingOptions options;
+#if ANDROID
+    readonly AndroidPlatform? platform;
+#endif
 
 
     /// <summary>
@@ -35,8 +38,26 @@ public class BleScanBeaconRangingManager : IBeaconRangingManager
     /// <inheritdoc />
     public AccessState CurrentStatus => this.bleManager.CurrentAccess;
 
+#if ANDROID
+    /// <summary>
+    /// Creates the manager - with the platform, so fine location is requested on Android 12+ when the app declares it.
+    /// </summary>
+    public BleScanBeaconRangingManager(IBleManager bleManager, BeaconRangingOptions options, AndroidPlatform platform)
+        : this(bleManager, options)
+        => this.platform = platform;
+#endif
+
+
     /// <inheritdoc />
-    public Task<AccessState> RequestAccess() => this.bleManager.RequestAccess().ToTask();
+    public async Task<AccessState> RequestAccess()
+    {
+        var access = await this.bleManager.RequestAccess().ToTask().ConfigureAwait(false);
+#if ANDROID
+        if (this.platform != null)
+            access = await AndroidBeaconAccess.RequestLocationIfDeclared(this.platform, access).ConfigureAwait(false);
+#endif
+        return access;
+    }
 
     /// <inheritdoc />
     public IObservable<Beacon> WhenBeaconRanged(BeaconRegion region)

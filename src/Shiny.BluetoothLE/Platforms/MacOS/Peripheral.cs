@@ -71,6 +71,8 @@ public partial class Peripheral : CBPeripheralDelegate, INativePeripheral
 
     public void Connect(ConnectionConfig? config = null)
     {
+        this.manager.Track(this);
+
         // Disposed unconditionally. A Connect that downgrades to AutoConnect: false has to take
         // the previous subscription with it - otherwise the peripheral keeps reconnecting on a
         // config that no longer asks for it, and OnAdapterAvailable (which keys off this being

@@ -148,7 +148,7 @@ public class BrowserPeripheral : IPeripheral, IAsyncDisposable
 
     public IObservable<BleServiceInfo> GetService(string serviceUuid) => this
         .GetServices()
-        .Select(list => list.FirstOrDefault(x => x.Uuid.Equals(serviceUuid, StringComparison.OrdinalIgnoreCase))
+        .Select(list => list.FirstOrDefault(x => BrowserUuid.AreEqual(x.Uuid, serviceUuid))
             ?? throw new BleException($"Service '{serviceUuid}' not found. Web Bluetooth only exposes services declared when the device was chosen."));
 
 
@@ -220,18 +220,26 @@ public class BrowserPeripheral : IPeripheral, IAsyncDisposable
     /// <remarks>
     /// Subscribers to the same characteristic share one Web Bluetooth subscription. Each used to start its own: the
     /// browser delivered every notification to each listener (so every subscriber saw each value twice), and the
-    /// first to unsubscribe stopped notifications for the characteristic - silencing the other.
+    /// first to unsubscribe stopped notifications for the characteristic - silencing the other. A dropped link ends the
+    /// browser's subscription, so a new one is started on each connection: a subscriber kept across a reconnect
+    /// carries on receiving, and one that joins after it isn't attached to the dead one.
     /// </remarks>
     public IObservable<BleCharacteristicResult> NotifyCharacteristic(string serviceUuid, string characteristicUuid, bool useIndicationsIfAvailable = true)
     {
-        var key = $"{serviceUuid.ToLowerInvariant()}|{characteristicUuid.ToLowerInvariant()}";
+        // the same key ble.js uses - "180D" and its full UUID are one characteristic, and one browser subscription
+        var key = $"{BrowserUuid.Normalize(serviceUuid)}|{BrowserUuid.Normalize(characteristicUuid)}";
         lock (this.notifiers)
         {
             if (!this.notifiers.TryGetValue(key, out var shared))
             {
                 IObservable<BleCharacteristicResult>? created = null;
-                created = this
-                    .CreateNotifier(serviceUuid, characteristicUuid)
+                created = this.status
+                    .DistinctUntilChanged()
+                    .Select(x => x == ConnectionState.Connected
+                        ? this.CreateNotifier(serviceUuid, characteristicUuid)
+                        : Observable.Empty<BleCharacteristicResult>()
+                    )
+                    .Switch()
                     // the last subscriber leaving (or the subscription failing) retires it, so the next subscriber
                     // starts a fresh one rather than joining a stopped or errored one
                     .Finally(() =>
@@ -263,8 +271,8 @@ public class BrowserPeripheral : IPeripheral, IAsyncDisposable
 
             var sub = this.callback
                 .WhenNotification()
-                .Where(x => x.Service.Equals(serviceUuid, StringComparison.OrdinalIgnoreCase)
-                         && x.Characteristic.Equals(characteristicUuid, StringComparison.OrdinalIgnoreCase))
+                .Where(x => BrowserUuid.AreEqual(x.Service, serviceUuid)
+                         && BrowserUuid.AreEqual(x.Characteristic, characteristicUuid))
                 .Subscribe(x => ob.OnNext(new BleCharacteristicResult(info, BleCharacteristicEvent.Notification, x.Data)));
 
             _ = Task.Run(async () =>
@@ -284,20 +292,27 @@ public class BrowserPeripheral : IPeripheral, IAsyncDisposable
 
             return new CompositeDisposable(
                 sub,
-                Disposable.Create(() => _ = Task.Run(async () =>
+                Disposable.Create(() =>
                 {
-                    try
+                    // the link is gone and took the browser's subscription with it (ble.js drops its handlers)
+                    if (this.status.IsDisposed || this.status.Value != ConnectionState.Connected)
+                        return;
+
+                    _ = Task.Run(async () =>
                     {
-                        var module = await this.getModule().ConfigureAwait(false);
-                        await module
-                            .InvokeVoidAsync("stopNotifications", this.Uuid, serviceUuid, characteristicUuid)
-                            .ConfigureAwait(false);
-                    }
-                    catch
-                    {
-                        // best effort - the link may already be gone
-                    }
-                }))
+                        try
+                        {
+                            var module = await this.getModule().ConfigureAwait(false);
+                            await module
+                                .InvokeVoidAsync("stopNotifications", this.Uuid, serviceUuid, characteristicUuid)
+                                .ConfigureAwait(false);
+                        }
+                        catch
+                        {
+                            // best effort - the link may already be gone
+                        }
+                    });
+                })
             );
         });
 
@@ -323,7 +338,7 @@ public class BrowserPeripheral : IPeripheral, IAsyncDisposable
 
     public IObservable<BleDescriptorInfo> GetDescriptor(string serviceUuid, string characteristicUuid, string descriptorUuid) => this
         .GetDescriptors(serviceUuid, characteristicUuid)
-        .Select(list => list.FirstOrDefault(x => x.Uuid.Equals(descriptorUuid, StringComparison.OrdinalIgnoreCase))
+        .Select(list => list.FirstOrDefault(x => BrowserUuid.AreEqual(x.Uuid, descriptorUuid))
             ?? throw new BleException($"Descriptor '{descriptorUuid}' not found"));
 
 
