@@ -109,6 +109,40 @@ public class SwiftContractTests(SwiftHarnessFixture swift) : IClassFixture<Swift
 
 
     [MacFact]
+    public void SwiftAppendAfterATornLineKeepsTheRecord()
+    {
+        var payload = this.WritePayload(Vectors.Payload("apns-full").Payload);
+        var at = Fixes.Timestamp.AddSeconds(5).ToUnixTimeMilliseconds().ToString();
+        File.WriteAllText(Path.Combine(this.dir, "queue.jsonl"), "{\"queryId\":\"torn\",\"replyU");
+        swift.Invoke("record", this.dir, payload, "denied", "-", "false", at);
+
+        var drained = new LocationQueryStore(this.dir, 50).Drain(LocationPushPlatform.Ios);
+        Assert.Equal("q-123", Assert.Single(drained).Query.QueryId);
+    }
+
+
+    [MacFact]
+    public void SwiftAppendWaitsWhileTheAppDrains()
+    {
+        var payload = this.WritePayload(Vectors.Payload("apns-full").Payload);
+        var at = Fixes.Timestamp.AddSeconds(5).ToUnixTimeMilliseconds().ToString();
+        var store = new LocationQueryStore(this.dir, 50);
+
+        Task<string> append;
+        using (store.LockQueue())
+        {
+            append = Task.Run(() => swift.Invoke("record", this.dir, payload, "denied", "-", "false", at));
+            Thread.Sleep(500);
+            Assert.False(append.IsCompleted, "the extension appended while the app held the queue lock");
+            Assert.False(File.Exists(Path.Combine(this.dir, "queue.jsonl")));
+        }
+
+        Assert.True(append.Wait(TimeSpan.FromSeconds(10)));
+        Assert.Equal("q-123", Assert.Single(store.Drain(LocationPushPlatform.Ios)).Query.QueryId);
+    }
+
+
+    [MacFact]
     public void SwiftReadsTheConfigCSharpWrites()
     {
         Assert.Equal("null", swift.Invoke("config", this.dir));

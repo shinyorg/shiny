@@ -4,6 +4,7 @@ using System.Linq;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
 using Shiny.Extensions.Stores;
+using Shiny.Locations.Infrastructure;
 using P = Android.Manifest.Permission;
 
 namespace Shiny.Locations;
@@ -29,40 +30,34 @@ public abstract class AbstractGpsManager : IGpsManager, IShinyStartupTask
     }
 
 
-    // A batched LocationResult (GpsRequest.MaxBatchDelay) hands over many readings in one callback. Each one is
-    // chained behind the previous so the delegates see them one at a time, in the order they were taken -
-    // fire-and-forget per reading would run a whole batch's delegates at once, in any order.
-    readonly object readingSync = new();
-    Task readingTail = Task.CompletedTask;
+    // Readings are handed to the delegates one at a time, in the order they were taken (a batched LocationResult,
+    // GpsRequest.MaxBatchDelay, hands over many at once). The backlog behind a slow delegate is bounded: past
+    // MaxPendingDelegateReadings waiting readings, the oldest waiting one is dropped.
+    internal const int MaxPendingDelegateReadings = 1000;
+    BoundedSerialQueue<GpsReading>? delegateQueue;
+    BoundedSerialQueue<GpsReading> DelegateQueue => this.delegateQueue ??= new(
+        reading => Shiny.Hosting.Host.ServiceProvider.RunDelegates<IGpsDelegate>(x => x.OnReading(reading), this.logger),
+        MaxPendingDelegateReadings,
+        ex => this.logger.LogError(ex, "Error processing GPS reading"),
+        dropped => this.logger.LogWarning("IGpsDelegate is falling behind - dropped the GPS reading taken at {Timestamp}", dropped.Timestamp)
+    );
+
 
     void OnReading(GpsReading reading)
     {
-        lock (this.readingSync)
-            this.readingTail = this.ProcessReading(this.readingTail, reading);
-    }
-
-
-    async Task ProcessReading(Task previous, GpsReading reading)
-    {
-        // ProcessReading never faults (everything below is caught), so awaiting the previous one cannot throw
-        await previous.ConfigureAwait(false);
+        // raised right here, on the thread the location callback runs on (the main looper), as before batching
         try
         {
             this.GpsReadingReceived?.Invoke(this, reading);
-
-            // a Realtime listener runs ShinyGpsService, which subscribes to GpsReadingReceived and runs the
-            // delegates itself - without the service (None, Standard) nothing else would, so they run from here
-            if (!ShinyGpsService.IsStarted)
-            {
-                await Shiny.Hosting.Host.ServiceProvider
-                    .RunDelegates<IGpsDelegate>(x => x.OnReading(reading), this.logger)
-                    .ConfigureAwait(false);
-            }
         }
         catch (Exception ex)
         {
-            this.logger.LogError(ex, "Error processing GPS reading");
+            this.logger.LogError(ex, "Error in GpsReadingReceived handler");
         }
+
+        // the delegates always run from here - ShinyGpsService (Realtime) only keeps the process in the foreground,
+        // so a reading is never delivered twice while the service is starting or stopping
+        this.DelegateQueue.Enqueue(reading);
     }
 
 
@@ -158,6 +153,10 @@ public abstract class AbstractGpsManager : IGpsManager, IShinyStartupTask
     public async Task<AccessState> RequestAccess(GpsRequest request)
     {
         var permissionSet = this.GetPermissionSet(request);
+
+        // Android 11+ ignores (denies) the whole request when background location is asked for together with
+        // the foreground permissions - it can only be requested on its own, once foreground access is granted
+        var requestBackground = permissionSet.Remove(P.AccessBackgroundLocation);
         var status = AccessState.Denied;
         var result = await this.Platform.RequestPermissions(permissionSet.ToArray());
 
@@ -170,9 +169,8 @@ public abstract class AbstractGpsManager : IGpsManager, IShinyStartupTask
                 status = AccessState.Restricted;
             }
 
-            if (permissionSet.Contains(P.AccessBackgroundLocation))
+            if (requestBackground)
             {
-                // bg permission must be requested independently from others
                 var bgResult = await this.Platform.RequestAccess(P.AccessBackgroundLocation);
                 if (bgResult != AccessState.Available)
                     status = AccessState.Denied;
@@ -231,10 +229,34 @@ public abstract class AbstractGpsManager : IGpsManager, IShinyStartupTask
         this.Callback.StationaryMetersThreshold = android.StationaryMetersThreshold;
         this.Callback.StationarySecondsThreshold = android.StationarySecondsThreshold;
 
+        var startedService = false;
         if (request.BackgroundMode == GpsBackgroundMode.Realtime && !ShinyGpsService.IsStarted)
+        {
             this.Platform.StartService(typeof(ShinyGpsService), android.StopForegroundServiceWithTask);
+            startedService = true;
+        }
 
-        await this.RequestLocationUpdates(android);
+        try
+        {
+            await this.RequestLocationUpdates(android);
+        }
+        catch
+        {
+            // don't leave a foreground service (and its notification) running for a listener that never started
+            if (startedService)
+            {
+                try
+                {
+                    this.Platform.StopService(typeof(ShinyGpsService));
+                }
+                catch (Exception ex)
+                {
+                    this.logger.LogWarning(ex, "Failed to stop the GPS foreground service");
+                }
+            }
+
+            throw;
+        }
         this.CurrentSettings = android;
     }
 }

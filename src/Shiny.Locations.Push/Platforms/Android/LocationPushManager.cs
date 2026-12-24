@@ -189,7 +189,9 @@ public class LocationPushManager(
         if (!OperatingSystem.IsAndroidVersionAtLeast(28))
             return true;
 
-        using var manager = platform.GetSystemService<Android.Locations.LocationManager>(Context.LocationService);
+        // not disposed: the system service is a per-context singleton, and Java interop hands every caller the same
+        // managed peer - disposing it breaks everyone else holding it (LocationServicesGpsManager keeps one)
+        var manager = platform.GetSystemService<Android.Locations.LocationManager>(Context.LocationService);
         return manager.IsLocationEnabled;
     }
 

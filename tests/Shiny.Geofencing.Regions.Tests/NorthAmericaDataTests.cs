@@ -48,6 +48,52 @@ public class NorthAmericaDataTests : IDisposable
         }
     }
 
+    [Theory]
+    [InlineData("US-AK")]
+    [InlineData("US-HI")]
+    public void Boundary_Does_Not_Cross_Itself(string regionId)
+    {
+        var ring = Assert.IsType<GeoPolygon>(NorthAmericaData.Regions.Single(r => r.Id == regionId).Boundary).ExteriorRing;
+        var edges = ring.Count - 1;
+        for (var i = 0; i < edges; i++)
+        {
+            for (var j = i + 2; j < edges; j++)
+            {
+                var adjacent = i == 0 && j == edges - 1;
+                Assert.False(!adjacent && Cross(ring[i], ring[i + 1], ring[j], ring[j + 1]), $"{regionId}: edge {i} crosses edge {j}");
+            }
+        }
+    }
+
+    [Theory]
+    [InlineData("US-AK", 58.3019, -134.4197)]  // Juneau, in the panhandle
+    [InlineData("US-AK", 61.2181, -149.9003)]  // Anchorage
+    [InlineData("US-HI", 19.8207, -155.4681)]  // Mauna Kea
+    public void Boundary_Contains(string regionId, double latitude, double longitude)
+    {
+        var ring = Assert.IsType<GeoPolygon>(NorthAmericaData.Regions.Single(r => r.Id == regionId).Boundary).ExteriorRing;
+        var inside = false;
+        for (int i = 0, j = ring.Count - 1; i < ring.Count; j = i++)
+        {
+            var straddles = (ring[i].Latitude > latitude) != (ring[j].Latitude > latitude);
+            if (straddles)
+            {
+                var crossLon = (ring[j].Longitude - ring[i].Longitude) * (latitude - ring[i].Latitude) / (ring[j].Latitude - ring[i].Latitude) + ring[i].Longitude;
+                if (longitude < crossLon)
+                    inside = !inside;
+            }
+        }
+        Assert.True(inside);
+    }
+
+    static bool Cross(GeoPoint a, GeoPoint b, GeoPoint c, GeoPoint d)
+    {
+        static int Side(GeoPoint p, GeoPoint q, GeoPoint r)
+            => Math.Sign((q.Longitude - p.Longitude) * (r.Latitude - p.Latitude) - (q.Latitude - p.Latitude) * (r.Longitude - p.Longitude));
+
+        return Side(c, d, a) * Side(c, d, b) < 0 && Side(a, b, c) * Side(a, b, d) < 0;
+    }
+
     [Fact]
     public void City_Location_Preserves_Lat_Lon_Axis_Order()
     {

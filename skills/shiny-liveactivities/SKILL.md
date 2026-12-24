@@ -371,4 +371,5 @@ manager with no code in your transfer delegate. See the `shiny-http-transfers` s
 4. **`Kind` is yours to interpret.** Your widget branches on it; the stock Android renderer only logs it.
 5. **`RelevanceScore`** ranks your own activities for the Dynamic Island — iOS only.
 6. **`StaleDate`** flips the activity to `LiveActivityState.Stale` so the widget can render an "out of date" view. It does not end it.
-7. **`End` without `dismissAt`** leaves the final state on screen for up to four hours on iOS. Pass a past time to remove it now.
+7. **`End` without `dismissAt`** leaves the final state on screen for up to four hours on iOS (on Android until the user dismisses it). Pass a past time to remove it now, or a future time to have it removed then (Android uses the notification timeout). `End` without `content` keeps what is on screen on both platforms.
+8. **Android activities survive process death** - they are remembered on disk, so `Update`/`End` from a later process (for example an FCM data message) still find an activity whose notification is showing.

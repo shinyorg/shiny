@@ -204,9 +204,19 @@ public class GeofenceManager(
     public async Task StopAllMonitoring()
     {
         this.Dwell.Clear();
-        await this.DestroyMonitor().ConfigureAwait(false);
         repository.Clear<GeofenceRegion>();
         repository.Clear<GeofenceMonitorState>();
+
+        // CLMonitor persists its conditions at the OS level - closing the monitor alone leaves them registered and
+        // iOS keeps relaunching the app for them, so every condition is removed first (on the monitor's queue)
+        var mon = await this.GetMonitor().ConfigureAwait(false);
+        await platform.InvokeOnMainThreadAsync(() =>
+        {
+            foreach (var id in mon.MonitoredIdentifiers ?? [])
+                mon.RemoveCondition(id);
+        }).ConfigureAwait(false);
+
+        await this.DestroyMonitor().ConfigureAwait(false);
     }
 
 

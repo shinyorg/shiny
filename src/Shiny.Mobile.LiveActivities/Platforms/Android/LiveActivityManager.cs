@@ -30,8 +30,26 @@ public class LiveActivityManager(
     /// <summary>The notification channel live activities are posted to.</summary>
     public const string ChannelId = "shiny_live_activities";
 
-    readonly ConcurrentDictionary<string, TrackedActivity> activities = new();
-    int nextNotificationId = 8100;
+    const string PreferencesName = "shiny_live_activities";
+    const int FirstNotificationId = 8100;
+
+    // Activities outlive the process (the notification stays up), so they're kept in SharedPreferences - activity id
+    // -> "notificationId|kind" - and reloaded on first use, keeping only those whose notification is still showing.
+    readonly object loadSync = new();
+    ConcurrentDictionary<string, TrackedActivity>? loaded;
+    int nextNotificationId = FirstNotificationId;
+
+    ConcurrentDictionary<string, TrackedActivity> activities
+    {
+        get
+        {
+            if (this.loaded != null)
+                return this.loaded;
+
+            lock (this.loadSync)
+                return this.loaded ??= this.Load();
+        }
+    }
 
 
     /// <inheritdoc />
@@ -85,12 +103,15 @@ public class LiveActivityManager(
         this.AssertSupported();
         this.EnsureChannel();
 
+        // loaded first: restoring the previous run's activities moves nextNotificationId past their notifications
+        var activities = this.activities;
         var tracked = new TrackedActivity(
             Guid.NewGuid().ToString(),
             Interlocked.Increment(ref this.nextNotificationId),
             request.Kind
         );
-        this.activities[tracked.Id] = tracked;
+        activities[tracked.Id] = tracked;
+        this.Save(tracked);
 
         this.Post(tracked, request.Content, ongoing: true);
         logger.LogDebug("Live activity {ActivityId} started", tracked.Id);
@@ -120,17 +141,23 @@ public class LiveActivityManager(
         if (!this.activities.TryRemove(activityId, out var tracked))
             return Task.CompletedTask;
 
-        var immediate = dismissAt is { } at && at <= DateTimeOffset.UtcNow;
+        this.Forget(activityId);
+        TimeSpan? remaining = dismissAt is { } at ? at - DateTimeOffset.UtcNow : null;
 
-        if (content == null || immediate)
+        if (remaining is { } r && r <= TimeSpan.Zero)
         {
-            // Nothing final to show (or it should go now) — just take it down.
+            // it should go now
             this.Cancel(tracked);
+        }
+        else if (content == null)
+        {
+            // keep what is on screen, as a dismissible ended notification (removed at dismissAt when given)
+            this.EndInPlace(tracked, remaining);
         }
         else
         {
             // Leave a dismissible summary behind, exactly like iOS keeps an ended activity on screen.
-            this.Post(tracked, content, ongoing: false);
+            this.Post(tracked, content, ongoing: false, timeout: remaining);
         }
 
         var activity = new LiveActivity(activityId, LiveActivityState.Ended);
@@ -145,6 +172,7 @@ public class LiveActivityManager(
             this.Cancel(tracked);
 
         this.activities.Clear();
+        this.Preferences?.Edit()?.Clear()?.Apply();
         return Task.CompletedTask;
     }
 
@@ -230,11 +258,103 @@ public class LiveActivityManager(
     }
 
 
-    void Post(TrackedActivity tracked, LiveActivityContent content, bool ongoing, LiveActivityAlert? alert = null)
+    void Post(TrackedActivity tracked, LiveActivityContent content, bool ongoing, LiveActivityAlert? alert = null, TimeSpan? timeout = null)
     {
         var builder = this.CreateBuilder(content, ongoing, alert);
+        if (timeout is { } t)
+            builder.SetTimeoutAfter((long)t.TotalMilliseconds);
+
         this.NotificationManager?.Notify(tracked.NotificationId, builder.Build());
         tracked.State = ongoing ? LiveActivityState.Active : LiveActivityState.Ended;
+    }
+
+
+    // End without new content: the notification on screen is rebuilt as it is, just no longer ongoing
+    void EndInPlace(TrackedActivity tracked, TimeSpan? timeout)
+    {
+        var manager = this.NotificationManager;
+        var showing = manager?
+            .GetActiveNotifications()?
+            .FirstOrDefault(x => x.Id == tracked.NotificationId)?
+            .Notification;
+
+        if (manager == null || showing == null)
+        {
+            tracked.State = LiveActivityState.Dismissed;
+            return;
+        }
+
+        var builder = Notification.Builder
+            .RecoverBuilder(platform.AppContext, showing)
+            .SetOngoing(false)!;
+
+        if (timeout is { } t)
+            builder.SetTimeoutAfter((long)t.TotalMilliseconds);
+
+        manager.Notify(tracked.NotificationId, builder.Build());
+        tracked.State = LiveActivityState.Ended;
+    }
+
+
+    ISharedPreferences? Preferences
+        => platform.AppContext.GetSharedPreferences(PreferencesName, FileCreationMode.Private);
+
+
+    void Save(TrackedActivity tracked)
+        => this.Preferences?
+            .Edit()?
+            .PutString(tracked.Id, $"{tracked.NotificationId}|{tracked.Kind}")?
+            .Apply();
+
+
+    void Forget(string activityId)
+        => this.Preferences?.Edit()?.Remove(activityId)?.Apply();
+
+
+    ConcurrentDictionary<string, TrackedActivity> Load()
+    {
+        var result = new ConcurrentDictionary<string, TrackedActivity>();
+        try
+        {
+            var prefs = this.Preferences;
+            var saved = prefs?.All;
+            if (prefs == null || saved == null || saved.Count == 0)
+                return result;
+
+            // only notifications still on screen are still activities - a reboot or the user dismissing an ended one
+            // takes them away
+            var showing = (this.NotificationManager?.GetActiveNotifications() ?? [])
+                .Where(x => x.Notification != null)
+                .GroupBy(x => x.Id)
+                .ToDictionary(x => x.Key, x => x.First().Notification!);
+
+            var editor = prefs.Edit()!;
+            foreach (var (id, value) in saved.Select(x => (x.Key, x.Value?.ToString())))
+            {
+                var parts = value?.Split('|', 2);
+                var notificationId = parts is { Length: 2 } && Int32.TryParse(parts[0], out var n) ? n : (int?)null;
+
+                if (notificationId is { } nid && showing.TryGetValue(nid, out var notification))
+                {
+                    var ongoing = (notification.Flags & NotificationFlags.OngoingEvent) != 0;
+                    result[id] = new TrackedActivity(id, nid, String.IsNullOrEmpty(parts![1]) ? null : parts[1])
+                    {
+                        State = ongoing ? LiveActivityState.Active : LiveActivityState.Ended
+                    };
+                    this.nextNotificationId = Math.Max(this.nextNotificationId, nid);
+                }
+                else
+                {
+                    editor.Remove(id);
+                }
+            }
+            editor.Apply();
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "Could not restore the live activities from a previous run");
+        }
+        return result;
     }
 
 

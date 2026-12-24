@@ -37,7 +37,12 @@ public class LocationServicesGpsManager : AbstractGpsManager
         //BearingRequired
         //criteria.BearingAccuracy = Accuracy.Coarse;
         //criteria.VerticalAccuracy = Accuracy.Coarse
-        var location = this.client.GetLastKnownLocation(this.client.GetBestProvider(criteria, true));
+        // no enabled provider (location off, or no permission) - there is no last reading to give
+        var provider = this.client.GetBestProvider(criteria, true);
+        if (provider == null)
+            return Task.FromResult<GpsReading?>(null);
+
+        var location = this.client.GetLastKnownLocation(provider);
         return Task.FromResult(location?.FromNative());
     }
 
@@ -64,7 +69,7 @@ public class LocationServicesGpsManager : AbstractGpsManager
             var provider = this.client.HasProvider(LocationManager.FusedProvider)
                 ? LocationManager.FusedProvider
                 : LocationManager.GpsProvider;
-            var nativeRequest = new LocationRequest.Builder(1000)
+            var nativeRequest = new LocationRequest.Builder(request.IntervalMillis)
                 .SetMinUpdateDistanceMeters((float)request.DistanceFilterMeters)
                 .SetMaxUpdateDelayMillis((long)maxDelay.TotalMilliseconds)
                 .Build();
@@ -79,7 +84,7 @@ public class LocationServicesGpsManager : AbstractGpsManager
         }
 
         this.client.RequestLocationUpdates(
-            1000,
+            request.IntervalMillis,
             (float)request.DistanceFilterMeters,
             criteria,
             this.Callback,

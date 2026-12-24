@@ -92,12 +92,15 @@ public class CLLocationGpsManager : IGpsManager, IShinyStartupTask
             }
             else
             {
+                // nothing is listening - clear the settings so IsListening is false and StartListener works again
                 this.logger.LogInformation("User has removed location permissions");
+                this.CurrentSettings = null;
             }
         }
         catch (Exception ex)
         {
             this.logger.LogError(ex, "Error trying to restart GPS");
+            this.CurrentSettings = null;
         }
     }
 

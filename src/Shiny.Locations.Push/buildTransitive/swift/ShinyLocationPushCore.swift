@@ -11,6 +11,7 @@ enum ShinyLocationPushKeys {
     static let directory = "ShinyLocationPush"
     static let configFile = "config.json"
     static let queueFile = "queue.jsonl"
+    static let queueLockFile = "queue.lock"
 }
 
 enum ShinyLocationQueryOutcome: String {
@@ -212,17 +213,53 @@ struct ShinyLocationPushStore {
         return ShinyLocationPushConfig.decode(data)
     }
 
-    /// Appends one JSON line. The app drains the queue by renaming it, so this always opens (or creates) the current one.
+    var queueLockURL: URL { directory.appendingPathComponent(ShinyLocationPushKeys.queueLockFile) }
+
+    /// Appends one JSON line. The app (LocationQueryStore) drains the queue by renaming it while holding an exclusive
+    /// flock on queue.lock; the append takes the same lock, so a record never lands in a file the app has already read.
+    /// The line goes out in one write, and starts on a fresh line when an earlier append was cut short (the extension
+    /// killed mid-write), so a torn line can't swallow this record.
     func append(_ record: ShinyLocationQueryRecord) {
         guard var line = try? JSONEncoder().encode(record) else { return }
         line.append(0x0A)
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        if !FileManager.default.fileExists(atPath: queueURL.path) {
-            FileManager.default.createFile(atPath: queueURL.path, contents: nil)
+
+        withQueueLock {
+            let fd = open(queueURL.path, O_RDWR | O_CREAT | O_APPEND, 0o644)
+            guard fd >= 0 else { return }
+            defer { close(fd) }
+
+            var info = stat()
+            if fstat(fd, &info) == 0 && info.st_size > 0 {
+                var last: UInt8 = 0
+                if pread(fd, &last, 1, info.st_size - 1) == 1 && last != 0x0A {
+                    line.insert(0x0A, at: 0)
+                }
+            }
+            line.withUnsafeBytes { buffer in
+                var offset = 0
+                while offset < buffer.count {
+                    let written = write(fd, buffer.baseAddress! + offset, buffer.count - offset)
+                    if written <= 0 { return }
+                    offset += written
+                }
+            }
         }
-        guard let handle = try? FileHandle(forWritingTo: queueURL) else { return }
-        defer { try? handle.close() }
-        _ = try? handle.seekToEnd()
-        try? handle.write(contentsOf: line)
+    }
+
+    /// Runs body holding the exclusive queue lock - blocking, the app holds it only while it drains. Without a lock
+    /// file (it can't be created) body still runs: losing the coordination beats losing the record.
+    func withQueueLock(_ body: () -> Void) {
+        let fd = open(queueLockURL.path, O_RDWR | O_CREAT, 0o644)
+        if fd >= 0 {
+            while flock(fd, LOCK_EX) != 0 && errno == EINTR {}
+        }
+        defer {
+            if fd >= 0 {
+                flock(fd, LOCK_UN)
+                close(fd)
+            }
+        }
+        body()
     }
 }

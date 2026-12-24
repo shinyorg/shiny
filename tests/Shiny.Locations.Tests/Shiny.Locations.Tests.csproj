@@ -19,6 +19,7 @@
     <ItemGroup>
         <ProjectReference Include="..\..\src\Shiny.Gps\Shiny.Gps.csproj" />
         <ProjectReference Include="..\..\src\Shiny.Geofencing\Shiny.Geofencing.csproj" />
+        <ProjectReference Include="..\..\src\Shiny.Locations.Extensions.AI\Shiny.Locations.Extensions.AI.csproj" />
     </ItemGroup>
 
 </Project>

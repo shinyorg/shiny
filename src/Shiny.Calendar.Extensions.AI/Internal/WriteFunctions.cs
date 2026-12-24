@@ -45,8 +45,9 @@ sealed class CreateEventFunction : CalendarAIFunctionBase
         if (calendarId is null)
         {
             // Without an id the platform writes to the default calendar, which we cannot vet ahead of
-            // time - only allow that when creating is permitted everywhere.
-            if (!this.Policy.Global.HasFlag(CalendarAICapabilities.Create))
+            // time - only allow that when creating is permitted everywhere: in the global set, and not
+            // taken away by a per-calendar entry (which could be the default calendar).
+            if (!this.Policy.AppliesToAll(CalendarAICapabilities.Create))
                 return new JsonObject
                 {
                     ["error"] = "'calendarId' is required - you may only create events in specific calendars. Call list_calendars and pick one whose allowedOperations include 'create'."

@@ -291,6 +291,23 @@ public class AiToolTests
     }
 
     [Fact]
+    public async Task CreateEvent_Requires_A_CalendarId_When_A_Calendar_Is_Excluded_From_Create()
+    {
+        // global create, but "personal" is read-only - it could be the device default calendar
+        var (store, tools) = Build(b => b
+            .AddCalendar(CalendarAICapabilities.Read | CalendarAICapabilities.Create)
+            .AddCalendar("personal", CalendarAICapabilities.Read));
+
+        var json = await Invoke(Tool(tools, "create_event"),
+            ("title", "Default calendar?"),
+            ("start", "2026-07-10T10:00:00Z"),
+            ("end", "2026-07-10T11:00:00Z"));
+
+        Assert.True(json.TryGetProperty("error", out _));
+        Assert.DoesNotContain(await store.GetEvents(), x => x.Title == "Default calendar?");
+    }
+
+    [Fact]
     public async Task UpdateEvent_Rejects_An_Event_In_A_ReadOnly_Calendar()
     {
         var (store, tools) = Build(b => b

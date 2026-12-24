@@ -20,8 +20,10 @@ public static class AppFunctionsAiServiceCollectionExtensions
     /// <remarks>
     /// <para>
     /// Each tool's name, description and JSON schema come from the function's descriptor. Calls run as
-    /// <see cref="AppFunctionPlatform.Other"/> and not in the foreground, so a delegate's
-    /// <see cref="AppFunctionGate.OpenApp"/> refuses them the way Android does, and the LLM receives the message.
+    /// <see cref="AppFunctionPlatform.Other"/> with <see cref="AppFunctionContext.IsForeground"/> true - the chat
+    /// runs inside the app, so it is on screen: <see cref="AppFunctionAttribute.OpensApp"/> functions run and a
+    /// delegate's <see cref="AppFunctionGate.OpenApp"/> passes. A delegate that guards a state (such as sign-in) must
+    /// return <see cref="AppFunctionGate.Deny"/> for a foreground call, or the model can call the function anyway.
     /// </para>
     /// <para>
     /// Function ids are checked when <see cref="AppFunctionAITools"/> is first resolved; an unknown id throws.

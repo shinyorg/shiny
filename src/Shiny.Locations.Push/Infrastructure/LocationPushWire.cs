@@ -25,6 +25,12 @@ static class LocationPushWire
     /// <summary>The configuration file the app writes for the iOS extension.</summary>
     public const string ConfigFileName = "config.json";
 
+    /// <summary>
+    /// The file both the app and the iOS extension hold an exclusive <c>flock</c> on while they touch the record
+    /// queue - the extension while it appends, the app while it drains.
+    /// </summary>
+    public const string QueueLockFileName = "queue.lock";
+
 
     public static string ToWire(this LocationQueryOutcome outcome) => outcome switch
     {
