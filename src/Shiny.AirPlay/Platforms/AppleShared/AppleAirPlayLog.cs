@@ -37,7 +37,7 @@ internal static partial class AppleAirPlayLog
     [LoggerMessage(EventId = 259, Level = LogLevel.Information, Message = "Audio engine configuration changed - restarting")]
     public static partial void AudioEngineConfigurationChanged(this ILogger logger);
 
-    [LoggerMessage(EventId = 260, Level = LogLevel.Error, Message = "Could not restart the audio engine after a configuration change")]
+    [LoggerMessage(EventId = 260, Level = LogLevel.Error, Message = "Could not restart the audio engine")]
     public static partial void AudioEngineRestartFailed(this ILogger logger, Exception exception);
 
     [LoggerMessage(EventId = 261, Level = LogLevel.Debug, Message = "Audio output stopped")]
@@ -66,5 +66,8 @@ internal static partial class AppleAirPlayLog
 
     [LoggerMessage(EventId = 269, Level = LogLevel.Warning, Message = "Audio output write failed")]
     public static partial void AudioOutputWriteFailed(this ILogger logger, Exception exception);
+
+    [LoggerMessage(EventId = 270, Level = LogLevel.Warning, Message = "The audio engine stopped (an interruption or a failed restart) - dropping the queued audio and restarting it")]
+    public static partial void AudioEngineStoppedRestarting(this ILogger logger);
 }
 

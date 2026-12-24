@@ -81,5 +81,33 @@ public class Tlv8Tests
     {
         Assert.Throws<FormatException>(() => Tlv8.Decode([0x06]));
         Assert.Throws<FormatException>(() => Tlv8.Decode([0x06, 0x02, 0x01]));
+        Assert.Throws<FormatException>(() => Tlv8.Decode([0x05, 0x01, 0xAA, 0x05]));
+    }
+
+
+    [Fact]
+    public void Decode_SameTypeAfterAnotherType_ReplacesTheEarlierValue()
+    {
+        var items = Tlv8.Decode([0x01, 0x01, 0xAA, 0x01, 0x01, 0xBB, 0x06, 0x01, 0x02, 0x01, 0x01, 0xCC]);
+        Assert.Equal([0xCC], items[0x01]);
+        Assert.Equal([0x02], items[0x06]);
+    }
+
+
+    [Fact]
+    public void Decode_ManyFragments_IsLinear()
+    {
+        // 16 MB in 255-byte fragments: re-copying the value per fragment would move ~500 GB
+        var value = new byte[16 * 1024 * 1024];
+        new Random(7).NextBytes(value);
+        var encoded = Tlv8.Encode((TlvType.EncryptedData, value), (TlvType.State, [0x04]));
+
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        var items = Tlv8.Decode(encoded);
+        watch.Stop();
+
+        Assert.Equal(value, items[TlvType.EncryptedData]);
+        Assert.Equal([0x04], items[TlvType.State]);
+        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(5), $"Decoding took {watch.Elapsed}");
     }
 }

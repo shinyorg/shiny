@@ -184,4 +184,30 @@ public class ProtocolHelperTests
             Directory.Delete(Path.GetDirectoryName(path)!, true);
         }
     }
+
+
+    [Fact]
+    public async Task FileStore_KeepsTheKeyOwnerOnly()
+    {
+        if (OperatingSystem.IsWindows())
+            return;
+
+        var folder = Path.Combine(Path.GetTempPath(), "shiny-airplay-test-" + Guid.NewGuid().ToString("N"));
+        var path = Path.Combine(folder, "store", "c.json");
+        try
+        {
+            await new FileAirPlayCredentialStore(path).GetOrCreateIdentity();
+            Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(path));
+            Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute, File.GetUnixFileMode(Path.GetDirectoryName(path)!));
+
+            // a file an earlier version left world-readable is tightened when it is opened
+            File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.GroupRead | UnixFileMode.OtherRead);
+            await new FileAirPlayCredentialStore(path).GetOrCreateIdentity();
+            Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(path));
+        }
+        finally
+        {
+            Directory.Delete(folder, true);
+        }
+    }
 }

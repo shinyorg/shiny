@@ -7,6 +7,7 @@ using System.Threading.Channels;
 using Microsoft.Extensions.Logging;
 using Shiny.AirPlay.Infrastructure;
 using Shiny.AirPlay.Protocol.Audio;
+using Shiny.AirPlay.Protocol.Rtp;
 
 namespace Shiny.AirPlay.Protocol.Receiver;
 
@@ -85,9 +86,9 @@ internal sealed class RaopStream : IDisposable
         UdpClient? control = null;
         try
         {
-            data = Bind(family);
-            control = Bind(family);
-            this.timing = Bind(family);
+            data = UdpSockets.Bind(family);
+            control = UdpSockets.Bind(family);
+            this.timing = UdpSockets.Bind(family);
         }
         catch
         {
@@ -448,14 +449,6 @@ internal sealed class RaopStream : IDisposable
             var copy = pcm.AsSpan(0, length).ToArray();
             this.manual!.Writer.TryWrite(new AirPlayAudioFrame(copy, timestamp));
         }
-    }
-
-
-    static UdpClient Bind(AddressFamily family)
-    {
-        var client = new UdpClient(family);
-        client.Client.Bind(new IPEndPoint(family == AddressFamily.InterNetworkV6 ? IPAddress.IPv6Any : IPAddress.Any, 0));
-        return client;
     }
 
 

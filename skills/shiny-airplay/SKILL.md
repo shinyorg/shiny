@@ -210,8 +210,8 @@ catch (AirPlayPairingRequiredException)
 - `AirPlayAccessDeniedException` = the device's own AirPlay access setting refuses this sender. A Mac's AirPlay
   Receiver defaults to "Allow AirPlay for: Current User" (same Apple ID only) - the user has to change it to
   "Anyone on the same network". `AirPlayAuthenticationException` = wrong PIN/password. `RequiresPassword` devices need `AirPlayConnectOptions.Password`.
-- The default credential store is a JSON file under `IPlatform.AppData` holding this app's Ed25519 private key.
-  For keychain/keystore storage register your own `IAirPlayCredentialStore` **before** `AddAirPlaySender()`.
+- The default credential store is a JSON file under `IPlatform.AppData` holding this app's Ed25519 private key
+  (owner-only - 0600 in a 0700 folder - on Linux/macOS; not encrypted). For keychain/keystore storage register your own `IAirPlayCredentialStore` **before** `AddAirPlaySender()`.
 - `Unpair(device)` forgets the stored pairing; `IsPaired(device)` checks.
 
 ## System route picker (iOS, Mac Catalyst, macOS)
@@ -243,7 +243,7 @@ public class SpeakerHost(IAirPlayReceiver receiver)
                 ? AirPlayPlaybackMode.Automatic
                 : AirPlayPlaybackMode.Manual,
             Password = null,                                  // or require one
-            WhenBusy = AirPlaySessionPolicy.Replace           // or Reject a second sender
+            WhenBusy = AirPlaySessionPolicy.Replace           // or Reject a second sender (Replace closes the old sender's connection)
         });
 
         this.host.SessionStarted += (_, s) =>

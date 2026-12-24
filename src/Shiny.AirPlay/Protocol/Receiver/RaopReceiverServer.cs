@@ -111,6 +111,11 @@ internal sealed class RaopReceiverServer : IAsyncDisposable
     {
         var state = new ConnectionState(connection);
         state.Authenticated = this.options.Password == null;
+
+        // a SETUP on another connection that takes this connection's session cancels Closing, which ends a Read
+        // that is waiting with no idle timeout (a playing session is exempt from it)
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, state.Closing.Token);
+        ct = linked.Token;
         try
         {
             while (!ct.IsCancellationRequested && !state.Closed)
@@ -153,6 +158,9 @@ internal sealed class RaopReceiverServer : IAsyncDisposable
         public IncomingSession? Session { get; set; }
         public bool Closed { get; set; }
         public bool Authenticated { get; set; }
+
+        /// <summary>Never disposed - another connection's SETUP may cancel it at any time.</summary>
+        public CancellationTokenSource Closing { get; } = new();
     }
 
 
@@ -308,6 +316,7 @@ internal sealed class RaopReceiverServer : IAsyncDisposable
             }
             session = new IncomingSession(
                 state.Connection,
+                state.Closing,
                 stream,
                 remote,
                 request.Headers["X-Apple-Client-Name"] ?? request.Headers["User-Agent"],
@@ -323,7 +332,13 @@ internal sealed class RaopReceiverServer : IAsyncDisposable
             this.EndSession(previous);
 
         if (replaced != null)
+        {
             this.EndSession(replaced);
+
+            // the replaced sender's connection would otherwise sit in a read with no idle timeout, holding a slot
+            if (replaced.Connection != state.Connection)
+                replaced.CloseConnection();
+        }
 
         state.Session = session;
         session.Stream.Start();
@@ -475,11 +490,13 @@ internal sealed class RaopReceiverServer : IAsyncDisposable
         readonly ILogger logger;
         readonly string? dacpId;
         readonly string? activeRemote;
+        readonly CancellationTokenSource connectionClosing;
         int ended;
 
 
         public IncomingSession(
             RtspConnection connection,
+            CancellationTokenSource connectionClosing,
             RaopStream stream,
             IPAddress senderAddress,
             string? senderName,
@@ -490,6 +507,7 @@ internal sealed class RaopReceiverServer : IAsyncDisposable
         )
         {
             this.Connection = connection;
+            this.connectionClosing = connectionClosing;
             this.Stream = stream;
             this.SenderAddress = senderAddress;
             this.SenderName = senderName;
@@ -529,6 +547,10 @@ internal sealed class RaopReceiverServer : IAsyncDisposable
         // closing the connection ends the read loop, which ends the session and raises SessionEnded
         public async Task Disconnect(CancellationToken ct = default)
             => await this.Connection.DisposeAsync().ConfigureAwait(false);
+
+
+        /// <summary>Ends the connection's read loop, which then disposes the connection.</summary>
+        public void CloseConnection() => this.connectionClosing.Cancel();
 
 
         public void Flush(ushort? untilSeq) => this.Stream.Flush(untilSeq);

@@ -95,21 +95,39 @@ internal sealed class AvAudioEngineOutput(ILogger logger) : IAudioOutput
             return;
 
         int gen;
+        AVAudioEngine? engine;
         AVAudioPlayerNode player;
         AVAudioFormat format;
+        var restart = false;
         lock (this.sync)
         {
             // wait for room, but never deadlock on a single oversized write into an empty queue
             while (this.running && this.queuedFrames > 0 && this.queuedFrames + frames > this.maxQueuedFrames)
-                Monitor.Wait(this.sync, 500);
+            {
+                // a stopped engine (an audio session interruption, a restart that failed after a configuration
+                // change) never consumes what is queued - drop it and try to start the engine again
+                if (!Monitor.Wait(this.sync, 500) && this.engine is { Running: false })
+                {
+                    this.generation++;
+                    this.queuedFrames = 0;
+                    restart = true;
+                }
+            }
 
             if (!this.running || this.player == null || this.format is null)
                 return;
 
             this.queuedFrames += frames;
             gen = this.generation;
+            engine = this.engine;
             player = this.player;
             format = this.format;
+        }
+
+        if (restart && engine != null)
+        {
+            logger.AudioEngineStoppedRestarting();
+            this.Restart(engine, player, format);
         }
 
         var buffer = new AVAudioPcmBuffer(format, (uint)frames);
@@ -277,6 +295,12 @@ internal sealed class AvAudioEngineOutput(ILogger logger) : IAudioOutput
         if (engine == null || player == null || format is null)
             return;
 
+        this.Restart(engine, player, format);
+    }
+
+
+    void Restart(AVAudioEngine engine, AVAudioPlayerNode player, AVAudioFormat format)
+    {
         try
         {
             player.Stop();
