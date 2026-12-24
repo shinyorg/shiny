@@ -151,7 +151,7 @@ public class LocationPushManager : ShinyLifecycleTask, ILocationPushManager
         // Apple: start monitoring on every launch, like registerForRemoteNotifications; the token can change
         this.TryWriteConfig();
         _ = this.Restart();
-        this.DrainQueue();
+        this.DrainQueueInBackground();
     }
 
 
@@ -162,7 +162,7 @@ public class LocationPushManager : ShinyLifecycleTask, ILocationPushManager
             return;
 
         this.RetryWriteConfig();
-        this.DrainQueue();
+        this.DrainQueueInBackground();
     }
 
 
@@ -287,6 +287,11 @@ public class LocationPushManager : ShinyLifecycleTask, ILocationPushManager
         File.WriteAllText(temp, json);
         File.Move(temp, path, true);
     }
+
+
+    // launch and the return to the foreground run on the main thread - waiting there on a queue lock the extension
+    // holds (up to LocationQueryStore.LockTimeout) would freeze the UI
+    void DrainQueueInBackground() => Task.Run(this.DrainQueue);
 
 
     void DrainQueue()

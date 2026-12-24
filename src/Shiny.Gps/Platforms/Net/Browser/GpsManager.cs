@@ -1,4 +1,5 @@
 using System;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
@@ -44,7 +45,8 @@ public class GpsManager(
             : new CancellationTokenSource();
 
         var mod = await this.GetModule().ConfigureAwait(false);
-        var pos = await mod.InvokeAsync<GeoPosition?>("getCurrent", cts.Token).ConfigureAwait(false);
+        var json = await mod.InvokeAsync<JsonElement>("getCurrent", cts.Token).ConfigureAwait(false);
+        var pos = ReadPosition(json);
         return pos == null ? null : ToReading(pos);
     }
 
@@ -79,9 +81,15 @@ public class GpsManager(
     }
 
 
+    // JsonElement rather than GeoPosition: JSInterop would bind a typed parameter by reflection, which a trimmed
+    // publish breaks without a warning - it is read through the source-generated GpsBrowserJsonContext instead
     [JSInvokable]
-    public async Task OnReading(GeoPosition pos)
+    public async Task OnReading(JsonElement position)
     {
+        var pos = ReadPosition(position);
+        if (pos == null)
+            return;
+
         var reading = ToReading(pos);
         this.GpsReadingReceived?.Invoke(this, reading);
         await services
@@ -103,6 +111,11 @@ public class GpsManager(
 
         return this.module;
     }
+
+
+    static GeoPosition? ReadPosition(JsonElement json) => json.ValueKind == JsonValueKind.Object
+        ? json.Deserialize(GpsBrowserJsonContext.Default.GeoPosition)
+        : null;
 
 
     static GpsReading ToReading(GeoPosition pos) => new(

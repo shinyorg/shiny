@@ -48,12 +48,20 @@ public class NorthAmericaDataTests : IDisposable
         }
     }
 
+    public static TheoryData<string> RegionIds()
+    {
+        var data = new TheoryData<string>();
+        foreach (var region in NorthAmericaData.Regions)
+            data.Add(region.Id);
+        return data;
+    }
+
+
     [Theory]
-    [InlineData("US-AK")]
-    [InlineData("US-HI")]
+    [MemberData(nameof(RegionIds))]
     public void Boundary_Does_Not_Cross_Itself(string regionId)
     {
-        var ring = Assert.IsType<GeoPolygon>(NorthAmericaData.Regions.Single(r => r.Id == regionId).Boundary).ExteriorRing;
+        var ring = Ring(regionId);
         var edges = ring.Count - 1;
         for (var i = 0; i < edges; i++)
         {
@@ -65,13 +73,78 @@ public class NorthAmericaDataTests : IDisposable
         }
     }
 
+
     [Theory]
     [InlineData("US-AK", 58.3019, -134.4197)]  // Juneau, in the panhandle
     [InlineData("US-AK", 61.2181, -149.9003)]  // Anchorage
     [InlineData("US-HI", 19.8207, -155.4681)]  // Mauna Kea
-    public void Boundary_Contains(string regionId, double latitude, double longitude)
+    [InlineData("CA-BC", 49.8880, -119.4960)]  // Kelowna - Alberta's border follows the Rockies, not -120
+    [InlineData("CA-BC", 50.2671, -119.2720)]  // Vernon
+    [InlineData("CA-BC", 49.4991, -119.5900)]  // Penticton
+    [InlineData("CA-AB", 51.0447, -114.0719)]  // Calgary
+    [InlineData("US-TN", 36.1627, -86.7816)]   // Nashville
+    [InlineData("US-TN", 35.8456, -86.3900)]   // Murfreesboro
+    [InlineData("US-TN", 35.9606, -83.9207)]   // Knoxville
+    [InlineData("US-TN", 36.5298, -87.3595)]   // Clarksville
+    [InlineData("US-MS", 32.2988, -90.1848)]   // Jackson
+    [InlineData("US-MO", 38.6270, -90.1994)]   // St. Louis, on the Mississippi
+    [InlineData("US-ND", 46.8772, -96.7898)]   // Fargo, on the Red River
+    [InlineData("US-VA", 38.8048, -77.0469)]   // Alexandria, on the Potomac
+    [InlineData("US-TX", 31.7619, -106.4850)]  // El Paso
+    [InlineData("US-KS", 38.9822, -94.6708)]   // Overland Park
+    [InlineData("US-OH", 39.1031, -84.5120)]   // Cincinnati, on the Ohio
+    [InlineData("CA-QC", 45.4765, -75.7013)]   // Gatineau, across the Ottawa River from Ottawa
+    [InlineData("CA-ON", 45.4215, -75.6972)]   // Ottawa
+    [InlineData("CA-NL", 47.5615, -52.7126)]   // St. John's, on the island of Newfoundland
+    public void Point_Is_In_This_Region_Only(string regionId, double latitude, double longitude)
     {
-        var ring = Assert.IsType<GeoPolygon>(NorthAmericaData.Regions.Single(r => r.Id == regionId).Boundary).ExteriorRing;
+        var hits = NorthAmericaData.Regions
+            .Where(r => Contains(Ring(r.Id), latitude, longitude))
+            .Select(r => r.Id)
+            .ToList();
+
+        Assert.Equal([regionId], hits);
+    }
+
+
+    [Theory]
+    [InlineData(31.6904, -106.4245)]  // Ciudad Juarez, across the Rio Grande from El Paso
+    [InlineData(32.5149, -117.0382)]  // Tijuana
+    [InlineData(27.4763, -99.5164)]   // Nuevo Laredo
+    public void Mexico_Is_In_No_Region(double latitude, double longitude)
+        => Assert.DoesNotContain(NorthAmericaData.Regions, r => Contains(Ring(r.Id), latitude, longitude));
+
+
+    // a region holds one polygon - Hawaii's is the island of Hawaii, so Oahu's cities are in no region
+    static readonly string[] OutsideTheirRegion = ["US-HI-honolulu"];
+
+    [Fact]
+    public void Every_City_Is_In_Its_Own_Region_Only()
+    {
+        var wrong = NorthAmericaData.Cities
+            .Where(c => !OutsideTheirRegion.Contains(c.Id))
+            .Select(c => (
+                City: c.Id,
+                Hits: NorthAmericaData.Regions
+                    .Where(r => Contains(Ring(r.Id), c.Location.Latitude, c.Location.Longitude))
+                    .Select(r => r.Id)
+                    .ToList(),
+                Expected: $"{c.CountryCode}-{c.RegionCode}"
+            ))
+            .Where(x => x.Hits.Count != 1 || x.Hits[0] != x.Expected)
+            .Select(x => $"{x.City} -> [{String.Join(", ", x.Hits)}]")
+            .ToList();
+
+        Assert.Empty(wrong);
+    }
+
+
+    static IReadOnlyList<GeoPoint> Ring(string regionId)
+        => Assert.IsType<GeoPolygon>(NorthAmericaData.Regions.Single(r => r.Id == regionId).Boundary).ExteriorRing;
+
+
+    static bool Contains(IReadOnlyList<GeoPoint> ring, double latitude, double longitude)
+    {
         var inside = false;
         for (int i = 0, j = ring.Count - 1; i < ring.Count; j = i++)
         {
@@ -83,7 +156,7 @@ public class NorthAmericaDataTests : IDisposable
                     inside = !inside;
             }
         }
-        Assert.True(inside);
+        return inside;
     }
 
     static bool Cross(GeoPoint a, GeoPoint b, GeoPoint c, GeoPoint d)
@@ -135,6 +208,21 @@ public class NorthAmericaDataTests : IDisposable
 
         Assert.Contains(hits, h => h.Document.Id == "US-CO");
         Assert.DoesNotContain(hits, h => h.Document.Id == "US-WY"); // neighbouring state, not a match
+    }
+
+    [Theory]
+    [InlineData(38.6270, -90.1994, "US-MO")]  // St. Louis
+    [InlineData(49.8880, -119.4960, "CA-BC")] // Kelowna
+    [InlineData(36.1627, -86.7816, "US-TN")]  // Nashville
+    public async Task Store_Resolves_Border_City_To_Its_Region(double latitude, double longitude, string regionId)
+    {
+        var ct = CancellationToken.None;
+        await new NorthAmericaSeeder().SeedAsync(this.Store, ct);
+
+        Geometry point = new GeoPoint(latitude, longitude);
+        var hits = await this.Store.GeoIntersects<GeoRegion>(point, ct: ct);
+
+        Assert.Equal([regionId], hits.Select(h => h.Document.Id));
     }
 
     [Fact]

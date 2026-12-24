@@ -107,7 +107,8 @@ public class LocationPushManager(
     /// <inheritdoc />
     public void Start()
     {
-        _ = this.DrainQueue();
+        // the startup task runs on the main thread - the drain may wait on the queue lock, so it runs off it
+        _ = Task.Run(this.DrainQueue);
         var current = push.NativeRegistrationToken;
         if (this.CurrentRegistration != null && current != null && current != store.Get<string>(TokenKey))
             _ = this.SetToken(current);

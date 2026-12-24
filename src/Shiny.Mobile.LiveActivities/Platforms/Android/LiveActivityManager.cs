@@ -107,7 +107,7 @@ public class LiveActivityManager(
         var activities = this.activities;
         var tracked = new TrackedActivity(
             Guid.NewGuid().ToString(),
-            Interlocked.Increment(ref this.nextNotificationId),
+            this.NextNotificationId(),
             request.Kind
         );
         activities[tracked.Id] = tracked;
@@ -296,6 +296,25 @@ public class LiveActivityManager(
     }
 
 
+    // An ended activity is forgotten but its summary can stay on screen, and after a restart the counter starts over -
+    // never reuse an id that is still showing, or the new activity silently replaces that notification
+    int NextNotificationId()
+    {
+        var showing = (this.NotificationManager?.GetActiveNotifications() ?? [])
+            .Select(x => x.Id)
+            .ToHashSet();
+
+        int id;
+        do
+        {
+            id = Interlocked.Increment(ref this.nextNotificationId);
+        }
+        while (showing.Contains(id));
+
+        return id;
+    }
+
+
     ISharedPreferences? Preferences
         => platform.AppContext.GetSharedPreferences(PreferencesName, FileCreationMode.Private);
 
@@ -323,8 +342,9 @@ public class LiveActivityManager(
 
             // only notifications still on screen are still activities - a reboot or the user dismissing an ended one
             // takes them away
+            // only this module's notifications - another module may have posted under the same id
             var showing = (this.NotificationManager?.GetActiveNotifications() ?? [])
-                .Where(x => x.Notification != null)
+                .Where(x => x.Notification?.ChannelId == ChannelId)
                 .GroupBy(x => x.Id)
                 .ToDictionary(x => x.Key, x => x.First().Notification!);
 

@@ -10,7 +10,9 @@ static class GpsTests
 {
     public static TrimTest[] All =>
     [
-        new("GPS: a listener reading arrives", ListenerReading)
+        new("GPS: a listener reading arrives", ListenerReading),
+        new("GPS: the current reading is read", CurrentReading),
+        new("GPS: no current reading is null", NoCurrentReading)
     ];
 
 
@@ -41,5 +43,35 @@ static class GpsTests
         Assert.Equal(90d, reading.Heading, "heading");
 
         await manager.StopListener();
+    }
+
+
+    // deliberately only GetLastReading, so the listener path doesn't keep anything alive for it
+    static async Task CurrentReading()
+    {
+        var js = new FakeJSRuntime()
+            .HandleImport()
+            .Handle("getCurrent", Position);
+
+        var services = new ServiceCollection().BuildServiceProvider();
+        var manager = new GpsManager(js, services, NullLogger<GpsManager>.Instance);
+
+        var reading = Assert.NotNull(await manager.GetLastReading(), "GPS reading");
+        Assert.Equal(-79.38, reading.Position.Longitude, "longitude");
+        Assert.Equal(1.5, reading.Speed, "speed");
+    }
+
+
+    // gps.js resolves null when the browser has no geolocation
+    static async Task NoCurrentReading()
+    {
+        var js = new FakeJSRuntime()
+            .HandleImport()
+            .Handle("getCurrent", "null");
+
+        var services = new ServiceCollection().BuildServiceProvider();
+        var manager = new GpsManager(js, services, NullLogger<GpsManager>.Instance);
+
+        Assert.True(await manager.GetLastReading() == null, "no reading");
     }
 }
