@@ -272,7 +272,8 @@ public record AndroidPushNotification(
 
     public void Notify(int notificationId, NotificationCompat.Builder builder)
     {
-        using var service = this.Platform.GetSystemService<NotificationManager>(Context.NotificationService);
+        // not disposed: system services come back as one cached peer shared by every caller
+        var service = this.Platform.GetSystemService<NotificationManager>(Context.NotificationService);
         service.Notify(notificationId, builder.Build());
     }
 

@@ -21,7 +21,9 @@
 | T4 AndroidBiometrics early cancel lost | fixed (mod. conf. on the root cause) | `src/Shiny.Biometrics/Platforms/Android/AndroidBiometrics.cs` | The cancellation callback completes the task itself (`TrySetCanceled`) as well as calling `CancelAuthentication`. The main-thread action skips showing a prompt once the token is already cancelled. A cancel that lands before BiometricPrompt really starts gets no ERROR_CANCELED callback from the framework, which left `Authenticate` hanging |
 | T4 AppleAgeSignals unsupported reported as eligible | fixed | `src/Shiny.AgeSignals/Infrastructure/AgeSignalMapper.cs` (new `FromAppleEligibilityError`), `Platforms/Apple/AppleAgeSignals.cs`, `tests/Shiny.AgeSignals.Tests/MapperTests.cs` | An `unsupported` eligibility error returns `AgeSignalsEligibility.NotSupported` (`IsSupported=false`) instead of `IsSupported=true`. Declined stays supported with a null answer, and other errors still throw |
 
-Not fixed, same class as #25 (noted for a later pass, outside the listed items): `src/Shiny.Push/Platforms/Android/AndroidPushNotification.cs` `Notify` (`using var service = GetSystemService<NotificationManager>`), `src/Shiny.Push/Platforms/Android/PushManager.cs:94`, and `src/Shiny.Locations.Push/Platforms/Android/LocationPushManager.cs:192` also dispose a shared system-service peer.
+| Follow-up (coordinator): Push shared NotificationManager disposals, same class as #25 | fixed | `src/Shiny.Push/Platforms/Android/AndroidPushNotification.cs` (`Notify`), `src/Shiny.Push/Platforms/Android/PushManager.cs` (`TryCreateConfiguredChannel`) | Both no longer dispose the cached `NotificationManager` peer, which is shared with every other caller (Shiny.Notifications included) |
+
+Left for the locations agent: `src/Shiny.Locations.Push/Platforms/Android/LocationPushManager.cs:192` also disposes a shared system-service peer.
 
 ## Release notes
 
@@ -43,6 +45,7 @@ Not fixed, same class as #25 (noted for a later pass, outside the listed items):
 #### Push Notifications
 - type=fix platform=Blazor: A Web Push whose data object held numbers, booleans or nested objects failed to reach `OnReceived` / `OnEntry`. Strings now arrive as they are and other values as their JSON text.
 - type=fix platform=Android: `AndroidPushNotification.SendDefault` / `SendDefaultAsync` threw on a data-only message. They now post nothing for one, and `CreateBuilder()` always includes the tap intent and default small icon, so it can be used to show a data message.
+- type=fix platform=Android: Showing a push with `AndroidPushNotification.Notify` / `SendDefault`, or creating the configured default channel at startup, disposed Android's shared `NotificationManager`. Other code using it (e.g. Shiny.Notifications) could then fail with `ObjectDisposedException`. It is no longer disposed.
 - type=fix platform=Windows: `UnRegister()` did nothing when the push channel hadn't been reopened in this run (e.g. offline at startup). It now still unregisters the provider, clears the tokens and raises `OnUnRegistered`.
 
 #### Biometrics
@@ -64,7 +67,8 @@ Not fixed, same class as #25 (noted for a later pass, outside the listed items):
 ## Build / test results
 
 - `dotnet test tests/Shiny.Tests`: 132 passed (adds BatteryExtensionsTests and RemoteConfigurationTests; the test project now references Shiny.Extensions.Configuration)
-- `dotnet test tests/Shiny.Push.Tests`: 20 passed (adds BrowserPushDataTests)
+- `dotnet test tests/Shiny.Push.Tests`: 20 passed (adds BrowserPushDataTests); rerun after the follow-up: 20 passed
+- Follow-up: `dotnet build src/Shiny.Push/Shiny.Push.csproj -f net11.0-android` exited 0, no IL warnings
 - `dotnet test tests/Shiny.AgeSignals.Tests`: 74 passed (3 new eligibility-error tests)
 - `dotnet test tests/Shiny.Notifications.Tests`: 68 passed. `dotnet test tests/Shiny.Biometrics.Tests`: 62 passed
 - `tests/Shiny.TrimTests/run.sh`: 17/17 passed, trimmed (2 new scenarios: clicked push with non-string data, and subscribing to connectivity Changed alone)
