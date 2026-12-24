@@ -6,6 +6,7 @@ using System.Reactive.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Android.Bluetooth;
+using Shiny.BluetoothLE.Hosting.Infrastructure;
 using Shiny.BluetoothLE.Hosting.Internals;
 
 namespace Shiny.BluetoothLE.Hosting;
@@ -222,27 +223,33 @@ public class GattCharacteristic : IGattCharacteristic, IGattCharacteristicBuilde
             .Where(x => x.Descriptor.Equals(ndesc))
             .Subscribe(async x =>
             {
-                var respond = true;
-                if (x.Value.SequenceEqual(Constants.IndicateEnableBytes) || x.Value.SequenceEqual(Constants.NotifyEnableBytes))
-                {
-                    var peripheral = this.GetOrAdd(x.Device);
-                    lock (this.subscribers)
-                        this.indicating[x.Device.Address!] = x.Value.SequenceEqual(Constants.IndicateEnableBytes);
+                // anything that is not a valid CCCD value still gets an answer when the central wants one - it used
+                // to get none, and the central's ATT timeout dropped the link
+                var (status, subscription) = CccdWrite.Evaluate(
+                    x.Value,
+                    x.Offset,
+                    this.properties.HasFlag(GattProperty.Notify),
+                    this.properties.HasFlag(GattProperty.Indicate)
+                );
 
-                    await this.InvokeSubscribe(peripheral, true).ConfigureAwait(false);
-                }
-                else if (x.Value.SequenceEqual(Constants.NotifyDisableBytes))
+                if (subscription == CccdSubscription.Off)
                 {
                     var peripheral = this.Remove(x.Device);
                     if (peripheral != null)
                         await this.InvokeSubscribe(peripheral, false).ConfigureAwait(false);
                 }
-                else
-                { 
-                    respond = false;
+                else if (subscription != null)
+                {
+                    var peripheral = this.GetOrAdd(x.Device);
+                    lock (this.subscribers)
+                        this.indicating[x.Device.Address!] = subscription == CccdSubscription.Indicate;
+
+                    await this.InvokeSubscribe(peripheral, true).ConfigureAwait(false);
                 }
-                if (respond && x.ResponseNeeded)
-                    this.TrySendResponse(x.Device, x.RequestId, GattStatus.Success, 0, new byte[] { 0x1 });
+
+                // GattStatus is the raw ATT code, so the profile error 0xFD casts across even without a member
+                if (x.ResponseNeeded)
+                    this.TrySendResponse(x.Device, x.RequestId, (GattStatus)status, x.Offset, x.Value);
             })
             .DisposedBy(this.disposer);
 

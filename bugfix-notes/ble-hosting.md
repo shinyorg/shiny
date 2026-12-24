@@ -23,13 +23,13 @@ All code touched here shipped before 7.4.0 (no commits to these projects since v
 | T4 Linux advertising registration race | fixed (hosting side) | `Hosting.Linux/BleHostingManager.cs` | Registration is claimed under a lock before the first await (two concurrent starts both registered); a `StopAdvertising` during the in-flight registration now unregisters it once BlueZ answers instead of leaving it running. `OnAdvertisementReleased` takes the same lock. |
 | T4 Mac `sdpDelegate` crash after cancel | fixed | `Bluetooth/Platforms/MacOS/MacBluetoothManager.cs` | The SDP delegate is rooted in a static set until IOBluetooth calls it (or the query fails to start), so a cancelled `Connect` no longer lets it be collected before the late callback. |
 | T4 Windows hosting error code truncated | fixed | `Windows/GattCharacteristic.cs` | `RespondWithProtocolError(state.ToAttErrorCode())` instead of `(byte)state` (Failure 257 went out as 0x01 Invalid Handle, InsufficientResources as 0x8F). A successful read with null data now returns an empty value instead of protocol error 0. |
+| Follow-up: Apple write batches answered more than once | fixed | `Apple/BleHostingManager.cs`, `Apple/GattCharacteristic.cs` | `WriteRequestsReceived` is now handled once by `BleHostingManager`: requests are grouped per characteristic and assembled by offset (`PreparedWriteQueue`), each handler runs once with the whole value, and the batch gets exactly one `RespondToRequest(requests[0], result)`. Any request to an unhandled characteristic (`WriteNotPermitted`) or past 512 bytes (`InvalidAttributeValueLength`) refuses the whole batch unapplied; otherwise writes apply in order until a handler refuses its part. `WriteRequest.Respond` records the status rather than answering immediately. |
+| Follow-up: Android CCCD write with unrecognised value unanswered | fixed | `Android/GattCharacteristic.cs`, new `Hosting/Infrastructure/CccdWrite.cs` | Always answered when `ResponseNeeded`: wrong length -> Invalid Attribute Value Length (0x0D), offset != 0 -> Invalid Offset, reserved bits or a notify/indicate bit the characteristic lacks -> 0xFD "CCCD Improperly Configured" (Core Spec Supplement common profile error). `0x0003` is accepted when both are supported (indications win). Response echoes the written value. |
 | T4 Android drops class-of-device major service bits | fixed | `Bluetooth/Platforms/Android/AndroidBluetoothManager.cs`, new `Bluetooth/Infrastructure/ClassOfDeviceBits.cs` | `ClassOfDevice` = `DeviceClass` plus each service bit (13-23) read through `BluetoothClass.HasService`. |
 
 ### Found while fixing, not changed
 
-- Apple hosting `OnWrite` responds to every `CBATTRequest` in a `WriteRequestsReceived` batch. CoreBluetooth wants exactly one `RespondToRequest` with the first request of the batch (a long write from an iOS central arrives as several requests in one callback). Needs a manager-level handler that sees all characteristics of the batch - out of scope for this round.
 - `Shiny.BluetoothLE.Linux` (client, other agent's area) - check whether its L2CAP socket has the same 4096-byte read buffer.
-- Android CCCD writes with an unrecognised value (e.g. `03 00`) still get no response.
 
 ## Release notes
 
@@ -53,6 +53,9 @@ All code touched here shipped before 7.4.0 (no commits to these projects since v
 - type=fix platform=Linux: Two calls at once at startup could each open a D-Bus connection, or use one that had not finished connecting, and a failed connect was never retried.
 - type=fix platform=Linux: Two concurrent `StartAdvertising` calls could both register with BlueZ, and `StopAdvertising` during a registration in flight left the advertisement running; the second start now throws and a stop during registration unregisters it.
 
+- type=fix platform=iOS: A batch of writes - including the parts of a long write - was answered once per request instead of once per batch as CoreBluetooth requires; the batch now gets one answer, and a long write reaches the write handler once with the whole value.
+- type=fix platform=Android: A write to the notification descriptor (CCCD) with a value other than off / notify / indicate got no response and the link timed out; it is now answered - `0x0003` subscribes when both are supported, a bad length or an unsupported bit is answered with the matching ATT error.
+
 #### Classic Bluetooth
 - type=fix platform=macOS: Cancelling `Connect` during the service query could crash the app when IOBluetooth delivered the late query result.
 - type=fix platform=Android: `ClassOfDevice` dropped the major service class bits (audio, telephony, networking, ...); it now carries the full 24-bit value.
@@ -60,15 +63,16 @@ All code touched here shipped before 7.4.0 (no commits to these projects since v
 ## Docs changes
 
 - `src/content/docs/client/blehosting/` - wherever it states Windows hosting is unsupported/a stub (the skill said "Windows throws NotSupportedException for advertising/GATT-server hosting"), say Windows advertises and hosts GATT services; GATT services are published connectable but not added to the advertisement (put the UUID in `AdvertisementOptions.ServiceUuids`); only `OpenL2Cap` throws on Windows.
-- Same folder, write-handler section: on Android a long (queued) write reaches the write handler once with the whole value; `WriteRequest.Offset` is where it starts. Every `GattState` maps to a real ATT error on every platform.
+- Same folder, write-handler section: on Android and Apple a long (queued) write reaches the write handler once with the whole value; `WriteRequest.Offset` is where it starts. Every `GattState` maps to a real ATT error on every platform.
 - No change needed for `client/bluetooth` (classic) pages beyond the release notes.
 
 ## Build / test results
 
-- `dotnet test tests/Shiny.BluetoothLE.Hosting.Tests` - passed 40/40 (new: GattStateExtensionsTests, AcceptLoopTests, PreparedWriteQueueTests)
+- `dotnet test tests/Shiny.BluetoothLE.Hosting.Tests` - passed 52/52 after the follow-up (new: GattStateExtensionsTests, AcceptLoopTests, PreparedWriteQueueTests, CccdWriteTests)
 - `dotnet test tests/Shiny.BluetoothLE.Hosting.Linux.Tests` - passed 25/25 (new: L2CapSocketTests)
 - `dotnet test tests/Shiny.Bluetooth.Tests` - passed 44/44 (new: ClassOfDeviceBitsTests)
 - `dotnet build src/Shiny.BluetoothLE.Hosting -f` net11.0, net11.0-android, net11.0-ios, net11.0-maccatalyst, net11.0-macos, net11.0-windows10.0.19041.0 (`-p:EnableWindowsTargeting=true`) - all succeeded, 0 errors, no IL2xxx/IL3xxx warnings.
 - `dotnet build src/Shiny.Bluetooth -f` net11.0, net11.0-android, net11.0-macos, net11.0-windows10.0.19041.0 - all succeeded, no IL warnings.
 - `dotnet build src/Shiny.BluetoothLE.Hosting.Linux` - succeeded, no warnings.
+- Follow-up commit: `dotnet build src/Shiny.BluetoothLE.Hosting -f` net11.0, net11.0-android, net11.0-ios, net11.0-maccatalyst, net11.0-macos - all succeeded, 0 errors, no IL warnings, no new CS warnings in the touched files; Hosting.Linux.Tests 25/25.
 - Not run on hardware (Android / iOS / Windows / Linux BlueZ device runs not performed).

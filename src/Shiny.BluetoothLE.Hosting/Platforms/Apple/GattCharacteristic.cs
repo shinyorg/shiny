@@ -165,9 +165,8 @@ public class GattCharacteristic : IGattCharacteristic, IGattCharacteristicBuilde
 
     public void Build(CBMutableService service)
     {
-        if (this.onWrite != null)
-            this.manager.WriteRequestsReceived += this.OnWrite!;
-
+        // writes are not subscribed here: CoreBluetooth wants one answer per batch of write requests, which may span
+        // several characteristics, so BleHostingManager takes the batch and calls ApplyWrite for each of them
         if (this.onRead != null)
             this.manager.ReadRequestReceived += this.OnRead!;
 
@@ -198,7 +197,6 @@ public class GattCharacteristic : IGattCharacteristic, IGattCharacteristicBuilde
 
     public void Dispose()
     {
-        this.manager.WriteRequestsReceived -= this.OnWrite!;
         this.manager.ReadRequestReceived -= this.OnRead!;
         this.manager.CharacteristicSubscribed -= this.OnSubscribed!;
         this.manager.CharacteristicUnsubscribed -= this.OnUnSubscribed!;
@@ -231,42 +229,35 @@ public class GattCharacteristic : IGattCharacteristic, IGattCharacteristicBuilde
     void OnUnSubscribed(object sender, CBPeripheralManagerSubscriptionEventArgs args) => this.OnSubChanged(args, false);
 
 
-    async void OnWrite(object sender, CBATTRequestsEventArgs args)
+    /// <summary>True when this characteristic has a write handler and <paramref name="characteristic"/> is it.</summary>
+    internal bool HandlesWrite(CBCharacteristic characteristic) => this.onWrite != null && this.IsThis(characteristic);
+
+
+    /// <summary>
+    /// Runs the write handler for one (assembled) write of a batch and returns the status it chose - the batch is
+    /// answered once, by BleHostingManager, so <see cref="WriteRequest.Respond"/> only records the status.
+    /// </summary>
+    internal async Task<CBATTError> ApplyWrite(CBCentral central, int offset, byte[] value)
     {
-        foreach (var req in args.Requests)
+        try
         {
-            if (this.IsThis(req.Characteristic))
-            {
-                var responded = false;
-                try
-                {
-                    var peripheral = this.cache.GetOrAdd(req.Central);
-                    await this.onWrite!.Invoke(new WriteRequest(
-                        this,
-                        peripheral,
-                        req.Value?.ToArray(),
-                        (int)req.Offset,
-                        true,
-                        (status) =>
-                        {
-                            // converted before the request counts as answered: parsing the name threw for
-                            // InvalidAttributeLength, InsufficientResources and Failure, after responded was set,
-                            // so the central never got an answer
-                            var nativeStatus = ToNative(status);
-                            responded = true;
-                            this.manager.RespondToRequest(req, nativeStatus);
-                        }
-                    ));
-                    if (!responded)
-                        this.manager.RespondToRequest(req, CBATTError.Success);
-                }
-                catch
-                {
-                    // async void - an exception here would crash the app; answer so the central isn't left waiting
-                    if (!responded)
-                        this.TryRespond(req, CBATTError.UnlikelyError);
-                }
-            }
+            var status = GattState.Success;
+            var peripheral = this.cache.GetOrAdd(central);
+            await this.onWrite!.Invoke(new WriteRequest(
+                this,
+                peripheral,
+                value,
+                offset,
+                true,
+                x => status = x
+            )).ConfigureAwait(false);
+
+            return ToNative(status);
+        }
+        catch
+        {
+            // the handler threw - the batch is answered with a generic error rather than crashing the app
+            return CBATTError.UnlikelyError;
         }
     }
 
@@ -304,7 +295,7 @@ public class GattCharacteristic : IGattCharacteristic, IGattCharacteristicBuilde
 
 
     // CBATTError values are the ATT error codes
-    static CBATTError ToNative(GattState status) => (CBATTError)status.ToAttErrorCode();
+    internal static CBATTError ToNative(GattState status) => (CBATTError)status.ToAttErrorCode();
 
 
     void TryRespond(CBATTRequest request, CBATTError error)
