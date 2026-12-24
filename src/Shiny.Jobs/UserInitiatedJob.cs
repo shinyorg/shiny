@@ -17,8 +17,9 @@ namespace Shiny.Jobs;
 /// <param name="Title">The headline the system progress UI shows (iOS Live Activity style banner, Android notification title).</param>
 /// <param name="Subtitle">Optional supporting text under the title.</param>
 /// <param name="RequiresNetwork">
-/// The job needs a network connection. Android schedules the user-initiated job with a network constraint.
-/// iOS has no network constraint for this kind of task, so it is informational there.
+/// The job needs a network connection. Android schedules the user-initiated job with a network constraint; when the
+/// network is lost the run is not cancelled - it keeps going in process (wait out the outage) and Android restarts the
+/// job once the network is back. iOS has no network constraint for this kind of task, so it is informational there.
 /// </param>
 /// <param name="Strategy">
 /// What iOS does when it cannot start the task right away. Android starts user-initiated jobs immediately
@@ -63,7 +64,8 @@ public interface IUserInitiatedJob
     /// <param name="context">Reports progress and updates the text of the system progress UI.</param>
     /// <param name="cancelToken">
     /// Cancelled when the caller cancels, when the user stops the job from the system UI, or when the OS
-    /// takes its time back (iOS expiration, Android stopping the job).
+    /// takes its time back (iOS expiration, Android stopping the job - except a lost network for a job with
+    /// <see cref="UserInitiatedJobRequest.RequiresNetwork"/>, which Android restarts instead).
     /// </param>
     Task Run(IUserInitiatedJobContext context, CancellationToken cancelToken);
 }
@@ -96,10 +98,13 @@ public interface IUserInitiatedJobContext
     /// <summary>
     /// True once the user stopped the job from the system UI - check it when the run's cancellation token fires, to
     /// tell a user's "stop" (abandon the work) from the OS taking its time back (keep the work for later).
-    /// Android 14+: JobScheduler stopped the job with stop reason <c>USER</c> (Task Manager). iOS 26+: the
-    /// <c>BGContinuedProcessingTask</c> expired - iOS doesn't say whether the user or the system ended it, but while
-    /// the job keeps reporting progress the system only ends it under heavy resource pressure. Always false for a job
-    /// run in process (no system UI to stop it from) and when the caller's token cancelled it.
+    /// Android 14+: JobScheduler stopped the job with stop reason <c>USER</c> (Task Manager). iOS 26+: iOS doesn't say
+    /// whether the user or the system ended a <c>BGContinuedProcessingTask</c>, and it also expires a task whose
+    /// progress stops moving - so an expiry counts as the user's only when <see cref="ReportProgress"/> moved
+    /// <c>completed</c> forward within the last 10 seconds. A job that reports nothing, reports indeterminate
+    /// progress, or is stalled (paused, waiting for a network) is treated as stopped by the system: when unsure the
+    /// work is kept, not abandoned. Always false for a job run in process (no system UI to stop it from) and when
+    /// the caller's token cancelled it.
     /// </summary>
     bool IsStoppedByUser => false;
 }

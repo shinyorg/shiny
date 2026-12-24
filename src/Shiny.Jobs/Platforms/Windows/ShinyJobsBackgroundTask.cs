@@ -20,7 +20,7 @@ namespace Shiny.Jobs;
 [ClassInterface(ClassInterfaceType.None)]
 [Guid(ClsidString)]
 [ComSourceInterfaces(typeof(IBackgroundTask))]
-public sealed class ShinyJobsBackgroundTask : IBackgroundTask
+public sealed partial class ShinyJobsBackgroundTask : IBackgroundTask
 {
     public const string ClsidString = "F3A7B2C4-9E1D-4B8A-A6C5-7F2D9E8C1B4A";
     public static readonly Guid ClsidGuid = new(ClsidString);
@@ -100,7 +100,7 @@ public sealed class ShinyJobsBackgroundTask : IBackgroundTask
     const uint REGCLS_MULTIPLEUSE = 1;
 
     [LibraryImport("ole32.dll")]
-    static partial int CoRegisterClassObject(
+    private static partial int CoRegisterClassObject(
         ref Guid classId,
         [MarshalAs(UnmanagedType.Interface)] IClassFactory factory,
         uint executionContext,
@@ -109,7 +109,7 @@ public sealed class ShinyJobsBackgroundTask : IBackgroundTask
     );
 
     [LibraryImport("ole32.dll")]
-    static partial int CoRevokeClassObject(uint registrationToken);
+    private static partial int CoRevokeClassObject(uint registrationToken);
 
 
     const string IID_IUnknown = "00000000-0000-0000-C000-000000000046";
@@ -118,7 +118,7 @@ public sealed class ShinyJobsBackgroundTask : IBackgroundTask
     [GeneratedComInterface]
     [Guid(IID_IClassFactory)]
     [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    partial interface IClassFactory
+    internal partial interface IClassFactory
     {
         [PreserveSig] uint CreateInstance(IntPtr outer, in Guid iid, out IntPtr objectPtr);
         [PreserveSig] uint LockServer([MarshalAs(UnmanagedType.Bool)] bool fLock);

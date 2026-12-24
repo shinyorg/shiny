@@ -61,6 +61,27 @@ abstract class UserInitiatedJobContext : IUserInitiatedJobContext
     internal void MarkStoppedByUser() => Interlocked.Exchange(ref this.stoppedByUser, 1);
 
 
+    /// <summary>
+    /// How recently progress must have advanced for an iOS task expiry to count as the user's stop. Progress
+    /// that moves (transfers report every couple of seconds) is well inside it; iOS only expires a task for lack of
+    /// progress after a much longer stall.
+    /// </summary>
+    internal static readonly TimeSpan UserStopProgressWindow = TimeSpan.FromSeconds(10);
+
+    DateTimeOffset? lastAdvance;
+
+
+    /// <summary>
+    /// True when a progress report moved <see cref="Completed"/> forward within <paramref name="window"/>. Reports
+    /// that repeat the same value, and indeterminate progress, don't count.
+    /// </summary>
+    internal bool HasProgressedWithin(TimeSpan window)
+    {
+        lock (this.sync)
+            return this.lastAdvance is { } last && this.timeProvider.GetUtcNow() - last <= window;
+    }
+
+
     public void ReportProgress(long completed, long total)
     {
         if (total < 0)
@@ -69,8 +90,12 @@ abstract class UserInitiatedJobContext : IUserInitiatedJobContext
         bool render;
         lock (this.sync)
         {
+            var clamped = Math.Clamp(completed, 0, total);
+            if (total > 0 && clamped > this.Completed)
+                this.lastAdvance = this.timeProvider.GetUtcNow();
+
             this.Total = total;
-            this.Completed = Math.Clamp(completed, 0, total);
+            this.Completed = clamped;
             render = this.ShouldRender(total > 0 && this.Completed == total);
         }
         if (render)

@@ -75,6 +75,33 @@ public class UserInitiatedJobTests
     }
 
 
+    [Fact]
+    public void Context_HasProgressedWithin_OnlyAfterCompletedMovesForward()
+    {
+        var time = new FakeTimeProvider();
+        var ctx = new RecordingContext(Request, TimeSpan.Zero, time);
+        var window = UserInitiatedJobContext.UserStopProgressWindow;
+
+        // nothing reported yet - an iOS expiry now is the system's, not the user's
+        Assert.False(ctx.HasProgressedWithin(window));
+
+        // indeterminate progress doesn't count
+        ctx.ReportProgress(10, 0);
+        Assert.False(ctx.HasProgressedWithin(window));
+
+        ctx.ReportProgress(10, 100);
+        Assert.True(ctx.HasProgressedWithin(window));
+
+        // stalled (a paused transfer repeats the same value) - the window runs out
+        time.Advance(window + TimeSpan.FromSeconds(1));
+        ctx.ReportProgress(10, 100);
+        Assert.False(ctx.HasProgressedWithin(window));
+
+        ctx.ReportProgress(11, 100);
+        Assert.True(ctx.HasProgressedWithin(window));
+    }
+
+
     sealed class MinimalContext(UserInitiatedJobRequest request) : IUserInitiatedJobContext
     {
         public UserInitiatedJobRequest Request { get; } = request;

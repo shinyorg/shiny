@@ -187,7 +187,54 @@ public abstract class AbstractJobManager(
     }
 
 
-    internal async Task<JobRunResult> RunJob(Type jobType, JobRegistration reg, CancellationToken cancelToken)
+    // jobs are singletons, and the foreground timer, the OS scheduler (WorkManager, BGTask) and RunJob/RunAll can
+    // all start the same one - the run in progress per job type, so a second start joins it instead of running the
+    // job concurrently
+    readonly ConcurrentDictionary<Type, Task<JobRunResult>> runningJobs = new();
+
+
+    internal Task<JobRunResult> RunJob(Type jobType, JobRegistration reg, CancellationToken cancelToken)
+    {
+        var owner = new TaskCompletionSource<JobRunResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var current = this.runningJobs.GetOrAdd(jobType, owner.Task);
+        if (current != owner.Task)
+            return this.JoinRun(jobType, reg, current, cancelToken);
+
+        return this.RunOwned(jobType, reg, owner, cancelToken);
+    }
+
+
+    async Task<JobRunResult> JoinRun(Type jobType, JobRegistration reg, Task<JobRunResult> running, CancellationToken cancelToken)
+    {
+        this.Log.LogDebug("Job '{JobName}' is already running - waiting for that run instead of starting another", jobType.FullName);
+        try
+        {
+            return await running.WaitAsync(cancelToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException ex)
+        {
+            return new JobRunResult(reg, ex);
+        }
+    }
+
+
+    async Task<JobRunResult> RunOwned(Type jobType, JobRegistration reg, TaskCompletionSource<JobRunResult> owner, CancellationToken cancelToken)
+    {
+        JobRunResult result;
+        try
+        {
+            result = await this.Execute(jobType, reg, cancelToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            this.runningJobs.TryRemove(new KeyValuePair<Type, Task<JobRunResult>>(jobType, owner.Task));
+        }
+        owner.TrySetResult(result);
+        return result;
+    }
+
+
+    async Task<JobRunResult> Execute(Type jobType, JobRegistration reg, CancellationToken cancelToken)
     {
         try
         {

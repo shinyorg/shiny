@@ -108,8 +108,9 @@ public interface IUserInitiatedJobContext
     /// iOS updateTitle(_:subtitle:) / Android notification text. title must not be empty.
     void UpdateText(string title, string? subtitle = null);
 
-    /// true once the user stopped the job from the system UI (Android 14+ stop reason USER, iOS 26+ continued task
-    /// expiration). Default interface member - false. Check it when the token fires.
+    /// true once the user stopped the job from the system UI (Android 14+ stop reason USER; iOS 26+ continued task
+    /// expiration while ReportProgress moved completed forward within the last 10 s - an expiry with no recent
+    /// progress is treated as the system's). Default interface member - false. Check it when the token fires.
     bool IsStoppedByUser => false;
 }
 

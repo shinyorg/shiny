@@ -27,6 +27,11 @@
         <PackageReference Include="Xamarin.AndroidX.Lifecycle.ViewModelSavedState.Android" />
     </ItemGroup>
 
+    <PropertyGroup Condition="$(TargetFramework.Contains('-windows'))">
+        <!-- LibraryImport / GeneratedComInterface in Platforms/Windows/ShinyJobsBackgroundTask.cs generate unsafe code -->
+        <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    </PropertyGroup>
+
     <ItemGroup Condition="$(TargetFramework.Contains('-windows'))">
         <PackageReference Include="Microsoft.WindowsAppSDK" />
     </ItemGroup>
