@@ -1,3 +1,5 @@
+using System.Collections.Generic;
+
 namespace Shiny.Notifications;
 
 /// <summary>
@@ -27,6 +29,36 @@ public class ChannelAction
     /// versions run the action without prompting. Ignored on Windows and Linux.
     /// </summary>
     public bool RequiresUnlock { get; set; }
+
+    /// <summary>
+    /// The action's icon. Android: a drawable resource name (falls back to a drawable named like the
+    /// <see cref="Identifier"/>). iOS 15+/macOS 12+: an SF Symbol name, or "asset:&lt;name&gt;" for a template image in the
+    /// asset catalog. Windows: an ms-appx:/// image path. Ignored on Linux.
+    /// </summary>
+    public string? Icon { get; set; }
+
+    /// <summary>
+    /// <see cref="ChannelActionType.TextReply"/>: the placeholder of the reply field - iOS/macOS placeholder, Android
+    /// RemoteInput label, Windows placeholder. Defaults to <see cref="Title"/>.
+    /// </summary>
+    public string? TextInputPlaceholder { get; set; }
+
+    /// <summary>
+    /// <see cref="ChannelActionType.TextReply"/>: the send button's title on iOS/macOS. Defaults to <see cref="Title"/>.
+    /// </summary>
+    public string? TextInputButtonTitle { get; set; }
+
+    /// <summary>
+    /// <see cref="ChannelActionType.TextReply"/>: canned replies offered with the reply field (Android RemoteInput
+    /// choices, also smart replies on Wear OS and Android Auto). Ignored on Apple platforms, Windows and Linux. The
+    /// chosen reply arrives in <see cref="NotificationResponse.Text"/>.
+    /// </summary>
+    public List<string>? ReplyChoices { get; set; }
+
+    /// <summary>
+    /// <see cref="ChannelActionType.TextReply"/> on Android: false allows only <see cref="ReplyChoices"/>, no typed text.
+    /// </summary>
+    public bool AllowFreeFormInput { get; set; } = true;
 
 
     /// <summary>

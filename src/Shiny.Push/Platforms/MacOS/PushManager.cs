@@ -271,6 +271,10 @@ public class PushManager(
     }
 
 
+    // UNNotificationDismissActionIdentifier - the binding keeps the constant internal
+    const string DismissActionIdentifier = "com.apple.UNNotificationDismissActionIdentifier";
+
+
     public void OnDidReceiveNotificationResponse(UNNotificationResponse response, Action completionHandler)
     {
         if (response?.Notification?.Request?.Trigger is not UNPushNotificationTrigger push)
@@ -279,6 +283,14 @@ public class PushManager(
             if (this.IsOnlyNotificationHandler())
                 platform.InvokeOnMainThread(() => completionHandler.Invoke());
 
+            return;
+        }
+
+        // swiping a push away is not an entry - Shiny.Notifications sets CustomDismissAction on every category it
+        // registers, so a push whose aps.category names a Shiny channel reports its dismissal here too
+        if (response.ActionIdentifier == DismissActionIdentifier)
+        {
+            platform.InvokeOnMainThread(() => completionHandler.Invoke());
             return;
         }
 

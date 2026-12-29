@@ -6,6 +6,7 @@ using System.Threading.Tasks;
 using Android.App;
 using Android.Content;
 using Android.Graphics;
+using Android.Graphics.Drawables;
 using AndroidX.Core.App;
 using AndroidX.Core.Content;
 using AndroidX.Core.Content.PM;
@@ -13,7 +14,9 @@ using AndroidX.Core.Graphics.Drawable;
 using Java.Lang;
 using Microsoft.Extensions.Logging;
 using Shiny.Extensions.Stores;
+using Shiny.Extensions.Stores.Repositories;
 using Person = AndroidX.Core.App.Person;
+using StatusBarNotification = Android.Service.Notification.StatusBarNotification;
 using TaskStackBuilder = AndroidX.Core.App.TaskStackBuilder;
 
 namespace Shiny.Notifications;
@@ -25,6 +28,7 @@ public class AndroidNotificationManager
     readonly AndroidPlatform platform;
     readonly IChannelManager channelManager;
     readonly ISerializer serializer;
+    readonly IRepository? repository;
     readonly ILogger logger;
     readonly object summaryLock = new();
 
@@ -45,13 +49,27 @@ public class AndroidNotificationManager
         ISerializer serializer,
         AndroidConfiguration configuration,
         ILogger<AndroidNotificationManager> logger
+    ) : this(platform, channelManager, serializer, configuration, null, logger)
+    {
+    }
+
+
+    /// <param name="repository">Where delivered notifications are remembered (<see cref="StoredDelivery"/>) - null keeps none</param>
+    public AndroidNotificationManager(
+        AndroidPlatform platform,
+        IChannelManager channelManager,
+        ISerializer serializer,
+        AndroidConfiguration configuration,
+        IRepository? repository,
+        ILogger<AndroidNotificationManager> logger
     )
     {
         this.platform = platform;
-        this.NativeManager = NotificationManagerCompat.From(this.platform.AppContext);
+        this.NativeManager = NotificationManagerCompat.From(this.platform.AppContext)!;
         this.channelManager = channelManager;
         this.serializer = serializer;
         this.Configuration = configuration;
+        this.repository = repository;
         this.logger = logger;
     }
 
@@ -62,14 +80,33 @@ public class AndroidNotificationManager
     public AndroidConfiguration Configuration { get; }
 
 
+    /// <summary>
+    /// The framework notification manager, for the calls NotificationManagerCompat doesn't wrap
+    /// </summary>
+    internal Android.App.NotificationManager SystemManager
+        => field ??= this.platform.GetSystemService<Android.App.NotificationManager>(Context.NotificationService);
+
+
     public virtual void Send(AndroidNotification notification)
     {
-        // the channel may have been removed since the notification was scheduled - fall back to the default channel
-        var channel = this.channelManager.Get(notification.Channel ?? Channel.Default.Identifier)
-            ?? this.channelManager.Get(Channel.Default.Identifier)!;
+        var channel = this.ResolveChannel(notification);
         var builder = this.CreateNativeBuilder(notification, channel);
         this.Notify(notification, builder.Build()!);
     }
+
+
+    /// <summary>
+    /// The notification's channel - the default one when it has been removed since the notification was scheduled
+    /// </summary>
+    internal Channel ResolveChannel(Notification notification)
+        => this.channelManager.Get(notification.Channel ?? Channel.Default.Identifier)
+           ?? this.channelManager.Get(Channel.Default.Identifier)!;
+
+
+    /// <summary>
+    /// The id of the Android channel behind a Shiny channel
+    /// </summary>
+    internal static string GetNativeChannelId(Channel channel) => ChannelManager.GetNativeId(channel);
 
 
     /// <summary>
@@ -77,7 +114,8 @@ public class AndroidNotificationManager
     /// </summary>
     public virtual void Notify(AndroidNotification notification, Android.App.Notification native)
     {
-        this.NativeManager.Notify(notification.Id, native);
+        this.NativeManager.Notify(notification.Tag, notification.Id, native);
+        this.StoreDelivery(notification);
 
         if (!notification.Thread.IsEmpty())
         {
@@ -99,19 +137,189 @@ public class AndroidNotificationManager
     /// </summary>
     public virtual void CancelDisplayed(int notificationId)
     {
-        string? group = null;
-        if (this.Configuration.AutoGroupSummary)
-        {
-            group = this.GetActive()
-                .Where(x => x.Tag == null && x.Id == notificationId)
-                .Select(x => NotificationCompat.GetGroup(x.Notification!))
-                .FirstOrDefault();
-        }
+        var active = this.FindActive(notificationId);
+        var group = active?.Notification == null ? null : NotificationCompat.GetGroup(active.Notification);
 
-        this.NativeManager.Cancel(notificationId);
+        if (active == null)
+            this.NativeManager.Cancel(notificationId);
+        else
+            this.NativeManager.Cancel(active.Tag, notificationId);
+
+        this.RemoveDelivery(notificationId);
         if (!group.IsEmpty())
             this.UpdateGroupSummary(group!, null, notificationId, null);
     }
+
+
+    /// <summary>
+    /// Brings a group's summary up to date after one of its notifications left the screen without Shiny removing it
+    /// (dismissed by the user)
+    /// </summary>
+    internal void RefreshGroup(string group, int removedId) => this.UpdateGroupSummary(group, null, removedId, null);
+
+
+    /// <summary>
+    /// The Shiny notification showing under <paramref name="notificationId"/> - any tag but the group summary's
+    /// </summary>
+    internal StatusBarNotification? FindActive(int notificationId)
+        => this.GetActive().FirstOrDefault(x => x.Id == notificationId && IsOwnTag(x.Tag));
+
+
+    /// <summary>
+    /// A notification posted under this tag is a notification, not Shiny's group summary - Shiny notifications may carry
+    /// their own tag (<see cref="AndroidNotification.Tag"/>)
+    /// </summary>
+    static bool IsOwnTag(string? tag) => tag != NotificationGroupSummary.Tag;
+
+
+    #region Delivered store
+
+    /// <summary>
+    /// Remembers a shown notification, so GetDeliveredNotifications, UpdateProgress and OnDismissed have all of it.
+    /// <paramref name="inPlaceUpdate"/>: the notification on screen was updated (progress, a conversation reply), so it
+    /// keeps its delivery time - a new Send or Present of the same id is a new delivery.
+    /// </summary>
+    internal void StoreDelivery(AndroidNotification notification, bool inPlaceUpdate = false)
+    {
+        if (this.repository == null)
+            return;
+
+        try
+        {
+            var existing = inPlaceUpdate ? this.repository.Get<StoredDelivery>(notification.Identifier) : null;
+            this.repository.Set(new StoredDelivery
+            {
+                Identifier = notification.Identifier,
+                NotificationJson = this.serializer.Serialize(notification),
+                DeliveredAt = existing?.DeliveredAt ?? DateTimeOffset.UtcNow
+            });
+        }
+        catch (System.Exception ex)
+        {
+            this.logger.LogWarning(ex, "Could not remember delivered notification {NotificationId}", notification.Id);
+        }
+    }
+
+
+    internal void RemoveDelivery(int notificationId)
+    {
+        try
+        {
+            this.repository?.Remove<StoredDelivery>(notificationId.ToString());
+        }
+        catch (System.Exception ex)
+        {
+            this.logger.LogDebug(ex, "Could not remove delivered notification {NotificationId}", notificationId);
+        }
+    }
+
+
+    /// <summary>
+    /// The notification Shiny remembers delivering under <paramref name="notificationId"/>, or null
+    /// </summary>
+    internal (AndroidNotification Notification, DateTimeOffset DeliveredAt)? GetDelivery(int notificationId)
+    {
+        if (this.repository == null)
+            return null;
+
+        try
+        {
+            var stored = this.repository.Get<StoredDelivery>(notificationId.ToString());
+            if (stored == null)
+                return null;
+
+            var notification = this.serializer.Deserialize<AndroidNotification>(stored.NotificationJson);
+            return notification == null ? null : (notification, stored.DeliveredAt);
+        }
+        catch (System.Exception ex)
+        {
+            this.logger.LogWarning(ex, "Could not read delivered notification {NotificationId}", notificationId);
+            return null;
+        }
+    }
+
+
+    /// <summary>
+    /// The notifications on screen (not the group summaries), joined with what Shiny remembers delivering - the records of
+    /// notifications no longer on screen are pruned. Notifications Shiny did not post come back with only Id, Title,
+    /// Message and Channel.
+    /// </summary>
+    internal IList<DeliveredNotification> GetDelivered()
+    {
+        var active = this.GetActive()
+            .Where(x => IsOwnTag(x.Tag) && x.Notification != null && !NotificationCompat.IsGroupSummary(x.Notification))
+            .ToList();
+
+        var list = new List<DeliveredNotification>(active.Count);
+        foreach (var sbn in active)
+        {
+            var stored = this.GetDelivery(sbn.Id);
+            if (stored != null)
+            {
+                list.Add(new DeliveredNotification(stored.Value.Notification, stored.Value.DeliveredAt));
+            }
+            else
+            {
+                var extras = sbn.Notification!.Extras;
+                var minimal = new Notification
+                {
+                    Id = sbn.Id,
+                    Title = extras?.GetCharSequence(NotificationCompat.ExtraTitle)?.ToString(),
+                    Message = extras?.GetCharSequence(NotificationCompat.ExtraText)?.ToString(),
+                    Channel = sbn.Notification.ChannelId == null ? null : this.ToShinyChannelId(sbn.Notification.ChannelId)
+                };
+                list.Add(new DeliveredNotification(minimal, DateTimeOffset.FromUnixTimeMilliseconds(sbn.PostTime)));
+            }
+        }
+
+        this.PruneDeliveries(active.Select(x => x.Id.ToString()));
+        return list;
+    }
+
+
+    void PruneDeliveries(IEnumerable<string> activeIds)
+    {
+        if (this.repository == null)
+            return;
+
+        try
+        {
+            var keep = new HashSet<string>(activeIds);
+            var stale = this.repository
+                .GetAll<StoredDelivery>()
+                .Where(x => !keep.Contains(x.Identifier))
+                .ToList();
+
+            foreach (var record in stale)
+                this.repository.Remove<StoredDelivery>(record.Identifier);
+        }
+        catch (System.Exception ex)
+        {
+            this.logger.LogDebug(ex, "Could not prune delivered notifications");
+        }
+    }
+
+
+    /// <summary>
+    /// Forgets every delivered notification (they were all removed from the screen)
+    /// </summary>
+    internal void ClearDeliveries()
+    {
+        try
+        {
+            this.repository?.Clear<StoredDelivery>();
+        }
+        catch (System.Exception ex)
+        {
+            this.logger.LogDebug(ex, "Could not clear delivered notifications");
+        }
+    }
+
+
+    string ToShinyChannelId(string nativeId)
+        => this.channelManager is ChannelManager cm ? cm.GetShinyId(nativeId) : nativeId;
+
+    #endregion
 
 
     /// <summary>
@@ -130,7 +338,7 @@ public class AndroidNotificationManager
                 var active = this.GetActive();
                 var summaryShowing = active.Any(x => x.Tag == NotificationGroupSummary.Tag && x.Id == summaryId);
                 var members = active
-                    .Where(x => x.Tag == null && x.Notification != null && !NotificationCompat.IsGroupSummary(x.Notification))
+                    .Where(x => IsOwnTag(x.Tag) && x.Notification != null && !NotificationCompat.IsGroupSummary(x.Notification))
                     .Select(x => new GroupedNotification(
                         x.Id,
                         NotificationCompat.GetGroup(x.Notification!),
@@ -169,7 +377,8 @@ public class AndroidNotificationManager
     /// </summary>
     NotificationCompat.Builder CreateGroupSummaryBuilder(string group, GroupSummaryPlan plan, string? smallIconResourceName)
     {
-        var channelId = plan.ChannelId ?? Channel.Default.Identifier;
+        // the plan's channel comes from a posted notification, so it is already the Android channel id
+        var channelId = plan.ChannelId ?? GetNativeChannelId(this.channelManager.Get(Channel.Default.Identifier) ?? Channel.Default);
         var title = NotificationGroupSummary.FormatSummaryText(this.Configuration.GroupSummaryTextFormat, plan.Count);
 
         var style = new NotificationCompat.InboxStyle();
@@ -222,8 +431,8 @@ public class AndroidNotificationManager
     }
 
 
-    IList<Android.Service.Notification.StatusBarNotification> GetActive()
-        => this.NativeManager.ActiveNotifications ?? new List<Android.Service.Notification.StatusBarNotification>(0);
+    IList<StatusBarNotification> GetActive()
+        => this.NativeManager.ActiveNotifications ?? new List<StatusBarNotification>(0);
 
 
     /// <summary>
@@ -235,11 +444,8 @@ public class AndroidNotificationManager
     {
         try
         {
-            var active = this.GetActive()
-                .Where(x => x.Tag == null && x.Id == notificationId && x.Notification != null)
-                .Select(x => x.Notification!)
-                .FirstOrDefault();
-
+            var sbn = this.FindActive(notificationId);
+            var active = sbn?.Notification;
             if (active == null)
                 return false;
 
@@ -253,7 +459,7 @@ public class AndroidNotificationManager
             builder.SetStyle(style);
             builder.SetOnlyAlertOnce(true);
 
-            this.NativeManager.Notify(notificationId, builder.Build()!);
+            this.NativeManager.Notify(sbn!.Tag, notificationId, builder.Build()!);
             return true;
         }
         catch (System.Exception ex)
@@ -264,17 +470,59 @@ public class AndroidNotificationManager
     }
 
 
-    public virtual NotificationCompat.Builder CreateNativeBuilder(AndroidNotification notification, Channel channel)
+    /// <summary>
+    /// Re-posts the notification showing under <paramref name="notificationId"/> with a new progress, quietly. Returns false
+    /// when it isn't on screen.
+    /// </summary>
+    internal bool TryUpdateDisplayedProgress(int notificationId, AndroidProgress progress)
     {
-        var builder = new NotificationCompat.Builder(this.platform.AppContext, channel.Identifier);
+        var sbn = this.FindActive(notificationId);
+        var active = sbn?.Notification;
+        if (active == null)
+            return false;
+
+        // rebuilt from the posted notification, so its image, style, actions and intents are kept as they are
+        var builder = new NotificationCompat.Builder(this.platform.AppContext, active);
+        builder.SetProgress(progress.Max, progress.Current, progress.Indeterminate);
+        builder.SetOnlyAlertOnce(true);
+
+        var native = builder.Build()!;
+        // a foreground service's notification has to stay one, or the user can swipe it away
+        native.Flags |= active.Flags & (NotificationFlags.ForegroundService | NotificationFlags.OngoingEvent | NotificationFlags.NoClear);
+        this.NativeManager.Notify(sbn!.Tag, notificationId, native);
+        return true;
+    }
+
+
+    static bool soundOverrideLogged;
+    static bool LogOnce(ref bool flag)
+    {
+        if (flag)
+            return false;
+
+        flag = true;
+        return true;
+    }
+
+
+    public virtual NotificationCompat.Builder CreateNativeBuilder(AndroidNotification notification, Channel channel)
+        => this.CreateNativeBuilder(notification, channel, notification.GetProposedPresentation(NotificationPresentation.Default));
+
+
+    /// <summary>
+    /// Builds the Android notification, as <see cref="INotificationDelegate.OnPresenting"/> decided to present it
+    /// </summary>
+    public virtual NotificationCompat.Builder CreateNativeBuilder(AndroidNotification notification, Channel channel, NotificationPresentation presentation)
+    {
+        var builder = new NotificationCompat.Builder(this.platform.AppContext, GetNativeChannelId(channel));
         this.ApplyChannel(builder, notification, channel);
 
-        builder
-            .SetContentTitle(notification.Title)
-            .SetContentIntent(this.GetLaunchPendingIntent(notification))
-            .SetSmallIcon(this.platform.GetSmallIconResource(notification.SmallIconResourceName))
-            .SetAutoCancel(notification.AutoCancel)
-            .SetOngoing(notification.OnGoing);
+        builder.SetContentTitle(notification.Title);
+        builder.SetContentIntent(this.GetContentPendingIntent(notification));
+        builder.SetDeleteIntent(this.GetDismissPendingIntent(notification));
+        builder.SetSmallIcon(this.platform.GetSmallIconResource(notification.SmallIconResourceName));
+        builder.SetAutoCancel(notification.AutoCancel);
+        builder.SetOngoing(notification.OnGoing);
 
         if (!notification.Category.IsEmpty())
             builder.SetCategory(notification.Category);
@@ -282,41 +530,14 @@ public class AndroidNotificationManager
         if (!notification.Thread.IsEmpty())
             builder.SetGroup(notification.Thread);
 
-        //if (notification.BadgeCount != null)
-        //{
-        //    // channel needs badge too
-        //    builder
-        //        .SetBadgeIconType(NotificationCompat.BadgeIconSmall)
-        //        .SetNumber(notification.BadgeCount.Value);
-        //}
-
         if (!notification.Ticker.IsEmpty())
             builder.SetTicker(notification.Ticker);
 
-        // the image, stored by StoreImage when the notification was sent, takes the style over from big text - and a
-        // conversation (MessagingStyle) takes it over from both
-        var image = notification.Sender != null || notification.ImageUri.IsEmpty() ? null : this.LoadImage(notification);
-        if (notification.Sender != null)
-        {
-            this.ApplyConversation(builder, notification);
-        }
-        else if (image != null)
-        {
-            var style = new NotificationCompat.BigPictureStyle();
-            style.BigPicture(image);
-            style.BigLargeIcon((Bitmap?)null);
-            builder.SetStyle(style);
-            builder.SetLargeIcon(image);
-            builder.SetContentText(notification.Message);
-        }
-        else if (notification.UseBigTextStyle)
-        {
-            builder.SetStyle(new NotificationCompat.BigTextStyle().BigText(notification.Message));
-        }
-        else
-        {
-            builder.SetContentText(notification.Message);
-        }
+        if (!notification.Subtitle.IsEmpty())
+            builder.SetSubText(notification.Subtitle);
+
+        this.ApplyPresentation(builder, notification, presentation);
+        this.ApplyStyle(builder, notification);
 
         if (!notification.LargeIconResourceName.IsEmpty())
         {
@@ -329,9 +550,172 @@ public class AndroidNotificationManager
         {
             var color = this.platform.GetColorResourceId(notification.ColorResourceName!);
             builder.SetColor(color);
+            if (notification.Colorized)
+                builder.SetColorized(true);
         }
+        else if (notification.Colorized)
+        {
+            this.logger.LogWarning("Notification {NotificationId} is Colorized but has no ColorResourceName - ignored", notification.Id);
+        }
+
+        if (notification.Progress != null)
+            builder.SetProgress(notification.Progress.Max, notification.Progress.Current, notification.Progress.Indeterminate);
+
+        if (notification.When != null)
+            builder.SetWhen(notification.When.Value.ToUnixTimeMilliseconds());
+
+        builder.SetShowWhen(notification.ShowWhen);
+        if (notification.UsesChronometer)
+        {
+            builder.SetUsesChronometer(true);
+            if (notification.ChronometerCountDown)
+                builder.SetChronometerCountDown(true);
+        }
+
+        if (notification.Visibility != null)
+            builder.SetVisibility((int)notification.Visibility.Value);
+
+        if (notification.OnlyAlertOnce)
+            builder.SetOnlyAlertOnce(true);
+
+        if (!notification.ShortcutId.IsEmpty())
+        {
+            if (notification.Sender == null)
+                builder.SetShortcutId(notification.ShortcutId);
+            else
+                this.logger.LogWarning("Notification {NotificationId} is a conversation, which publishes its own shortcut - ShortcutId is ignored", notification.Id);
+        }
+
+        if (notification.ExpiresAfter != null)
+        {
+            // a late alarm (device off, doze) shows it for what is left of its time
+            var shownAt = notification.ScheduleDate ?? DateTimeOffset.UtcNow;
+            var elapsed = DateTimeOffset.UtcNow - shownAt;
+            var remaining = elapsed > TimeSpan.Zero ? notification.ExpiresAfter.Value - elapsed : notification.ExpiresAfter.Value;
+            builder.SetTimeoutAfter((long)System.Math.Max(1, remaining.TotalMilliseconds));
+        }
+
+        if (notification.FullScreenIntent)
+            this.ApplyFullScreenIntent(builder, notification);
+
         return builder;
     }
+
+
+    /// <summary>
+    /// Silences the notification when the presentation has no sound or no banner, and drops the badge when it has none -
+    /// a notification with no list presentation is never built (it isn't posted)
+    /// </summary>
+    protected virtual void ApplyPresentation(NotificationCompat.Builder builder, AndroidNotification notification, NotificationPresentation presentation)
+    {
+        // the channel owns the sound, so a silent notification is the only per-notification control - and with no
+        // sound there is no heads-up either
+        if (!presentation.HasFlag(NotificationPresentation.Sound) || !presentation.HasFlag(NotificationPresentation.Banner))
+            builder.SetSilent(true);
+
+        if (!presentation.HasFlag(NotificationPresentation.Badge))
+            builder.SetBadgeIconType(NotificationCompat.BadgeIconNone);
+
+        if (!notification.Sound.IsEmpty() && LogOnce(ref soundOverrideLogged))
+            this.logger.LogWarning("Notification.Sound is ignored on Android - since Android 8 the channel owns the sound, so use a channel per sound");
+    }
+
+
+    /// <summary>
+    /// The style - a conversation (<see cref="Notification.Sender"/>) wins over an image, which wins over
+    /// <see cref="AndroidNotification.InboxLines"/>, which wins over <see cref="AndroidNotification.UseBigTextStyle"/>
+    /// </summary>
+    protected virtual void ApplyStyle(NotificationCompat.Builder builder, AndroidNotification notification)
+    {
+        var hasInbox = notification.InboxLines is { Count: > 0 };
+
+        // the image is stored by id when the notification is sent - ImageData isn't persisted, so the file is the only
+        // copy and is looked up whatever ImageUri says
+        var image = notification.Sender != null ? null : this.LoadImage(notification);
+        if (notification.Sender != null)
+        {
+            this.ApplyConversation(builder, notification);
+            this.LogIgnoredStyle(notification, notification.HasImage(), hasInbox, notification.UseBigTextStyle, "a conversation (Sender)");
+        }
+        else if (image != null)
+        {
+            var style = new NotificationCompat.BigPictureStyle();
+            style.BigPicture(image);
+            style.BigLargeIcon((Bitmap?)null);
+            builder.SetStyle(style);
+            builder.SetLargeIcon(image);
+            builder.SetContentText(notification.Message);
+            this.LogIgnoredStyle(notification, false, hasInbox, notification.UseBigTextStyle, "the image");
+        }
+        else if (hasInbox)
+        {
+            var style = new NotificationCompat.InboxStyle();
+            foreach (var line in notification.InboxLines!)
+                style.AddLine(line);
+
+            builder.SetStyle(style);
+            builder.SetContentText(notification.Message);
+            this.LogIgnoredStyle(notification, false, false, notification.UseBigTextStyle, "InboxLines");
+        }
+        else if (notification.UseBigTextStyle)
+        {
+            builder.SetStyle(new NotificationCompat.BigTextStyle().BigText(notification.Message));
+            builder.SetContentText(notification.Message);
+        }
+        else
+        {
+            builder.SetContentText(notification.Message);
+        }
+    }
+
+
+    void LogIgnoredStyle(AndroidNotification notification, bool image, bool inbox, bool bigText, string winner)
+    {
+        var ignored = new List<string>(3);
+        if (image)
+            ignored.Add("the image");
+
+        if (inbox)
+            ignored.Add("InboxLines");
+
+        if (bigText)
+            ignored.Add("UseBigTextStyle");
+
+        if (ignored.Count > 0)
+            this.logger.LogWarning("Notification {NotificationId} is styled by {Style} - {Ignored} ignored", notification.Id, winner, string.Join(", ", ignored));
+    }
+
+
+    /// <summary>
+    /// Adds the full-screen intent when the app is allowed one - otherwise the notification is posted as an ordinary
+    /// one (logged)
+    /// </summary>
+    protected virtual void ApplyFullScreenIntent(NotificationCompat.Builder builder, AndroidNotification notification)
+    {
+        if (!this.platform.IsInManifest("android.permission.USE_FULL_SCREEN_INTENT"))
+        {
+            this.logger.LogWarning("Notification {NotificationId} asks for a full-screen intent, but the app does not declare USE_FULL_SCREEN_INTENT - posting it normally", notification.Id);
+            return;
+        }
+        if (!this.CanUseFullScreenIntent())
+        {
+            this.logger.LogWarning("Notification {NotificationId} asks for a full-screen intent, but the user has not allowed them (AccessRequestFlags.FullScreenIntent) - posting it normally", notification.Id);
+            return;
+        }
+
+        builder.SetPriority(NotificationCompat.PriorityHigh);
+        if (notification.Category.IsEmpty())
+            builder.SetCategory(NotificationCompat.CategoryAlarm);
+
+        builder.SetFullScreenIntent(this.CreateFullScreenPendingIntent(notification), true);
+    }
+
+
+    /// <summary>
+    /// Android 14+ lets the user revoke full-screen intents; below that a declared permission is enough
+    /// </summary>
+    internal bool CanUseFullScreenIntent()
+        => !OperatingSystem.IsAndroidVersionAtLeast(34) || this.SystemManager.CanUseFullScreenIntent();
 
 
     /// <summary>
@@ -384,11 +768,7 @@ public class AndroidNotificationManager
     {
         try
         {
-            var active = this.GetActive()
-                .Where(x => x.Tag == null && x.Id == notificationId && x.Notification != null)
-                .Select(x => x.Notification!)
-                .FirstOrDefault();
-
+            var active = this.FindActive(notificationId)?.Notification;
             if (active == null)
                 return [];
 
@@ -485,22 +865,62 @@ public class AndroidNotificationManager
 
 
     /// <summary>
-    /// Copies or downloads <see cref="Notification.ImageUri"/> (and the sender's avatar) into app storage, where
-    /// <see cref="CreateNativeBuilder"/> reads it - also when an alarm or geofence shows the notification later with
-    /// no time to download.
+    /// Copies or downloads <see cref="Notification.ImageUri"/> / <see cref="Notification.ImageData"/> (and the sender's
+    /// avatar) into app storage, where <see cref="CreateNativeBuilder(AndroidNotification, Channel)"/> reads it - also
+    /// when an alarm or geofence shows the notification later with no time to download. A resource:// image is a
+    /// drawable resource.
     /// </summary>
     public virtual async Task StoreImage(Notification notification)
     {
-        if (notification.ImageUri.IsEmpty())
-            NotificationImages.Delete(this.ImageDirectory, notification.Id.ToString());
-        else
-            await NotificationImages.TryStore(notification.ImageUri!, this.ImageDirectory, notification.Id.ToString(), this.logger).ConfigureAwait(false);
+        await NotificationImages
+            .TryStore(notification, this.ImageDirectory, notification.Id.ToString(), this.logger, this.LoadResourceImage)
+            .ConfigureAwait(false);
 
         var avatar = notification.Sender?.AvatarUri;
         if (avatar.IsEmpty())
             NotificationImages.Delete(this.ImageDirectory, AvatarName(notification.Id));
         else
             await NotificationImages.TryStore(avatar!, this.ImageDirectory, AvatarName(notification.Id), this.logger).ConfigureAwait(false);
+    }
+
+
+    /// <summary>
+    /// A drawable resource as PNG bytes - the resource:// loader for <see cref="Notification.ImageUri"/>. Null when there
+    /// is no such drawable.
+    /// </summary>
+    protected virtual byte[]? LoadResourceImage(string name)
+    {
+        // resource names have no extension
+        var resourceName = System.IO.Path.GetFileNameWithoutExtension(name);
+        var id = this.platform.GetResourceIdByName(resourceName);
+        if (id <= 0)
+            return null;
+
+        var drawable = ContextCompat.GetDrawable(this.platform.AppContext, id);
+        if (drawable == null)
+            return null;
+
+        Bitmap? bitmap;
+        if (drawable is BitmapDrawable { Bitmap: { } bmp })
+        {
+            bitmap = bmp;
+        }
+        else
+        {
+            // a vector or other drawable is rendered at its own size
+            var width = drawable.IntrinsicWidth > 0 ? drawable.IntrinsicWidth : 512;
+            var height = drawable.IntrinsicHeight > 0 ? drawable.IntrinsicHeight : 512;
+            bitmap = Bitmap.CreateBitmap(width, height, Bitmap.Config.Argb8888!);
+            var canvas = new Canvas(bitmap!);
+            drawable.SetBounds(0, 0, width, height);
+            drawable.Draw(canvas);
+        }
+        if (bitmap == null)
+            return null;
+
+        using var stream = new MemoryStream();
+        bitmap.Compress(Bitmap.CompressFormat.Png!, 100, stream);
+        return stream.ToArray();
     }
 
 
@@ -555,28 +975,80 @@ public class AndroidNotificationManager
     }
 
 
+    /// <summary>
+    /// Sets the AlarmManager alarm for <see cref="Notification.ScheduleDate"/>, as <see cref="AndroidNotification.AlarmMode"/>
+    /// and <see cref="AndroidNotification.WakeDevice"/> ask
+    /// </summary>
     public void SetAlarm(Notification notification)
     {
+        var android = notification as AndroidNotification;
+        var mode = android?.AlarmMode ?? AndroidAlarmMode.Auto;
+        var type = android?.WakeDevice ?? true ? AlarmType.RtcWakeup : AlarmType.Rtc;
+
         var pendingIntent = this.GetAlarmPendingIntent(notification);
         var triggerTime = (notification.ScheduleDate!.Value.ToUniversalTime() - DateTime.UtcNow).TotalMilliseconds;
         var androidTriggerTime = JavaSystem.CurrentTimeMillis() + (long)triggerTime;
 
-        // Exact alarms (SCHEDULE_EXACT_ALARM/USE_EXACT_ALARM) are a special access permission on
-        // Android 12+ (API 31).  When it isn't granted, SetExactAndAllowWhileIdle throws a
-        // SecurityException - which previously meant the scheduled notification silently never
-        // fired.  Fall back to an inexact alarm so the notification still delivers (the OS may
-        // batch/delay it slightly) instead of being dropped entirely.
-        if (!OperatingSystem.IsAndroidVersionAtLeast(31) || this.Alarms.CanScheduleExactAlarms())
-        {
-            this.Alarms.SetExactAndAllowWhileIdle(AlarmType.RtcWakeup, androidTriggerTime, pendingIntent);
-        }
-        else
+        // Exact alarms (SCHEDULE_EXACT_ALARM/USE_EXACT_ALARM) are a special access permission on Android 12+ (API 31).
+        // Without it the exact calls throw a SecurityException - which previously meant the scheduled notification
+        // silently never fired - so exact modes fall back to Auto, which sets an inexact alarm that still delivers
+        var canExact = !OperatingSystem.IsAndroidVersionAtLeast(31) || this.Alarms.CanScheduleExactAlarms();
+        if (!canExact && mode is AndroidAlarmMode.Exact or AndroidAlarmMode.ExactAllowWhileIdle or AndroidAlarmMode.AlarmClock)
         {
             this.logger.LogWarning(
-                "Exact alarm permission is not granted - notification {NotificationId} will be scheduled as an inexact alarm and may be delayed.  Request AccessRequestFlags.TimeSensitivity to prompt the user for exact alarm access.",
-                notification.Id
+                "Notification {NotificationId} asks for a {AlarmMode} alarm, but exact alarm access is not granted - scheduling it as Auto",
+                notification.Id,
+                mode
             );
-            this.Alarms.SetAndAllowWhileIdle(AlarmType.RtcWakeup, androidTriggerTime, pendingIntent);
+            mode = AndroidAlarmMode.Auto;
+        }
+
+        try
+        {
+            switch (mode)
+            {
+                case AndroidAlarmMode.Inexact:
+                    this.Alarms.Set(type, androidTriggerTime, pendingIntent);
+                    break;
+
+                case AndroidAlarmMode.InexactAllowWhileIdle:
+                    this.Alarms.SetAndAllowWhileIdle(type, androidTriggerTime, pendingIntent);
+                    break;
+
+                case AndroidAlarmMode.Exact:
+                    this.Alarms.SetExact(type, androidTriggerTime, pendingIntent);
+                    break;
+
+                case AndroidAlarmMode.ExactAllowWhileIdle:
+                    this.Alarms.SetExactAndAllowWhileIdle(type, androidTriggerTime, pendingIntent);
+                    break;
+
+                case AndroidAlarmMode.AlarmClock:
+                    var info = new AlarmManager.AlarmClockInfo(androidTriggerTime, this.GetAlarmClockShowIntent(notification));
+                    this.Alarms.SetAlarmClock(info, pendingIntent);
+                    break;
+
+                default:
+                    if (canExact)
+                    {
+                        this.Alarms.SetExactAndAllowWhileIdle(type, androidTriggerTime, pendingIntent);
+                    }
+                    else
+                    {
+                        this.logger.LogWarning(
+                            "Exact alarm permission is not granted - notification {NotificationId} will be scheduled as an inexact alarm and may be delayed.  Request AccessRequestFlags.TimeSensitivity to prompt the user for exact alarm access.",
+                            notification.Id
+                        );
+                        this.Alarms.SetAndAllowWhileIdle(type, androidTriggerTime, pendingIntent);
+                    }
+                    break;
+            }
+        }
+        catch (Java.Lang.SecurityException ex)
+        {
+            // exact alarm access revoked between the check and the call
+            this.logger.LogWarning(ex, "Exact alarm refused for notification {NotificationId} - scheduling it as an inexact alarm", notification.Id);
+            this.Alarms.SetAndAllowWhileIdle(type, androidTriggerTime, pendingIntent);
         }
     }
 
@@ -599,7 +1071,28 @@ public class AndroidNotificationManager
             intent => intent.PutExtra(AndroidNotificationProcessor.IntentNotificationKey, notification.Id)
         );
 
-    
+
+    /// <summary>
+    /// What tapping an AlarmClock alarm in the status bar opens - the app, without the notification (it isn't a tap on it)
+    /// </summary>
+    protected virtual PendingIntent? GetAlarmClockShowIntent(Notification notification)
+    {
+        var context = this.platform.AppContext;
+        var launch = context.PackageManager?.GetLaunchIntentForPackage(context.PackageName!);
+        if (launch == null)
+            return null;
+
+        launch.AddCategory(AlarmClockCategory + notification.Id);
+        return PendingIntent.GetActivity(
+            context,
+            notification.Id,
+            launch,
+            this.platform.GetPendingIntentFlags(PendingIntentFlags.UpdateCurrent | PendingIntentFlags.Immutable)
+        );
+    }
+    const string AlarmClockCategory = "com.shiny.notifications.ALARM_CLOCK.";
+
+
     public AlarmManager Alarms => field ??= this.platform.GetSystemService<AlarmManager>(Context.AlarmService);
 
 
@@ -608,12 +1101,71 @@ public class AndroidNotificationManager
 
 
     /// <summary>
-    /// Creates the PendingIntent that opens the launch activity - the notification body when <paramref name="action"/> is null,
-    /// otherwise an OpenApp action button, whose identifier reaches INotificationDelegate.OnEntry.
+    /// What a tap on the notification body does - opens the app, or with <see cref="AndroidNotification.LaunchAppOnTap"/>
+    /// false, tells Shiny's broadcast receiver (OnEntry runs, nothing opens)
     /// </summary>
-    protected virtual PendingIntent CreateLaunchPendingIntent(AndroidNotification notification, ChannelAction? action)
+    protected virtual PendingIntent GetContentPendingIntent(AndroidNotification notification)
     {
-        var flags = notification.LaunchActivityFlags ?? this.Configuration.LaunchActivityFlags;
+        if (notification.LaunchAppOnTap)
+            return this.GetLaunchPendingIntent(notification);
+
+        return this.platform.GetBroadcastPendingIntent<ShinyNotificationBroadcastReceiver>(
+            ShinyNotificationBroadcastReceiver.EntryIntentAction,
+            PendingIntentFlags.UpdateCurrent,
+            notification.Id,
+            intent =>
+            {
+                this.PopulateIntent(intent, notification);
+                // its own PendingIntent, apart from the action buttons that share the request code
+                intent.AddCategory(TapCategory + notification.Id);
+            }
+        );
+    }
+    const string TapCategory = "com.shiny.notifications.TAP.";
+
+
+    /// <summary>
+    /// What Android sends when the user swipes the notification away or clears all - Shiny's receiver raises OnDismissed
+    /// </summary>
+    protected virtual PendingIntent GetDismissPendingIntent(AndroidNotification notification)
+        => this.platform.GetBroadcastPendingIntent<ShinyNotificationBroadcastReceiver>(
+            ShinyNotificationBroadcastReceiver.DismissIntentAction,
+            PendingIntentFlags.UpdateCurrent,
+            notification.Id,
+            intent =>
+            {
+                intent.PutExtra(AndroidNotificationProcessor.IntentNotificationIdKey, notification.Id);
+                // the whole notification, for when Shiny keeps no delivery record
+                this.PopulateIntent(intent, notification);
+                intent.AddCategory(DismissCategory + notification.Id);
+            }
+        );
+    const string DismissCategory = "com.shiny.notifications.DISMISS.";
+
+
+    /// <summary>
+    /// The activity a full-screen intent starts - the launch activity without the notification extras (it is not a tap),
+    /// with the notification id as <see cref="AndroidNotificationProcessor.IntentFullScreenNotificationIdKey"/>
+    /// </summary>
+    protected virtual PendingIntent CreateFullScreenPendingIntent(AndroidNotification notification)
+    {
+        var launchIntent = this.CreateLaunchIntent(notification, out _);
+        launchIntent.PutExtra(AndroidNotificationProcessor.IntentFullScreenNotificationIdKey, notification.Id);
+        launchIntent.AddCategory(FullScreenCategory + notification.Id);
+
+        return PendingIntent.GetActivity(
+            this.platform.AppContext,
+            notification.Id,
+            launchIntent,
+            this.platform.GetPendingIntentFlags(PendingIntentFlags.UpdateCurrent | PendingIntentFlags.Immutable)
+        )!;
+    }
+    const string FullScreenCategory = "com.shiny.notifications.FULL_SCREEN.";
+
+
+    Intent CreateLaunchIntent(AndroidNotification notification, out ActivityFlags flags)
+    {
+        flags = notification.LaunchActivityFlags ?? this.Configuration.LaunchActivityFlags;
         var activityType = notification.LaunchActivityType ?? this.Configuration.LaunchActivityType;
         Intent launchIntent;
 
@@ -635,6 +1187,17 @@ public class AndroidNotificationManager
             launchIntent = new Intent(this.platform.AppContext, activityType);
         }
         launchIntent.SetFlags(flags);
+        return launchIntent;
+    }
+
+
+    /// <summary>
+    /// Creates the PendingIntent that opens the launch activity - the notification body when <paramref name="action"/> is null,
+    /// otherwise an OpenApp action button, whose identifier reaches INotificationDelegate.OnEntry.
+    /// </summary>
+    protected virtual PendingIntent CreateLaunchPendingIntent(AndroidNotification notification, ChannelAction? action)
+    {
+        var launchIntent = this.CreateLaunchIntent(notification, out var flags);
 
         this.PopulateIntent(launchIntent, notification);
         if (action != null)
@@ -651,8 +1214,8 @@ public class AndroidNotificationManager
         if ((flags & ActivityFlags.ClearTask) != 0)
         {
             pendingIntent = TaskStackBuilder
-                .Create(this.platform.AppContext)
-                .AddNextIntent(launchIntent)
+                .Create(this.platform.AppContext)!
+                .AddNextIntent(launchIntent)!
                 .GetPendingIntent(
                     notification.Id,
                     (int)this.platform.GetPendingIntentFlags(PendingIntentFlags.OneShot | PendingIntentFlags.UpdateCurrent)
@@ -679,7 +1242,7 @@ public class AndroidNotificationManager
         if (channel == null)
             return;
 
-        builder.SetChannelId(channel.Identifier);
+        builder.SetChannelId(GetNativeChannelId(channel));
         if (channel.Actions != null)
         {
             foreach (var action in channel.Actions)
@@ -737,13 +1300,30 @@ public class AndroidNotificationManager
     const string ActionCategory = "com.shiny.notifications.ACTION.";
 
 
+    /// <summary>
+    /// The action's icon - the drawable named by <see cref="ChannelAction.Icon"/>, else one named like its identifier
+    /// (0, no icon, when neither exists)
+    /// </summary>
+    protected virtual int GetActionIcon(ChannelAction action)
+    {
+        if (!action.Icon.IsEmpty())
+        {
+            var id = this.platform.GetResourceIdByName(action.Icon!);
+            if (id > 0)
+                return id;
+
+            this.logger.LogWarning("Action icon drawable {Icon} of action {Action} not found", action.Icon, action.Identifier);
+        }
+        return this.platform.GetResourceIdByName(action.Identifier);
+    }
+
+
     protected virtual NotificationCompat.Action CreateAction(Notification notification, ChannelAction action)
     {
         var pendingIntent = this.CreateActionIntent(notification, action);
-        var iconId = this.platform.GetResourceIdByName(action.Identifier);
-        var nativeAction = new NotificationCompat.Action.Builder(iconId, action.Title, pendingIntent)
-            .SetAuthenticationRequired(action.RequiresUnlock)
-            .Build();
+        var actionBuilder = new NotificationCompat.Action.Builder(this.GetActionIcon(action), action.Title, pendingIntent);
+        actionBuilder.SetAuthenticationRequired(action.RequiresUnlock);
+        var nativeAction = actionBuilder.Build()!;
 
         return nativeAction;
     }
@@ -752,10 +1332,9 @@ public class AndroidNotificationManager
     protected virtual NotificationCompat.Action CreateOpenAppAction(AndroidNotification notification, ChannelAction action)
     {
         var pendingIntent = this.CreateLaunchPendingIntent(notification, action);
-        var iconId = this.platform.GetResourceIdByName(action.Identifier);
-        var nativeAction = new NotificationCompat.Action.Builder(iconId, action.Title, pendingIntent)
-            .SetAuthenticationRequired(action.RequiresUnlock)
-            .Build();
+        var actionBuilder = new NotificationCompat.Action.Builder(this.GetActionIcon(action), action.Title, pendingIntent);
+        actionBuilder.SetAuthenticationRequired(action.RequiresUnlock);
+        var nativeAction = actionBuilder.Build()!;
 
         return nativeAction;
     }
@@ -764,16 +1343,26 @@ public class AndroidNotificationManager
     protected virtual NotificationCompat.Action CreateTextReply(Notification notification, ChannelAction action)
     {
         var pendingIntent = this.CreateActionIntent(notification, action);
-        var input = new AndroidX.Core.App.RemoteInput.Builder(AndroidNotificationProcessor.RemoteInputResultKey)
-            .SetLabel(action.Title)
-            .Build();
+        var inputBuilder = new AndroidX.Core.App.RemoteInput.Builder(AndroidNotificationProcessor.RemoteInputResultKey);
+        inputBuilder.SetLabel(action.TextInputPlaceholder.IsEmpty() ? action.Title : action.TextInputPlaceholder);
 
-        var iconId = this.platform.GetResourceIdByName(action.Identifier);
-        var nativeAction = new NotificationCompat.Action.Builder(iconId, action.Title, pendingIntent)
-            .SetAllowGeneratedReplies(true)
-            .AddRemoteInput(input)
-            .SetAuthenticationRequired(action.RequiresUnlock)
-            .Build();
+        var hasChoices = action.ReplyChoices is { Count: > 0 };
+        if (hasChoices)
+            inputBuilder.SetChoices(action.ReplyChoices!.Select(x => (Java.Lang.ICharSequence)new Java.Lang.String(x)).ToArray());
+
+        if (!action.AllowFreeFormInput)
+        {
+            if (hasChoices)
+                inputBuilder.SetAllowFreeFormInput(false);
+            else
+                this.logger.LogWarning("Text reply action {Action} disallows free-form input but has no ReplyChoices - allowing typed replies", action.Identifier);
+        }
+
+        var actionBuilder = new NotificationCompat.Action.Builder(this.GetActionIcon(action), action.Title, pendingIntent);
+        actionBuilder.SetAllowGeneratedReplies(true);
+        actionBuilder.AddRemoteInput(inputBuilder.Build()!);
+        actionBuilder.SetAuthenticationRequired(action.RequiresUnlock);
+        var nativeAction = actionBuilder.Build()!;
 
         return nativeAction;
     }

@@ -1,9 +1,11 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Shiny.Notifications.Freedesktop;
 using Tmds.DBus.Protocol;
@@ -22,7 +24,7 @@ public class NotificationManager(
     readonly ConcurrentDictionary<int, Notification> pending = new();
 
     // Maps the freedesktop daemon-assigned id (uint) to the Shiny notification on screen, until the daemon reports it closed
-    readonly ConcurrentDictionary<uint, Notification> displayed = new();
+    readonly ConcurrentDictionary<uint, DisplayedNotification> displayed = new();
 
     // Next fire time for each repeating notification. Held here rather than recalculated on every
     // scheduler tick - a fresh calculation always lands in the future, so it would never come due.
@@ -34,8 +36,49 @@ public class NotificationManager(
     Timer? scheduler;
     bool disposed;
 
+    // freedesktop's NotificationClosed reasons
+    internal const uint ClosedReasonExpired = 1;
+    internal const uint ClosedReasonDismissed = 2;
+
+
+    sealed class DisplayedNotification(Notification notification, DateTimeOffset deliveredAt)
+    {
+        public Notification Notification { get; } = notification;
+        public DateTimeOffset DeliveredAt { get; } = deliveredAt;
+
+        // set by ActionInvoked - daemons such as GNOME Shell follow a click with NotificationClosed reason 2,
+        // which is not the user dismissing it
+        public volatile bool Invoked;
+    }
+
+
+    /// <summary>
+    /// Always null on Linux - a freedesktop notification can't start the process.
+    /// </summary>
+    public NotificationResponse? LaunchResponse => null;
+
+
+    /// <summary>
+    /// Always false on Linux - there is no standard notification settings page for desktop environments.
+    /// </summary>
+    public Task<bool> OpenSettings(string? channelId = null) => Task.FromResult(false);
+
+
+    string ImageDirectory
+    {
+        get
+        {
+            var platform = services.GetService<IPlatform>();
+            var root = platform?.Cache.FullName ?? Path.Combine(Path.GetTempPath(), AppDomain.CurrentDomain.FriendlyName);
+            return Path.Combine(root, "shiny-notification-images");
+        }
+    }
+
+
     public void Start()
     {
+        // nothing is displayed or pending in a new process - images from the last one are no longer used
+        this.DeleteUnusedImages();
         _ = this.EnsureConnectionAsync();
         this.scheduler = new Timer(_ => _ = this.RunScheduledAsync(), null, TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(30));
     }
@@ -87,6 +130,18 @@ public class NotificationManager(
     }
 
 
+    public Task<IList<DeliveredNotification>> GetDeliveredNotifications()
+    {
+        IList<DeliveredNotification> list = this.displayed
+            .Values
+            .Select(x => new DeliveredNotification(x.Notification, x.DeliveredAt))
+            .OrderBy(x => x.DeliveredAt)
+            .ToList();
+
+        return Task.FromResult(list);
+    }
+
+
     public async Task Send(Notification notification)
     {
         notification.AssertValid();
@@ -104,34 +159,90 @@ public class NotificationManager(
                 ?? throw new InvalidOperationException($"Channel '{notification.Channel}' does not exist");
         }
 
+        // resource:// has no loader on Linux - TryStore logs it and sends without the image
+        await NotificationImages
+            .TryStore(notification, this.ImageDirectory, notification.Id.ToString(), logger)
+            .ConfigureAwait(false);
+
         if (notification.ScheduleDate == null && notification.RepeatInterval == null)
         {
+            this.pending.TryRemove(notification.Id, out _);
+            this.nextFire.TryRemove(notification.Id, out _);
             await this.SendNativeAsync(notification, channel).ConfigureAwait(false);
+        }
+        else if (notification.RepeatInterval == null)
+        {
+            this.nextFire.TryRemove(notification.Id, out _);
+            this.pending[notification.Id] = notification;
         }
         else
         {
-            if (notification.RepeatInterval == null)
-                this.nextFire.TryRemove(notification.Id, out _);
-            else
-                this.nextFire[notification.Id] = CalculateNextFire(notification.RepeatInterval);
-
+            // StartAt anchors the first fire
+            var next = GetNextFire(notification.RepeatInterval);
+            if (next == null)
+            {
+                logger.LogWarning("Repeating notification {Id} has no occurrence before its EndAt - nothing is scheduled", notification.Id);
+                this.Forget(notification.Id);
+                return;
+            }
+            this.nextFire[notification.Id] = next.Value;
             this.pending[notification.Id] = notification;
         }
     }
 
 
-    public Task Cancel(int id)
+    // removes a notification from pending, deleting its image unless it is still on screen
+    void Forget(int id)
     {
-        var nativeIds = this.displayed
-            .Where(kv => kv.Value.Id == id)
-            .Select(kv => kv.Key)
-            .ToList();
-
-        foreach (var nativeId in nativeIds)
-            _ = this.CloseNativeAsync(nativeId);
-
         this.pending.TryRemove(id, out _);
         this.nextFire.TryRemove(id, out _);
+        this.DeleteImageIfUnused(id);
+    }
+
+
+    void DeleteUnusedImages() => NotificationImages.DeleteExcept(
+        this.ImageDirectory,
+        this.pending.Keys
+            .Concat(this.displayed.Values.Select(x => x.Notification.Id))
+            .Select(x => x.ToString())
+    );
+
+
+    void DeleteImageIfUnused(int id)
+    {
+        var used = this.pending.ContainsKey(id) || this.displayed.Values.Any(x => x.Notification.Id == id);
+        if (!used)
+            NotificationImages.Delete(this.ImageDirectory, id.ToString());
+    }
+
+
+    public Task Cancel(int id) => this.Cancel(id, CancelScope.All);
+
+
+    public Task Cancel(int id, CancelScope scope)
+    {
+        if (scope == CancelScope.All || scope == CancelScope.DisplayedOnly)
+        {
+            var nativeIds = this.displayed
+                .Where(kv => kv.Value.Notification.Id == id)
+                .Select(kv => kv.Key)
+                .ToList();
+
+            foreach (var nativeId in nativeIds)
+            {
+                // forgotten now rather than when the daemon reports it closed, so it isn't reported delivered meanwhile
+                this.displayed.TryRemove(nativeId, out _);
+                _ = this.CloseNativeAsync(nativeId);
+            }
+        }
+
+        if (scope == CancelScope.All || scope == CancelScope.Pending)
+        {
+            this.pending.TryRemove(id, out _);
+            this.nextFire.TryRemove(id, out _);
+        }
+
+        this.DeleteImageIfUnused(id);
         return Task.CompletedTask;
     }
 
@@ -141,7 +252,10 @@ public class NotificationManager(
         if (scope == CancelScope.All || scope == CancelScope.DisplayedOnly)
         {
             foreach (var nativeId in this.displayed.Keys.ToList())
+            {
+                this.displayed.TryRemove(nativeId, out _);
                 _ = this.CloseNativeAsync(nativeId);
+            }
         }
 
         if (scope == CancelScope.All || scope == CancelScope.Pending)
@@ -150,6 +264,7 @@ public class NotificationManager(
             this.nextFire.Clear();
         }
 
+        this.DeleteUnusedImages();
         return Task.CompletedTask;
     }
 
@@ -164,7 +279,28 @@ public class NotificationManager(
     }
 
 
+    // OnPresenting, then the native Notify, then OnReceived. A hidden notification skips Notify but is still received;
+    // one the daemon refused is not
     async Task SendNativeAsync(Notification notification, Channel channel)
+    {
+        var delegates = services.GetServices<INotificationDelegate>().ToList();
+        var proposed = notification.GetProposedPresentation(NotificationPresentation.Default);
+        var presentation = await delegates
+            .ResolvePresentation(notification, proposed, logger)
+            .ConfigureAwait(false);
+
+        // freedesktop can't separate the popup from the notification list - without either it is not shown
+        var hidden = (presentation & (NotificationPresentation.Banner | NotificationPresentation.List)) == 0;
+        if (hidden)
+            logger.LogDebug("Notification {Id} hidden by its presentation", notification.Id);
+        else if (!await this.NotifyAsync(notification, channel, presentation).ConfigureAwait(false))
+            return;
+
+        await delegates.RunDelegates(x => x.OnReceived(notification), logger).ConfigureAwait(false);
+    }
+
+
+    async Task<bool> NotifyAsync(Notification notification, Channel channel, NotificationPresentation presentation)
     {
         try
         {
@@ -183,7 +319,7 @@ public class NotificationManager(
             writer.WriteUInt32(0);                                    // replaces_id (0 = new)
             writer.WriteString("");                                   // app_icon
             writer.WriteString(notification.Title ?? string.Empty);   // summary
-            writer.WriteString(notification.Message ?? string.Empty); // body
+            writer.WriteString(BuildBody(notification));              // body
 
             // actions: alternating identifier/label pairs (as). "default" is the action the daemon invokes when the
             // notification itself is clicked - servers don't show it as a button
@@ -196,20 +332,10 @@ public class NotificationManager(
             writer.WriteArray(actions.ToArray());
 
             // hints: a{sv}
-            var hints = new Dictionary<string, VariantValue>();
-            var urgency = channel.Importance switch
-            {
-                ChannelImportance.Critical => (byte)2,
-                ChannelImportance.High => (byte)2,
-                ChannelImportance.Normal => (byte)1,
-                _ => (byte)0
-            };
-            hints["urgency"] = VariantValue.Byte(urgency);
-            if (channel.Sound == ChannelSound.None)
-                hints["suppress-sound"] = VariantValue.Bool(true);
-            writer.WriteDictionary(hints);
+            var image = NotificationImages.Find(this.ImageDirectory, notification.Id.ToString());
+            writer.WriteDictionary(BuildHints(notification, channel, presentation, image));
 
-            writer.WriteInt32(-1); // expire_timeout (-1 = default)
+            writer.WriteInt32(GetExpireTimeout(notification)); // expire_timeout
 
             var msg = writer.CreateMessage();
             var nativeId = await conn.CallMethodAsync(
@@ -221,13 +347,107 @@ public class NotificationManager(
                 }
             ).ConfigureAwait(false);
 
-            this.displayed[nativeId] = notification;
+            this.displayed[nativeId] = new DisplayedNotification(notification, DateTimeOffset.UtcNow);
             logger.LogDebug("Sent notification {ShinyId} as freedesktop id {NativeId}", notification.Id, nativeId);
+            return true;
         }
         catch (Exception ex)
         {
             logger.LogError(ex, "Failed to send notification {Id}", notification.Id);
+            return false;
         }
+    }
+
+
+    /// <summary>
+    /// The body: the message, then the subtitle after a blank line (freedesktop has no subtitle).
+    /// </summary>
+    internal static string BuildBody(Notification notification)
+    {
+        var message = notification.Message ?? String.Empty;
+        if (notification.Subtitle.IsEmpty())
+            return message;
+
+        return message.Length == 0
+            ? notification.Subtitle!
+            : message + "\n\n" + notification.Subtitle;
+    }
+
+
+    /// <summary>
+    /// expire_timeout in milliseconds - ExpiresAfter, or -1 (the daemon's default).
+    /// </summary>
+    internal static int GetExpireTimeout(Notification notification)
+    {
+        if (notification.ExpiresAfter == null)
+            return -1;
+
+        var ms = notification.ExpiresAfter.Value.TotalMilliseconds;
+        return ms >= Int32.MaxValue ? Int32.MaxValue : Math.Max(1, (int)ms);
+    }
+
+
+    internal static byte GetUrgency(Notification notification, Channel channel, NotificationPresentation presentation)
+    {
+        // silent: low urgency, so the daemon doesn't pop it over what the user is doing
+        if (notification.Silent || !presentation.HasFlag(NotificationPresentation.Banner))
+            return 0;
+
+        return channel.Importance switch
+        {
+            ChannelImportance.Critical => (byte)2,
+            ChannelImportance.High => (byte)2,
+            ChannelImportance.Normal => (byte)1,
+            _ => (byte)0
+        };
+    }
+
+
+    /// <summary>
+    /// The sound hint to send: (hint name, value), or null for the daemon's default sound. A notification's own Sound
+    /// wins over the channel's custom sound - a file path goes as sound-file, anything else as a themed sound-name.
+    /// </summary>
+    internal static (string Hint, string Value)? GetSoundHint(Notification notification, Channel channel)
+    {
+        var sound = notification.Sound;
+        if (sound.IsEmpty() && channel.Sound == ChannelSound.Custom && !channel.CustomSoundPath.IsEmpty())
+            sound = channel.CustomSoundPath;
+
+        if (sound.IsEmpty())
+            return null;
+
+        var isFile = sound!.StartsWith("file://", StringComparison.OrdinalIgnoreCase) || Path.IsPathRooted(sound);
+        if (!isFile)
+            return ("sound-name", sound);
+
+        var path = sound.StartsWith("file://", StringComparison.OrdinalIgnoreCase) ? new Uri(sound).LocalPath : sound;
+        return ("sound-file", path);
+    }
+
+
+    static Dictionary<string, VariantValue> BuildHints(Notification notification, Channel channel, NotificationPresentation presentation, string? imagePath)
+    {
+        var hints = new Dictionary<string, VariantValue>
+        {
+            ["urgency"] = VariantValue.Byte(GetUrgency(notification, channel, presentation))
+        };
+
+        var silent = !presentation.HasFlag(NotificationPresentation.Sound) || (channel.Sound == ChannelSound.None && notification.Sound.IsEmpty());
+        if (silent)
+        {
+            hints["suppress-sound"] = VariantValue.Bool(true);
+        }
+        else
+        {
+            var sound = GetSoundHint(notification, channel);
+            if (sound != null)
+                hints[sound.Value.Hint] = VariantValue.String(sound.Value.Value);
+        }
+
+        if (imagePath != null)
+            hints["image-path"] = VariantValue.String(imagePath);
+
+        return hints;
     }
 
 
@@ -382,18 +602,21 @@ public class NotificationManager(
                 },
                 static (Message msg, object? _) =>
                 {
-                    // NotificationClosed (uu): only the id is needed
+                    // NotificationClosed (uu): the id, then the reason (1 expired, 2 dismissed by the user,
+                    // 3 closed by CloseNotification, 4 undefined)
                     try
                     {
                         var reader = msg.GetBodyReader();
-                        return reader.ReadUInt32();
+                        var id = reader.ReadUInt32();
+                        var reason = reader.ReadUInt32();
+                        return (Id: id, Reason: reason);
                     }
                     catch
                     {
-                        return 0u;
+                        return (Id: 0u, Reason: 0u);
                     }
                 },
-                static (Tmds.DBus.Protocol.Notification<uint> n) =>
+                static (Tmds.DBus.Protocol.Notification<(uint Id, uint Reason)> n) =>
                 {
                     if (n.IsCompletion)
                         return;
@@ -401,7 +624,7 @@ public class NotificationManager(
                     var manager = (NotificationManager)n.State!;
                     try
                     {
-                        manager.displayed.TryRemove(n.Value, out _);
+                        manager.OnNotificationClosed(n.Value.Id, n.Value.Reason);
                     }
                     catch (Exception ex)
                     {
@@ -427,12 +650,27 @@ public class NotificationManager(
     void OnActionInvoked(uint nativeId, string actionKey)
     {
         // the signal is broadcast for every app's notifications - only ours are in the map
-        if (!this.displayed.TryGetValue(nativeId, out var notification))
+        if (!this.displayed.TryGetValue(nativeId, out var displayed))
             return;
 
+        displayed.Invoked = true;
         var action = actionKey == DefaultActionKey ? null : actionKey;
-        var response = new NotificationResponse(notification, action, null);
+        var response = new NotificationResponse(displayed.Notification, action, null);
         _ = services.RunDelegates<INotificationDelegate>(x => x.OnEntry(response), logger);
+    }
+
+
+    void OnNotificationClosed(uint nativeId, uint reason)
+    {
+        // always forgotten, whatever closed it - and only ours are in the map
+        if (!this.displayed.TryRemove(nativeId, out var displayed))
+            return;
+
+        var notification = displayed.Notification;
+        this.DeleteImageIfUnused(notification.Id);
+
+        if (reason == ClosedReasonDismissed && !displayed.Invoked)
+            _ = services.RunDelegates<INotificationDelegate>(x => x.OnDismissed(notification), logger);
     }
 
 
@@ -459,8 +697,9 @@ public class NotificationManager(
 
                 if (n.ScheduleDate != null && n.ScheduleDate.Value <= now)
                 {
-                    await this.SendNativeAsync(n, channel).ConfigureAwait(false);
                     this.pending.TryRemove(n.Id, out _);
+                    await this.SendNativeAsync(n, channel).ConfigureAwait(false);
+                    this.DeleteImageIfUnused(n.Id);
                 }
                 else if (
                     n.RepeatInterval != null &&
@@ -468,9 +707,21 @@ public class NotificationManager(
                     due <= n.RepeatInterval.TimeProvider.GetUtcNow()
                 )
                 {
-                    // advance before sending so a slow D-Bus call can't fire the same occurrence twice
-                    this.nextFire[n.Id] = CalculateNextFire(n.RepeatInterval);
+                    // advance before sending so a slow D-Bus call can't fire the same occurrence twice. With nothing
+                    // left before EndAt this is the last one - the notification leaves pending
+                    var next = GetNextFire(n.RepeatInterval);
+                    if (next == null)
+                    {
+                        this.pending.TryRemove(n.Id, out _);
+                        this.nextFire.TryRemove(n.Id, out _);
+                    }
+                    else
+                    {
+                        this.nextFire[n.Id] = next.Value;
+                    }
                     await this.SendNativeAsync(n, channel).ConfigureAwait(false);
+                    if (next == null)
+                        this.DeleteImageIfUnused(n.Id);
                 }
             }
         }
@@ -486,33 +737,17 @@ public class NotificationManager(
 
 
     /// <summary>
-    /// The next time a repeating trigger is due, strictly after the trigger's current clock time.
-    /// Interval triggers fire every Interval from now; TimeOfDay triggers fire at that local time -
-    /// today if it is still ahead, otherwise the next day (matching DayOfWeek when one is set).
+    /// The next time a repeating trigger is due, strictly after the trigger's current clock time (on or after StartAt
+    /// when that is still ahead). Throws once the trigger has nothing left before its EndAt - use <see cref="GetNextFire"/>
+    /// where that can happen.
     /// </summary>
     internal static DateTimeOffset CalculateNextFire(IntervalTrigger trigger)
-    {
-        var now = trigger.TimeProvider.GetUtcNow();
-        if (trigger.Interval != null)
-            return now.Add(trigger.Interval.Value);
-
-        var tz = trigger.TimeProvider.LocalTimeZone;
-        var time = trigger.TimeOfDay!.Value;
-        var day = TimeZoneInfo.ConvertTime(now, tz).Date;
-        var next = AtLocal(day, time, tz);
-
-        while (next <= now || (trigger.DayOfWeek != null && day.DayOfWeek != trigger.DayOfWeek.Value))
-        {
-            day = day.AddDays(1);
-            next = AtLocal(day, time, tz);
-        }
-        return next;
-    }
+        => GetNextFire(trigger) ?? throw new InvalidOperationException("The trigger has no occurrence left before its EndAt");
 
 
-    static DateTimeOffset AtLocal(DateTime day, TimeSpan time, TimeZoneInfo tz)
-    {
-        var local = DateTime.SpecifyKind(day.Add(time), DateTimeKind.Unspecified);
-        return new DateTimeOffset(local, tz.GetUtcOffset(local));
-    }
+    /// <summary>
+    /// The next time a repeating trigger is due, or null when it has finished (nothing left before its EndAt).
+    /// </summary>
+    internal static DateTimeOffset? GetNextFire(IntervalTrigger trigger)
+        => trigger.GetNextOccurrence(trigger.TimeProvider.GetUtcNow());
 }

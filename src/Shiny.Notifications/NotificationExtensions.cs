@@ -23,6 +23,12 @@ public static class NotificationExtensions
             RepeatInterval = notification.RepeatInterval,
             Title = notification.Title,
             Message = notification.Message,
+            Subtitle = notification.Subtitle,
+            ImageData = notification.ImageData,
+            Silent = notification.Silent,
+            Sound = notification.Sound,
+            Presentation = notification.Presentation,
+            ExpiresAfter = notification.ExpiresAfter,
             Geofence = notification.Geofence,
             Payload = notification.Payload,
             ImageUri = notification.ImageUri,
@@ -74,6 +80,9 @@ public static class NotificationExtensions
 
         if (notification.ScheduleDate != null && notification.ScheduleDate < DateTimeOffset.UtcNow)
             throw new InvalidOperationException("ScheduleDate must be set in the future");
+
+        if (notification.ExpiresAfter != null && notification.ExpiresAfter <= TimeSpan.Zero)
+            throw new InvalidOperationException("ExpiresAfter must be greater than zero");
 
         notification.RepeatInterval?.AssertValid();
         notification.Geofence?.AssertValid();
@@ -133,6 +142,101 @@ public static class NotificationExtensions
     public static bool IsGroupConversation(this Notification notification)
         => notification.Sender != null &&
            (!notification.ConversationTitle.IsEmpty() || notification.Recipients?.Count > 1);
+
+
+    /// <summary>
+    /// Cancels each of the notifications within <paramref name="scope"/>.
+    /// </summary>
+    public static async Task Cancel(this INotificationManager notifications, IEnumerable<int> ids, CancelScope scope = CancelScope.All)
+    {
+        foreach (var id in ids.Distinct().ToList())
+            await notifications.Cancel(id, scope).ConfigureAwait(false);
+    }
+
+
+    /// <summary>
+    /// Cancels, within <paramref name="scope"/>, every pending and/or delivered notification that matches
+    /// <paramref name="predicate"/>. Returns how many distinct notifications were cancelled.
+    /// </summary>
+    public static async Task<int> Cancel(this INotificationManager notifications, Func<Notification, bool> predicate, CancelScope scope = CancelScope.All)
+    {
+        var candidates = new List<Notification>();
+        if (scope != CancelScope.DisplayedOnly)
+            candidates.AddRange(await notifications.GetPendingNotifications().ConfigureAwait(false));
+
+        if (scope != CancelScope.Pending)
+        {
+            var delivered = await notifications.GetDeliveredNotifications().ConfigureAwait(false);
+            candidates.AddRange(delivered.Select(x => x.Notification));
+        }
+
+        var ids = candidates
+            .Where(predicate)
+            .Select(x => x.Id)
+            .Distinct()
+            .ToList();
+
+        await notifications.Cancel(ids, scope).ConfigureAwait(false);
+        return ids.Count;
+    }
+
+
+    /// <summary>
+    /// True when the notification carries an image - <see cref="Notification.ImageUri"/> or <see cref="Notification.ImageData"/>
+    /// </summary>
+    public static bool HasImage(this Notification notification)
+        => !notification.ImageUri.IsEmpty() || notification.ImageData is { Length: > 0 };
+
+
+    /// <summary>
+    /// The presentation proposed to <see cref="INotificationDelegate.OnPresenting"/> - the notification's own
+    /// <see cref="Notification.Presentation"/>, List | Badge when it is <see cref="Notification.Silent"/>, else the
+    /// platform default.
+    /// </summary>
+    internal static NotificationPresentation GetProposedPresentation(this Notification notification, NotificationPresentation platformDefault)
+    {
+        if (notification.Presentation != null)
+            return notification.Presentation.Value;
+
+        return notification.Silent
+            ? NotificationPresentation.List | NotificationPresentation.Badge
+            : platformDefault;
+    }
+
+
+    /// <summary>
+    /// Runs every delegate's <see cref="INotificationDelegate.OnPresenting"/> in turn, each given the previous one's
+    /// answer. A delegate that throws is logged and leaves the presentation as it was.
+    /// </summary>
+    internal static async Task<NotificationPresentation> ResolvePresentation(
+        this IEnumerable<INotificationDelegate> delegates,
+        Notification notification,
+        NotificationPresentation proposed,
+        Microsoft.Extensions.Logging.ILogger logger
+    )
+    {
+        var result = proposed;
+        foreach (var d in delegates)
+        {
+            try
+            {
+                result = await d.OnPresenting(notification, result).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                Microsoft.Extensions.Logging.LoggerExtensions.LogError(logger, ex, "OnPresenting failed for notification {NotificationId}", notification.Id);
+            }
+        }
+        return result;
+    }
+
+
+    /// <summary>
+    /// The occurrences to schedule one by one for a repeating notification the platform can't repeat natively - see
+    /// <see cref="IntervalTrigger.StartAt"/> and <see cref="IntervalTrigger.EndAt"/>.
+    /// </summary>
+    internal static IReadOnlyList<DateTimeOffset> GetExpandedOccurrences(this IntervalTrigger trigger, int max)
+        => trigger.GetOccurrences(trigger.TimeProvider.GetUtcNow(), max);
 
 
     public static Task Send(this INotificationManager notifications, string title, string message, string? channel = null, DateTime? scheduleDate = null)

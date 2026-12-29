@@ -13,6 +13,7 @@
     
     <ItemGroup>
         <InternalsVisibleTo Include="Shiny.Notifications.Tests" />
+        <InternalsVisibleTo Include="Shiny.Notifications.Linux" />
     </ItemGroup>
 
     <!-- The opt-in communication notifications entitlement + NSUserActivityTypes check (ShinyNotificationsCommunication=true) -->

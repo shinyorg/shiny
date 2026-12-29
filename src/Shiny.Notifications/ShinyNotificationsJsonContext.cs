@@ -14,6 +14,8 @@ namespace Shiny.Notifications;
 [JsonSerializable(typeof(Channel))]
 [JsonSerializable(typeof(List<Channel>))]
 [JsonSerializable(typeof(Channel[]))]
+[JsonSerializable(typeof(StoredDelivery))]
+[JsonSerializable(typeof(List<StoredDelivery>))]
 #if ANDROID
 [JsonSerializable(typeof(AndroidNotification))]
 [JsonSerializable(typeof(List<AndroidNotification>))]

@@ -51,6 +51,70 @@ triggers:
   - AutoGroupSummary
   - GroupSummaryTextFormat
   - inline reply
+  - OnReceived
+  - OnDismissed
+  - OnPresenting
+  - OnAccessChanged
+  - NotificationPresentation
+  - notification dismissed
+  - foreground presentation
+  - GetDeliveredNotifications
+  - DeliveredNotification
+  - delivered notifications
+  - LaunchResponse
+  - cold start notification
+  - OpenSettings
+  - notification settings
+  - GetAccessStatus
+  - NotificationAccessStatus
+  - monthly notification
+  - yearly notification
+  - DayOfMonth
+  - StartAt
+  - EndAt
+  - MaxExpandedOccurrences
+  - NotifyOnExit
+  - geofence exit notification
+  - ExpiresAt
+  - ExpiresAfter
+  - Subtitle
+  - Silent notification
+  - Presentation
+  - ImageData
+  - resource image
+  - action icon
+  - ReplyChoices
+  - TextInputPlaceholder
+  - TextInputButtonTitle
+  - AllowFreeFormInput
+  - AndroidProgress
+  - UpdateProgress
+  - progress notification
+  - FullScreenIntent
+  - full-screen intent
+  - USE_FULL_SCREEN_INTENT
+  - ACCESS_NOTIFICATION_POLICY
+  - DoNotDisturbAccess
+  - StartForeground
+  - StopForeground
+  - foreground service notification
+  - ShinyNotificationForegroundService
+  - AndroidAlarmMode
+  - AlarmClock
+  - MaxDeliveryDelay
+  - InboxLines
+  - chronometer
+  - AndroidChannelGroup
+  - AddChannelGroup
+  - channel group
+  - VibrationPattern
+  - RecreateOnChange
+  - AudioUsage
+  - InterruptionLevel
+  - critical alert
+  - CriticalSoundVolume
+  - HideThumbnail
+  - ThumbnailClippingRect
 ---
 
 # Shiny Notifications
@@ -246,6 +310,236 @@ When generating code that uses Shiny Notifications, follow these conventions:
     - `CancelScope.Pending` -- clears only scheduled/triggered notifications.
     - `CancelScope.All` -- clears everything (default).
 
+14. **Delegate events beyond `OnEntry`** - every member but `OnEntry` has a default, so override only what you need:
+    ```csharp
+    public class MyNotificationDelegate(ILogger<MyNotificationDelegate> logger) : INotificationDelegate
+    {
+        public Task OnEntry(NotificationResponse response) => Task.CompletedTask;
+
+        // delivered (also when OnPresenting hid it)
+        public Task OnReceived(Notification notification) { logger.LogInformation("Delivered {Id}", notification.Id); return Task.CompletedTask; }
+
+        // user swiped it away / clear all - never routed to OnEntry
+        public Task OnDismissed(Notification notification) => Task.CompletedTask;
+
+        // decide how it shows; Hidden = don't show (OnReceived still runs)
+        public ValueTask<NotificationPresentation> OnPresenting(Notification notification, NotificationPresentation proposed)
+            => ValueTask.FromResult(notification.Channel == "chat" && ChatPage.IsOpen
+                ? NotificationPresentation.Hidden
+                : proposed);
+
+        // user blocked/allowed notifications (or an Android channel) in settings
+        public Task OnAccessChanged(AccessState state) => Task.CompletedTask;
+    }
+    ```
+    | Event | Android | iOS / Mac Catalyst / macOS | Windows | Linux |
+    |---|---|---|---|---|
+    | `OnReceived` | always (in a broadcast receiver - keep it short) | only while the app runs | immediate sends only | after the daemon shows it |
+    | `OnPresenting` | every notification | foreground only | immediate sends only | immediate + in-process scheduled |
+    | `OnDismissed` | always (delete intent; a timeout from `ExpiresAfter` is not a dismissal) | custom dismiss action (Shiny sets it on every category) | toasts shown by the running process | daemon close reason 2 |
+    | `OnAccessChanged` | system broadcast (API 28) + app foreground, also when blocked channels change | when the app becomes active | once at app start | never |
+
+    `NotificationPresentation` flags: `Banner`, `List`, `Sound`, `Badge`, `Default` (all), `Hidden` (0). Without `Sound` it
+    is silent; without `Banner` there is no heads-up/popup (Apple: Passive level unless `InterruptionLevel` is set; Linux:
+    low urgency - banner-less popups aren't possible); `Hidden` (on Windows: neither `Banner` nor `List`) skips showing.
+    The proposal is `Notification.Presentation`, else `List | Badge` when `Silent`, else the platform default (Apple: the
+    configured `PresentationOptions`).
+
+15. **Launch response, settings and detailed access:**
+    ```csharp
+    // startup - navigate before the first page shows; OnEntry still runs as usual
+    if (notificationManager.LaunchResponse is { } launch)
+        await navigator.NavigateTo(launch.Notification.Payload["route"]);
+
+    var status = await notificationManager.GetAccessStatus();   // NotificationAccessStatus
+    if (status.ExactAlarms == false || status.BlockedChannels?.Contains("alarms") == true)
+        await notificationManager.OpenSettings("alarms");          // channelId used on Android only
+    ```
+    - `LaunchResponse`: Android - set from the launching activity's intent. Apple - a **heuristic**: the first tap/action
+      response before the app first becomes active or within 5 s of it, so a foreground banner tap in the first 5 s after a
+      normal launch can be misread. Windows and Linux - always `null` (Windows has no toast tap handling at all).
+    - `OpenSettings`: Android - the channel's settings (else the app's); iOS 15.4+/Catalyst - the notification settings
+      URL (else app settings); macOS - the Notifications pane; Windows - `ms-settings:notifications` (channel ignored);
+      Linux - returns `false`.
+    - `GetAccessStatus()` fields are `null` where a platform has no such permission. Apple: `Alert`, `Sound`, `Badge`,
+      `Provisional`, `CriticalAlert`, `TimeSensitive`, `CarPlay` (iOS). Android: `ExactAlarms`, `FullScreenIntent`,
+      `DoNotDisturbAccess`, `BlockedChannels` (Shiny channel ids). Windows/Linux: `State` only.
+
+16. **Delivered list and scoped cancel:**
+    ```csharp
+    var delivered = await notificationManager.GetDeliveredNotifications();   // IList<DeliveredNotification>
+    foreach (var d in delivered)
+        Console.WriteLine($"{d.Notification.Id} {d.Notification.Title} at {d.DeliveredAt}");
+
+    await notificationManager.Cancel(42, CancelScope.DisplayedOnly);  // off the tray, repeating schedule continues
+    await notificationManager.Cancel(42, CancelScope.Pending);        // stop the schedule, leave it on screen
+    await notificationManager.Cancel(new[] { 1, 2, 3 });              // ids helper (scope defaults to All)
+    var count = await notificationManager.Cancel(n => n.Channel == "chat", CancelScope.DisplayedOnly); // predicate helper
+    ```
+    Notifications another library posted (e.g. push) appear with only `Id`, `Title`, `Message` and `Channel`. Linux only
+    knows what this process showed; Windows reads the action center history (group `shiny`).
+
+17. **Content options** (all on base `Notification`):
+    ```csharp
+    await notificationManager.Send(new Notification
+    {
+        Title = "Build finished",
+        Subtitle = "main - #1234",                 // moved here from AppleNotification
+        Message = "All 412 tests passed",
+        Silent = true,                             // list only: no sound, vibration or banner
+        // Presentation = NotificationPresentation.List | NotificationPresentation.Sound,  // wins over Silent
+        Sound = "chime.caf",                       // per-notification sound - IGNORED on Android (channel owns sound)
+        ExpiresAfter = TimeSpan.FromMinutes(30),   // removed from the list after this
+        ImageUri = "resource://build_ok",          // or https/file/path; or ImageData = bytes
+    });
+    ```
+    - `Subtitle`: Apple subtitle, Android sub-text, the second Windows toast line; Linux appends it to the body.
+    - `ExpiresAfter`: Android `SetTimeoutAfter`, Windows `ExpirationTime`, Linux expire timeout; **Apple best effort** -
+      removed when the app is next active (plus a timer while it runs).
+    - `Sound`: Apple - file in the bundle or Library/Sounds (critical variant when the notification is critical and
+      authorized); Windows - `ms-appx:///` or `ms-winsoundevent:`; Linux - a file path or themed sound name.
+    - `ImageData` (byte[]) is used when `ImageUri` isn't set; it is never persisted (the stored file is).
+      `resource://<name>`: Android drawable, Apple bundle/asset catalog image (`NSImage.ImageNamed` on macOS), Windows
+      file under `AppContext.BaseDirectory`; Linux doesn't support it (logged, sent without the image).
+
+18. **Monthly / yearly repeats and bounded repeats:**
+    ```csharp
+    RepeatInterval = new IntervalTrigger
+    {
+        DayOfMonth = 1, TimeOfDay = TimeSpan.FromHours(9),     // monthly on the 1st, 9am local
+        // Month = 4,                                         // + Month = yearly (Apr 1)
+        StartAt = new DateTimeOffset(2027, 1, 1, 0, 0, 0, TimeSpan.Zero),  // nothing before this
+        EndAt = DateTimeOffset.Now.AddYears(1)                // nothing after; leaves pending when done
+    }
+    ```
+    - `DayOfMonth` needs `TimeOfDay`, can't combine with `DayOfWeek`/`Interval`; months without that day are skipped.
+      `Month` needs `DayOfMonth`. `EndAt` must be in the future and after `StartAt`.
+    - With `Interval`, `StartAt` is the first fire and every later one is a whole number of intervals after it.
+    - `IntervalTrigger.GetNextOccurrence()` returns null once the trigger is finished (prefer it to `CalculateNextAlarm()`,
+      which now throws after `EndAt`).
+    - **Apple**: open-ended monthly/yearly use native repeating calendar triggers. Anything with `EndAt`, an anchored
+      interval, or a calendar rule with a future `StartAt` is **occurrence expansion** - `IosConfiguration` /
+      `MacConfiguration.MaxExpandedOccurrences` (default 16) one-shot requests (`<id>#<n>`), topped up at start, on
+      becoming active, on foreground delivery and on tap. **If the app is never opened it stops after those**. iOS's
+      64-pending-request limit is app-wide (logged when capped).
+      ```csharp
+      services.AddNotifications<MyNotificationDelegate>(new IosConfiguration { MaxExpandedOccurrences = 32 });
+      ```
+    - Windows schedules 30 occurrences ahead (now honouring StartAt/EndAt/monthly/yearly); Linux/Android compute the next
+      occurrence each time.
+
+19. **Geofence exit and expiry:**
+    ```csharp
+    Geofence = new GeofenceTrigger
+    {
+        Center = new Position(43.6532, -79.3832),
+        Radius = Distance.FromMeters(200),
+        NotifyOnEntry = false,                          // default true
+        NotifyOnExit = true,                            // default false - at least one must be true
+        ExpiresAt = DateTimeOffset.Now.AddDays(7),      // must be in the future
+        Repeat = true
+    }
+    ```
+    Android stops monitoring at `ExpiresAt` (checked when the geofence fires and at start/boot). iOS uses a
+    `CLCircularRegion` with `NotifyOnEntry/NotifyOnExit`; expiry is **best effort** - removed when the app is next active,
+    so it may still fire before that.
+
+20. **Action icons and reply options:**
+    ```csharp
+    notificationManager.AddChannel(new Channel
+    {
+        Identifier = "chat",
+        Actions =
+        {
+            new ChannelAction
+            {
+                Identifier = "reply", Title = "Reply", ActionType = ChannelActionType.TextReply,
+                Icon = "arrowshape.turn.up.left",        // Android drawable / SF Symbol / "asset:<name>" / Windows image
+                TextInputPlaceholder = "Message",        // iOS/macOS placeholder, Android label, Windows placeholder
+                TextInputButtonTitle = "Send",           // iOS/macOS send button
+                ReplyChoices = ["On my way", "Running late"],   // Android only (also Wear OS / Auto smart replies)
+                AllowFreeFormInput = true                // Android: false = choices only (needs ReplyChoices)
+            }
+        }
+    });
+    ```
+    Apple icons need iOS 15 / macOS 12. Linux ignores icons. Placeholder/button title default to `Title`.
+
+21. **Android-only APIs** (inside `#if ANDROID`):
+    ```csharp
+    // progress bar + updates
+    await notificationManager.Send(new AndroidNotification
+    {
+        Id = 7, Title = "Uploading", Message = "photo.jpg",
+        Progress = new AndroidProgress(Max: 100, Current: 0),   // Indeterminate: true for a spinner bar
+        OnlyAlertOnce = true, OnGoing = true
+    });
+    await notificationManager.UpdateProgress(7, current: 40);   // re-posted quietly; pending -> stored for when it fires
+
+    // foreground service: keeps the app alive behind an ongoing notification
+    await notificationManager.StartForeground(
+        new AndroidNotification { Id = 8, Title = "Syncing", Message = "..." },
+        Android.Content.PM.ForegroundService.TypeDataSync);
+    notificationManager.StopForeground(removeNotification: true);
+
+    // channel groups
+    notificationManager.AddChannelGroup(new AndroidChannelGroup("work", "Work", "Work accounts"));
+    notificationManager.AddChannel(new AndroidChannel
+    {
+        Identifier = "work-alerts", Group = "work", Importance = ChannelImportance.High,
+        VibrationPattern = [0, 250, 250, 250],          // also turns vibration on
+        LightColorResourceName = "notification_light",  // also turns the light on
+        AudioUsage = Android.Media.AudioUsageKind.Alarm,
+        RecreateOnChange = true                         // a changed sound/vibration/importance recreates the channel
+    });
+    ```
+    - `StartForeground` **requires the app manifest** to declare the service with its type (Android 10+) and the matching
+      `FOREGROUND_SERVICE` / `FOREGROUND_SERVICE_*` permission:
+      ```xml
+      <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+      <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+      <application>
+        <service android:name="com.shiny.notifications.ShinyNotificationForegroundService"
+                 android:foregroundServiceType="dataSync"
+                 android:exported="false" />
+      </application>
+      ```
+      It checks the manifest first (service type covers the requested type, `FOREGROUND_SERVICE_*` permission per type,
+      no `None` type on Android 14+) and throws `InvalidOperationException` with the reason when a check fails or Android
+      refuses (e.g. a background start on Android 12+). It skips `OnPresenting`/`OnReceived`. Android 15 limits
+      `dataSync`/`mediaProcessing` to 6 hours a day - Shiny stops the service on that timeout.
+    - `FullScreenIntent = true` (alarm / incoming-call screens): the app **must declare**
+      `<uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />`, and on Android 14+ request
+      `AccessRequestFlags.FullScreenIntent` (opens the settings screen). Otherwise it posts as a normal heads-up (logged).
+      The full-screen launch isn't reported as a tap - the activity gets the `ShinyFullScreenNotificationId` int extra
+      (`AndroidNotificationProcessor.IntentFullScreenNotificationIdKey`).
+    - `AccessRequestFlags.DoNotDisturbAccess` needs `<uses-permission android:name="android.permission.ACCESS_NOTIFICATION_POLICY" />`.
+      Shiny never adds either permission for you. Both flags are requested by name only (not in `All`); `GetCurrentAccess`
+      returns `Restricted` when they were asked for and aren't granted.
+    - Other `AndroidNotification` additions: `UsesChronometer`, `ChronometerCountDown` (API 24+), `When`, `ShowWhen`,
+      `Colorized`, `InboxLines`, `Visibility`, `Tag`, `LaunchAppOnTap` (false: tap runs `OnEntry` without opening the app),
+      `ShortcutId` (ignored for `Sender` conversations), `AlarmMode` (`AndroidAlarmMode.Auto` / `Inexact` /
+      `InexactAllowWhileIdle` / `Exact` / `ExactAllowWhileIdle` / `AlarmClock` - exact modes fall back to Auto without exact
+      alarm access), `WakeDevice` (RTC_WAKEUP vs RTC), `MaxDeliveryDelay` (drop a late alarm). Style precedence:
+      `Sender` > image > `InboxLines` > `UseBigTextStyle`.
+
+22. **Apple-only content** (`AppleNotification`):
+    ```csharp
+    await notificationManager.Send(new AppleNotification
+    {
+        Title = "Tornado warning", Message = "Take shelter now",
+        InterruptionLevel = UNNotificationInterruptionLevel.Critical2,  // ALWAYS the *2 members
+        CriticalSoundVolume = 0.8f,                                     // 0-1, critical + authorized only
+        ImageUri = "https://cdn.example.com/radar.png",
+        HideThumbnail = false,
+        ThumbnailClippingRect = new AppleClipRect(0, 0, 0.5, 0.5)      // unit rect
+    });
+    ```
+    Use `Active2`, `Passive2`, `TimeSensitive2`, `Critical2` - the binding's original members carry wrong native values.
+    `InterruptionLevel` overrides the channel mapping (Low = Passive, High = TimeSensitive, Critical = Critical, else
+    Active). Critical needs the critical alerts entitlement and `UNAuthorizationOptions.CriticalAlert`; TimeSensitive its
+    entitlement. `AppleNotification.Subtitle` is gone - use `Notification.Subtitle`. `Attachments` is not persisted.
+
 ## Namespace Ambiguities
 
 - **`Notification`**: Both `Shiny.Notifications` and `Shiny.Push` define a `Notification` type. If both packages are referenced in the same project, do NOT add both namespaces as global usings. Use `Shiny.Notifications.Notification` FQN or a file-level `using Shiny.Notifications;` directive to disambiguate.
@@ -263,7 +557,7 @@ When generating code that uses Shiny Notifications, follow these conventions:
 - Android sets scheduled/repeating notification alarms again after a reboot (Shiny declares `RECEIVE_BOOT_COMPLETED` and listens for `BOOT_COMPLETED`), every time the app starts (a force-stop or revoking "Alarms & reminders" drops them too) and when exact alarm access is granted; ones that came due meanwhile are shown then.
 - Sending a notification with an `Id` that is already scheduled replaces it on every platform - the earlier schedule, alarm or geofence no longer fires.
 - Geofence notifications are iOS and Android only - `Send` throws `NotSupportedException` on Mac Catalyst, macOS and Windows.
-- Windows does not deliver toast taps or actions to `INotificationDelegate.OnEntry`. Linux does, through the daemon's `ActionInvoked` signal: a body click arrives with `ActionIdentifier == null`, a button with its action identifier (text replies are not supported there).
+- Windows does not deliver toast taps or actions to `INotificationDelegate.OnEntry` (and `LaunchResponse` is always null there). Linux does, through the daemon's `ActionInvoked` signal: a body click arrives with `ActionIdentifier == null`, a button with its action identifier (text replies are not supported there).
 - For geofence notifications, ensure `Center` and `Radius` are both set on `GeofenceTrigger`.
 - On Android, create a drawable resource named `notification` for the default small icon, or set `SmallIconResourceName` on `AndroidNotification`.
 - Prefer the `RequestRequiredAccess` extension method to automatically determine needed permission flags from a `Notification` object.

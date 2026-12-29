@@ -93,4 +93,42 @@ public interface INotificationManager
     /// </summary>
     /// <param name="notification">The notification to send.</param>
     Task Send(Notification notification);
+
+
+    /// <summary>
+    /// Returns the notifications currently shown in the notification list (tray, notification center, action center).
+    /// Notifications another library posted (e.g. push) are included with only their Id, Title, Message and Channel.
+    /// </summary>
+    Task<IList<DeliveredNotification>> GetDeliveredNotifications();
+
+
+    /// <summary>
+    /// Cancels a single notification within a scope - <see cref="CancelScope.DisplayedOnly"/> removes it from the list
+    /// but keeps a repeating schedule, <see cref="CancelScope.Pending"/> stops the schedule but leaves it on screen.
+    /// </summary>
+    Task Cancel(int id, CancelScope scope);
+
+
+    /// <summary>
+    /// The notification tap (or action) that started this process, or null. Read it at startup to navigate before the
+    /// first page shows - <see cref="INotificationDelegate.OnEntry"/> still runs as usual.
+    /// </summary>
+    NotificationResponse? LaunchResponse { get; }
+
+
+    /// <summary>
+    /// Opens the system notification settings for the app, or for one channel where the platform has per-channel
+    /// settings (Android). Returns false where it can't.
+    /// </summary>
+    Task<bool> OpenSettings(string? channelId = null);
+
+
+    /// <summary>
+    /// Returns the detailed notification permission status. Fields the platform has no such permission for are null.
+    /// </summary>
+    async Task<NotificationAccessStatus> GetAccessStatus()
+    {
+        var state = await this.GetCurrentAccess().ConfigureAwait(false);
+        return new NotificationAccessStatus(state);
+    }
 }

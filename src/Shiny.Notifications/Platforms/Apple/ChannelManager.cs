@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Linq;
 using System.Collections.Generic;
 using Microsoft.Extensions.Logging;
@@ -100,7 +100,8 @@ public class ChannelManager(IRepository repository, ILogger<ChannelManager> logg
                 channel.Identifier,
                 actions.ToArray(),
                 channel.IntentIdentifiers ?? new[] { String.Empty },
-                channel.CategoryOptions
+                // the dismiss action routes a swipe-away to INotificationDelegate.OnDismissed
+                channel.CategoryOptions | UNNotificationCategoryOptions.CustomDismissAction
             );
             categories.Add(native);
         }
@@ -115,36 +116,43 @@ public class ChannelManager(IRepository repository, ILogger<ChannelManager> logg
             ? UNNotificationActionOptions.AuthenticationRequired
             : UNNotificationActionOptions.None;
 
-        return action.ActionType switch
+        var options = action.ActionType switch
         {
-            ChannelActionType.TextReply => UNTextInputNotificationAction.FromIdentifier(
-                action.Identifier,
-                action.Title,
-                unlock,
-                action.Title, // button title
-                String.Empty  // placeholder
-                // icon fromsystem or fromimage by name
-            ),
-
-            ChannelActionType.Destructive => UNNotificationAction.FromIdentifier(
-                action.Identifier,
-                action.Title,
-                UNNotificationActionOptions.Destructive | unlock
-            ),
-
-            ChannelActionType.OpenApp => UNNotificationAction.FromIdentifier(
-                action.Identifier,
-                action.Title,
-                UNNotificationActionOptions.Foreground | unlock
-            ),
-
-            ChannelActionType.None => UNNotificationAction.FromIdentifier(
-                action.Identifier,
-                action.Title,
-                unlock
-            ),
-
+            ChannelActionType.Destructive => UNNotificationActionOptions.Destructive | unlock,
+            ChannelActionType.OpenApp => UNNotificationActionOptions.Foreground | unlock,
+            ChannelActionType.TextReply => unlock,
+            ChannelActionType.None => unlock,
             _ => throw new InvalidOperationException("Invalid action type")
         };
+        var icon = this.CreateIcon(action);
+
+        if (action.ActionType == ChannelActionType.TextReply)
+        {
+            return UNTextInputNotificationAction.FromIdentifier(
+                action.Identifier,
+                action.Title,
+                options,
+                icon,
+                action.TextInputButtonTitle ?? action.Title,
+                action.TextInputPlaceholder ?? String.Empty
+            );
+        }
+        return UNNotificationAction.FromIdentifier(action.Identifier, action.Title, options, icon);
+    }
+
+
+    /// <summary>
+    /// <see cref="ChannelAction.Icon"/> as an SF Symbol, or "asset:&lt;name&gt;" as a template image from the asset catalog.
+    /// </summary>
+    protected virtual UNNotificationActionIcon? CreateIcon(ChannelAction action)
+    {
+        if (action.Icon.IsEmpty())
+            return null;
+
+        const string assetPrefix = "asset:";
+        if (action.Icon!.StartsWith(assetPrefix, StringComparison.OrdinalIgnoreCase))
+            return UNNotificationActionIcon.CreateFromTemplate(action.Icon.Substring(assetPrefix.Length));
+
+        return UNNotificationActionIcon.CreateFromSystem(action.Icon);
     }
 }

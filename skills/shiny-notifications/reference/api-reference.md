@@ -6,7 +6,7 @@
 <PackageReference Include="Shiny.Notifications" />
 ```
 
-**Supported Platforms:** iOS, Mac Catalyst, Android
+**Supported Platforms:** iOS, Mac Catalyst, macOS, Android, Windows (Linux via `Shiny.Notifications.Linux`)
 
 **Dependencies:** Shiny.Core, Shiny.Geofencing (Android only - geofence-triggered notifications), Shiny.Support.Repositories
 
@@ -57,16 +57,27 @@ public interface INotificationManager
     IList<Channel> GetChannels();
 
     // Permissions
+    Task<AccessState> GetCurrentAccess(AccessRequestFlags flags = AccessRequestFlags.Notification);
     Task<AccessState> RequestAccess(AccessRequestFlags flags = AccessRequestFlags.Notification);
+    Task<NotificationAccessStatus> GetAccessStatus();              // default member: State only unless the platform overrides
+    Task<bool> OpenSettings(string? channelId = null);             // channelId used on Android; false where unsupported (Linux)
 
     // Notification CRUD
     Task<Notification>? GetNotification(int notificationId);
     Task Cancel(int id);
+    Task Cancel(int id, CancelScope scope);                        // DisplayedOnly keeps the schedule; Pending leaves it on screen
     Task Cancel(CancelScope cancelScope = CancelScope.All);
     Task<IList<Notification>> GetPendingNotifications();
+    Task<IList<DeliveredNotification>> GetDeliveredNotifications(); // what is in the tray / notification center now
     Task Send(Notification notification);
+
+    // The tap/action that started this process (null on Windows/Linux; a heuristic on Apple)
+    NotificationResponse? LaunchResponse { get; }
 }
 ```
+
+> `GetDeliveredNotifications`, `Cancel(int, CancelScope)`, `LaunchResponse` and `OpenSettings` are new required members
+> (breaking for custom implementations / test fakes); `GetAccessStatus` has a default implementation.
 
 ### INotificationDelegate
 
@@ -75,9 +86,21 @@ Implement this interface to handle when a user taps or interacts with a notifica
 ```csharp
 public interface INotificationDelegate
 {
-    Task OnEntry(NotificationResponse response);
+    Task OnEntry(NotificationResponse response);                              // tap / action / text reply
+    Task OnReceived(Notification notification) => Task.CompletedTask;         // delivered (also when hidden by OnPresenting)
+    Task OnDismissed(Notification notification) => Task.CompletedTask;        // user swiped it away - never OnEntry
+    ValueTask<NotificationPresentation> OnPresenting(Notification notification, NotificationPresentation proposed)
+        => ValueTask.FromResult(proposed);                                    // return Hidden to skip showing it
+    Task OnAccessChanged(AccessState state) => Task.CompletedTask;            // user changed access in settings
 }
 ```
+
+| Member | Android | iOS / Mac Catalyst / macOS | Windows | Linux |
+|---|---|---|---|---|
+| `OnReceived` | always (broadcast receiver) | while the app runs | immediate sends | after Notify succeeds |
+| `OnPresenting` | every notification | foreground only | immediate sends | immediate + in-process scheduled |
+| `OnDismissed` | delete intent (not the `ExpiresAfter` timeout) | custom dismiss action | toasts shown by this process | close reason 2 |
+| `OnAccessChanged` | broadcast (API 28) + foreground, blocked channels too | on becoming active | at app start | never |
 
 ### IChannelManager
 
@@ -118,9 +141,15 @@ public class Notification : IRepositoryEntity
     public int Id { get; set; }                                    // Auto-assigned if not set
     public string? Title { get; set; }
     public string? Message { get; set; }                           // Required
+    public string? Subtitle { get; set; }                          // Apple subtitle, Android sub-text, Windows 2nd line, Linux appended to body
     public string? Channel { get; set; }                           // Channel identifier
     public IDictionary<string, string> Payload { get; set; }       // Custom key-value data
-    public string? ImageUri { get; set; }                          // https URL, file:// URI or local path - stored at Send
+    public string? ImageUri { get; set; }                          // https URL, file:// URI, local path or resource://<name> - stored at Send
+    [JsonIgnore] public byte[]? ImageData { get; set; }            // image bytes when ImageUri is null - never persisted
+    public bool Silent { get; set; }                               // List | Badge: no sound/vibration/banner
+    public string? Sound { get; set; }                             // per-notification sound; IGNORED on Android (channel owns sound)
+    public NotificationPresentation? Presentation { get; set; }    // proposal passed to OnPresenting; wins over Silent
+    public TimeSpan? ExpiresAfter { get; set; }                    // removed from the list after this (best effort on Apple)
     public int? BadgeCount { get; set; }                           // App icon badge (0 to clear)
     public string? Thread { get; set; }                            // iOS: Thread, Android: Group (+ automatic group summary)
 
@@ -176,6 +205,11 @@ public class ChannelAction
     public string Title { get; set; }                              // Required
     public ChannelActionType ActionType { get; set; }              // Default: None
     public bool RequiresUnlock { get; set; }                       // Device must be unlocked before the action runs (iOS/macOS, Android 12+; ignored on Windows/Linux)
+    public string? Icon { get; set; }                              // Android drawable | SF Symbol or "asset:<name>" (iOS 15/macOS 12) | Windows image; Linux ignores
+    public string? TextInputPlaceholder { get; set; }              // TextReply placeholder / Android label (default Title)
+    public string? TextInputButtonTitle { get; set; }              // TextReply send button, iOS/macOS (default Title)
+    public List<string>? ReplyChoices { get; set; }                // TextReply canned replies - Android only
+    public bool AllowFreeFormInput { get; set; } = true;           // Android: false = ReplyChoices only (needs choices)
 
     public static ChannelAction Create(string id, ChannelActionType actionType = ChannelActionType.None);
     public static ChannelAction Create(string id, ChannelActionType actionType, bool requiresUnlock);
@@ -192,6 +226,10 @@ public class GeofenceTrigger
     public bool Repeat { get; set; }
     public Position? Center { get; set; }                          // Required (from Shiny.Core)
     public Distance? Radius { get; set; }                          // Required (from Shiny.Core)
+    public bool NotifyOnEntry { get; set; } = true;                // at least one of NotifyOnEntry / NotifyOnExit
+    public bool NotifyOnExit { get; set; }
+    public DateTimeOffset? ExpiresAt { get; set; }                 // must be in the future; Android native, iOS best effort (next active)
+    public bool IsExpired(DateTimeOffset now);
 }
 ```
 
@@ -203,10 +241,37 @@ public class IntervalTrigger
     public DayOfWeek? DayOfWeek { get; set; }                      // Optional: restrict to a specific day
     public TimeSpan? TimeOfDay { get; set; }                       // Daily/weekly recurrence (max 24h)
     public TimeSpan? Interval { get; set; }                        // Raw interval recurrence
+    public int? DayOfMonth { get; set; }                           // 1-31 with TimeOfDay = monthly (months without the day skipped)
+    public int? Month { get; set; }                                // 1-12 with DayOfMonth = yearly
+    public DateTimeOffset? StartAt { get; set; }                   // Interval: first fire (anchor); TimeOfDay: nothing before it
+    public DateTimeOffset? EndAt { get; set; }                     // nothing after; leaves pending when finished
 
-    // Set either TimeOfDay OR Interval, not both
-    public DateTime CalculateNextAlarm();
+    // Set either TimeOfDay OR Interval, not both. DayOfMonth needs TimeOfDay, not DayOfWeek. Month needs DayOfMonth.
+    public DateTimeOffset? GetNextOccurrence();                    // null once finished - prefer this
+    public DateTime CalculateNextAlarm();                          // throws once past EndAt
 }
+```
+
+On Apple, anything with `EndAt`, an interval anchored with `StartAt`, or a calendar rule with a future `StartAt` is
+scheduled as individual occurrences (`MaxExpandedOccurrences`, default 16, ids `<id>#<n>`) and topped up when the app
+starts/becomes active/receives or taps a notification - it **stops after those if the app is never opened**. iOS allows
+64 pending requests per app (logged when capped). Open-ended monthly/yearly use native repeating calendar triggers.
+
+### DeliveredNotification / NotificationAccessStatus
+
+```csharp
+public record DeliveredNotification(Notification Notification, DateTimeOffset DeliveredAt);
+// Notifications posted by other libraries (push) carry only Id, Title, Message, Channel
+
+public record NotificationAccessStatus(
+    AccessState State,
+    bool? Alert = null, bool? Sound = null, bool? Badge = null,       // Apple
+    bool? Provisional = null, bool? CriticalAlert = null,              // Apple
+    bool? TimeSensitive = null, bool? CarPlay = null,                  // Apple (CarPlay iOS only)
+    bool? ExactAlarms = null, bool? FullScreenIntent = null,           // Android (true below API 31 / 34)
+    bool? DoNotDisturbAccess = null,                                   // Android
+    IReadOnlyList<string>? BlockedChannels = null                      // Android - Shiny channel ids
+);   // null = the platform has no such permission
 ```
 
 ### NotificationResponse
@@ -227,8 +292,17 @@ public record IosConfiguration(
         UNAuthorizationOptions.Alert | UNAuthorizationOptions.Badge | UNAuthorizationOptions.Sound,
     UNNotificationPresentationOptions PresentationOptions =
         UNNotificationPresentationOptions.Banner | UNNotificationPresentationOptions.Badge | UNNotificationPresentationOptions.Sound
-);
+)
+{
+    public int MaxExpandedOccurrences { get; init; } = 16;         // occurrences scheduled ahead for non-native repeats
+}
+
+// usage
+services.AddNotifications<MyDelegate>(new IosConfiguration { MaxExpandedOccurrences = 32 });
 ```
+
+`MacConfiguration` (macOS) has the same `MaxExpandedOccurrences`; register your own instance with
+`services.AddSingleton(new MacConfiguration { MaxExpandedOccurrences = 32 })` before `AddNotifications` (it uses `TryAdd`).
 
 ---
 
@@ -245,7 +319,24 @@ public enum AccessRequestFlags
     Notification = 0,
     LocationAware = 1,
     TimeSensitivity = 2,
-    All = Notification | LocationAware | TimeSensitivity
+    FullScreenIntent = 4,       // Android 14+ settings screen; app declares USE_FULL_SCREEN_INTENT
+    DoNotDisturbAccess = 8,     // Android settings screen; app declares ACCESS_NOTIFICATION_POLICY
+    All = Notification | LocationAware | TimeSensitivity   // the two settings-screen flags are requested by name only
+}
+```
+
+### NotificationPresentation
+
+```csharp
+[Flags]
+public enum NotificationPresentation
+{
+    Hidden = 0,         // not shown; OnReceived still runs
+    Banner = 1,         // banner / heads-up / popup
+    List = 2,           // stays in the notification list
+    Sound = 4,          // sound (and vibration on Android)
+    Badge = 8,
+    Default = Banner | List | Sound | Badge
 }
 ```
 
@@ -318,7 +409,66 @@ public class AndroidNotification : Notification
     public Type? LaunchActivityType { get; set; }                  // null = AndroidConfiguration.LaunchActivityType
     public ActivityFlags? LaunchActivityFlags { get; set; }        // null = AndroidConfiguration.LaunchActivityFlags
     public string? Ticker { get; set; }
+
+    public AndroidProgress? Progress { get; set; }                 // progress bar - UpdateProgress(id, current)
+    public bool FullScreenIntent { get; set; }                     // needs USE_FULL_SCREEN_INTENT (+ AccessRequestFlags.FullScreenIntent on 14+)
+    public bool UsesChronometer { get; set; }
+    public bool ChronometerCountDown { get; set; }                 // API 24+
+    public DateTimeOffset? When { get; set; }                      // shown time / chronometer base
+    public bool ShowWhen { get; set; } = true;
+    public bool Colorized { get; set; }                            // uses ColorResourceName (foreground service / media)
+    public List<string>? InboxLines { get; set; }                  // InboxStyle
+    public NotificationVisibility? Visibility { get; set; }        // lock screen visibility
+    public string? Tag { get; set; }                               // posted/cancelled as (tag, id)
+    public bool OnlyAlertOnce { get; set; }
+    public bool LaunchAppOnTap { get; set; } = true;               // false: OnEntry runs in the background, app not opened
+    public string? ShortcutId { get; set; }                        // ignored for Sender conversations
+    public AndroidAlarmMode AlarmMode { get; set; } = AndroidAlarmMode.Auto;
+    public bool WakeDevice { get; set; } = true;                   // RTC_WAKEUP vs RTC
+    public TimeSpan? MaxDeliveryDelay { get; set; }                // drop an alarm firing later than ScheduleDate + this
 }
+
+public record AndroidProgress(int Max, int Current, bool Indeterminate = false);
+
+public enum AndroidAlarmMode { Auto, Inexact, InexactAllowWhileIdle, Exact, ExactAllowWhileIdle, AlarmClock }
+// Exact* / AlarmClock without exact alarm access fall back to Auto (logged)
+```
+
+Style precedence: `Sender` > image > `InboxLines` > `UseBigTextStyle` (the ignored one is logged).
+
+#### AndroidNotificationExtensions (Android only, on INotificationManager)
+
+```csharp
+public static void AddChannelGroup(this INotificationManager manager, AndroidChannelGroup group);
+public static void RemoveChannelGroup(this INotificationManager manager, string groupId);   // its channels go too
+public static IList<AndroidChannelGroup> GetChannelGroups(this INotificationManager manager);
+public static Task UpdateProgress(this INotificationManager manager, int id, int current, int? max = null);
+public static Task StartForeground(this INotificationManager manager, AndroidNotification notification, ForegroundService serviceType);
+public static void StopForeground(this INotificationManager manager, bool removeNotification = true);
+
+public record AndroidChannelGroup(string Id, string Name, string? Description = null);
+```
+
+`StartForeground` validates the manifest first (declared service type covers the requested type, each type's
+`FOREGROUND_SERVICE_*` permission, no `None` type on 14+) and throws `InvalidOperationException` with the reason when a
+check fails or Android refuses (background start on 12+). It skips `OnPresenting`/`OnReceived`. Android 15 caps
+`dataSync`/`mediaProcessing` at 6 hours a day; Shiny stops the service on that timeout. The app manifest must declare the service with its type (Android 10+):
+
+```xml
+<uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+<uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+<application>
+  <service android:name="com.shiny.notifications.ShinyNotificationForegroundService"
+           android:foregroundServiceType="dataSync"
+           android:exported="false" />
+</application>
+```
+
+Full-screen intents and Do Not Disturb access need permissions Shiny never adds itself:
+
+```xml
+<uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
+<uses-permission android:name="android.permission.ACCESS_NOTIFICATION_POLICY" />
 ```
 
 #### AndroidConfiguration
@@ -348,8 +498,16 @@ public class AndroidChannel : Channel
     public bool? EnableVibration { get; set; }
     public bool? BypassDnd { get; set; }
     public NotificationVisibility? LockscreenVisibility { get; set; }
+    public long[]? VibrationPattern { get; set; }                  // also turns vibration on
+    public string? LightColorResourceName { get; set; }            // also turns lights on
+    public Android.Media.AudioUsageKind? AudioUsage { get; set; }  // null: Alarm for Critical, else Notification
+    public string? Group { get; set; }                             // AndroidChannelGroup id
+    public bool RecreateOnChange { get; set; }                     // changed sound/vibration/lights/importance/usage -> new native channel <id>.<hash>
 }
 ```
+
+A `ChannelSound.Custom` channel whose `CustomSoundPath` is a real file is copied into Shiny's folder and served through
+Shiny's own content provider (`content://`) with read access granted to the system UI - no manifest change.
 
 ### iOS / Mac Catalyst
 
@@ -361,10 +519,21 @@ public class AppleNotification : Notification
     public string? FilterCriteria { get; set; }
     public double RelevanceScore { get; set; }
     public string? TargetContentIdentifier { get; set; }
-    public string? Subtitle { get; set; }
-    public UNNotificationAttachment[] Attachments { get; set; }
+    [JsonIgnore] public UNNotificationAttachment[]? Attachments { get; set; }   // not persisted
+    public UNNotificationInterruptionLevel? InterruptionLevel { get; set; }      // overrides the channel mapping - use *2 members
+    public float? CriticalSoundVolume { get; set; }                              // 0-1; critical + authorized only
+    public bool? HideThumbnail { get; set; }
+    public AppleClipRect? ThumbnailClippingRect { get; set; }                    // unit rect
 }
+
+public record AppleClipRect(double X, double Y, double Width, double Height);
 ```
+
+`Subtitle` moved to the base `Notification` (breaking for binaries; source compatible). Use
+`UNNotificationInterruptionLevel.Active2 / Passive2 / TimeSensitive2 / Critical2` - the original members carry the wrong
+native values. Default mapping from channel importance: Low = Passive, High = TimeSensitive, Critical = Critical, else
+Active (Critical channels were wrongly sent as Active before 7.5). `Notification.Sound` overrides the channel sound
+(critical variant when critical and authorized). Every category gets `CustomDismissAction` so dismissals reach `OnDismissed`.
 
 #### AppleChannel : Channel
 
@@ -408,6 +577,15 @@ public static class NotificationExtensions
 
     // Sender set and (ConversationTitle set or 2+ Recipients)
     public static bool IsGroupConversation(this Notification notification);
+
+    // ImageUri or ImageData set
+    public static bool HasImage(this Notification notification);
+
+    // Cancel several ids within a scope
+    public static Task Cancel(this INotificationManager notifications, IEnumerable<int> ids, CancelScope scope = CancelScope.All);
+
+    // Cancel every pending and/or delivered notification matching the predicate; returns the count cancelled
+    public static Task<int> Cancel(this INotificationManager notifications, Func<Notification, bool> predicate, CancelScope scope = CancelScope.All);
 }
 ```
 
@@ -629,10 +807,11 @@ await notificationManager.Send(new AndroidNotification
 await notificationManager.Send(new AppleNotification
 {
     Title = "Photo Shared",
-    Subtitle = "From Jane",
+    Subtitle = "From Jane",                 // base Notification property
     Message = "Jane shared a new photo with you",
     RelevanceScore = 0.8,
-    TargetContentIdentifier = "photo-123"
+    TargetContentIdentifier = "photo-123",
+    InterruptionLevel = UNNotificationInterruptionLevel.TimeSensitive2
 });
 #endif
 ```
@@ -654,6 +833,60 @@ await notificationManager.Cancel(CancelScope.Pending);
 
 // Cancel all notifications
 await notificationManager.Cancel(CancelScope.All);
+
+// What is on screen right now
+var delivered = await notificationManager.GetDeliveredNotifications();
+
+// One notification: off the tray but keep its repeat / stop the repeat but leave it showing
+await notificationManager.Cancel(notificationId, CancelScope.DisplayedOnly);
+await notificationManager.Cancel(notificationId, CancelScope.Pending);
+
+// By predicate
+await notificationManager.Cancel(n => n.Payload.TryGetValue("orderId", out var o) && o == "1234");
+```
+
+### 13. Monthly reminder for a year
+
+```csharp
+await notificationManager.Send(new Notification
+{
+    Title = "Rent",
+    Message = "Rent is due",
+    RepeatInterval = new IntervalTrigger
+    {
+        DayOfMonth = 1,
+        TimeOfDay = new TimeSpan(9, 0, 0),
+        EndAt = DateTimeOffset.Now.AddYears(1)
+    }
+});
+```
+
+### 14. Launch navigation, settings, access status
+
+```csharp
+if (notificationManager.LaunchResponse is { } launch && launch.Notification.Payload.TryGetValue("route", out var route))
+    await nav.GoTo(route);
+
+var status = await notificationManager.GetAccessStatus();
+if (status.State != AccessState.Available)
+    await notificationManager.OpenSettings();
+```
+
+### 15. Android progress + foreground service
+
+```csharp
+#if ANDROID
+await notificationManager.StartForeground(
+    new AndroidNotification { Id = 10, Title = "Syncing", Message = "Starting", Progress = new AndroidProgress(100, 0), OnlyAlertOnce = true },
+    Android.Content.PM.ForegroundService.TypeDataSync
+);
+for (var i = 1; i <= 100; i++)
+{
+    await DoWork(i);
+    await notificationManager.UpdateProgress(10, i);
+}
+notificationManager.StopForeground();
+#endif
 ```
 
 ### 12. Custom Sound Channel
