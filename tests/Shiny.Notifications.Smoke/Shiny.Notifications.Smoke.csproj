@@ -1,0 +1,27 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+    <!-- Sends real notifications through Shiny on Windows or Linux and checks them against the OS - see readme.md.
+         Needs a signed-in desktop session, so it is not part of Build.slnf or CI. -->
+    <PropertyGroup>
+        <OutputType>Exe</OutputType>
+        <TargetFramework Condition="'$(OS)' == 'Windows_NT'">$(BaseTargetFramework)-windows10.0.19041.0</TargetFramework>
+        <TargetFramework Condition="'$(OS)' != 'Windows_NT'">$(BaseTargetFramework)</TargetFramework>
+        <Nullable>enable</Nullable>
+        <ImplicitUsings>enable</ImplicitUsings>
+        <IsPackable>false</IsPackable>
+        <RootNamespace>Shiny.Notifications.Smoke</RootNamespace>
+    </PropertyGroup>
+
+    <ItemGroup>
+        <PackageReference Include="Microsoft.Extensions.Logging.Console" />
+    </ItemGroup>
+
+    <ItemGroup Condition="'$(OS)' == 'Windows_NT'">
+        <ProjectReference Include="..\..\src\Shiny.Notifications\Shiny.Notifications.csproj" />
+    </ItemGroup>
+
+    <ItemGroup Condition="'$(OS)' != 'Windows_NT'">
+        <ProjectReference Include="..\..\src\Shiny.Notifications.Linux\Shiny.Notifications.Linux.csproj" />
+    </ItemGroup>
+
+</Project>

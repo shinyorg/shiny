@@ -288,6 +288,13 @@ has the details; `tests/Shiny.DeviceTests/run.sh <ios|android|maccatalyst>` buil
   `CLLocationManager.StartMonitoring` fails with `kCLErrorRegionMonitoringFailure`, even with always granted. The
   geofence transition tests skip there (`Tests/Geofencing/RegionMonitoring.cs`); they need a real device.
 
+## Windows / Linux notification smoke test (`tests/Shiny.Notifications.Smoke`)
+
+Sends real notifications through `Shiny.Notifications` (Windows toasts) or `Shiny.Notifications.Linux` (freedesktop
+D-Bus) and checks them against the OS - on Windows against `ToastNotificationManager.History`. Needs a signed-in desktop
+session, so it is not in `Build.slnf` or CI. From this Mac, `tests/Shiny.Notifications.Smoke/run-vm.sh windows|linux`
+runs it in the Parallels VMs (the `windows-linux-vms` skill). Run it after changing either platform's notification code.
+
 ## Blog posts (only when explicitly requested)
 
 Do **not** write blog posts automatically as part of a fix/feature. Write them **only when the user asks**. When asked to blog a feature, produce **two** posts — first the docs-site version, then adapt it for the personal blog.

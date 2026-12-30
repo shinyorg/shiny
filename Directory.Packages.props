@@ -50,6 +50,7 @@
         <PackageVersion Include="Microsoft.Extensions.DependencyInjection" Version="$(MsftExtensionVersion)"/>
         <PackageVersion Include="Microsoft.Extensions.Http" Version="$(MsftExtensionVersion)"/>
         <PackageVersion Include="Microsoft.Extensions.Logging" Version="$(MsftExtensionVersion)"/>
+        <PackageVersion Include="Microsoft.Extensions.Logging.Console" Version="$(MsftExtensionVersion)"/>
         <PackageVersion Include="Microsoft.Extensions.Configuration" Version="$(MsftExtensionVersion)"/>
         <PackageVersion Include="Microsoft.Extensions.Configuration.Json" Version="$(MsftExtensionVersion)"/>
         <PackageVersion Include="Microsoft.Azure.NotificationHubs" Version="4.2.0"/>
