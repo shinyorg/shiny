@@ -177,9 +177,27 @@ public sealed class TargetDevice
         else if (this.IsIos)
             await Shell.RunCheckedAsync("xcrun", ["devicectl", "device", "process", "launch", "--device", this.Id!, AppId], ct);
         else if (this.IsAndroid)
-            await Shell.RunCheckedAsync(Shell.Adb, ["-s", this.Id!, "shell", "monkey", "-p", AppId, "-c", "android.intent.category.LAUNCHER", "1"], ct);
+            await this.LaunchAndroidAsync(ct);
         else
             await Shell.RunCheckedAsync("open", ["-b", AppId], ct);
+    }
+
+
+    // monkey aborts on newer emulator images ("SYS_KEYS has no physical keys", exit 251), so resolve the launcher
+    // activity and start it by component
+    async Task LaunchAndroidAsync(CancellationToken ct)
+    {
+        var resolved = await Shell.RunCheckedAsync(
+            Shell.Adb,
+            ["-s", this.Id!, "shell", "cmd", "package", "resolve-activity", "--brief", "-c", "android.intent.category.LAUNCHER", AppId],
+            ct
+        );
+        var component = resolved
+            .Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .LastOrDefault(x => x.StartsWith(AppId + "/", StringComparison.Ordinal))
+            ?? throw new InvalidOperationException($"No launcher activity for {AppId}: {resolved}");
+
+        await Shell.RunCheckedAsync(Shell.Adb, ["-s", this.Id!, "shell", "am", "start", "-n", component], ct);
     }
 
 

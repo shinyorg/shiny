@@ -30,11 +30,9 @@ public class NotificationManager(
     const string LastAccessStateKey = "Shiny.Notifications.LastAccessState";
 
     // iOS keeps at most 64 pending requests per app and drops the rest
-    const int MaxPendingRequests = 64;
 
     // a response this soon after the app first became active (and before it ever went to the background) is the tap
     // that launched it - depending on the iOS version and scene setup it arrives just before or just after activation
-    static readonly TimeSpan LaunchWindow = TimeSpan.FromSeconds(5);
 
     // UNNotificationPresentationOptions.Alert (banner + list) is obsolete, but a configuration may still carry it
     const UNNotificationPresentationOptions LegacyAlert = (UNNotificationPresentationOptions)(1 << 2);
@@ -217,13 +215,13 @@ public class NotificationManager(
             .ConfigureAwait(false);
 
         var list = requests
-            .Where(x => !IsOccurrence(x.Identifier))
+            .Where(x => !AppleNotificationRules.IsOccurrence(x.Identifier))
             .Select(x => (Notification)x.FromNative(this.serializer.Value))
             .ToList();
 
         // occurrences scheduled one by one show as the one notification they belong to
         var repeating = requests
-            .Where(x => IsOccurrence(x.Identifier))
+            .Where(x => AppleNotificationRules.IsOccurrence(x.Identifier))
             .OrderBy(x => x.Identifier, StringComparer.Ordinal)
             .Select(x => (Notification)x.FromNative(this.serializer.Value))
             .GroupBy(x => x.Id)
@@ -293,7 +291,7 @@ public class NotificationManager(
             this.ForgetRepeat(apple.Identifier);
 
             var now = DateTimeOffset.UtcNow;
-            if (apple.RepeatInterval != null && IsScheduledByOccurrence(apple.RepeatInterval, now))
+            if (apple.RepeatInterval != null && AppleNotificationRules.IsScheduledByOccurrence(apple.RepeatInterval, now))
             {
                 await this.SendByOccurrence(apple, channel, now).ConfigureAwait(false);
             }
@@ -467,15 +465,9 @@ public class NotificationManager(
         var presentation = notification.GetProposedPresentation(NotificationPresentation.Default);
 
         // without a banner it goes quietly to the notification list
-        var level = apple?.InterruptionLevel ?? (presentation.HasFlag(NotificationPresentation.Banner)
-            ? channel.Importance switch
-            {
-                ChannelImportance.Low => UNNotificationInterruptionLevel.Passive2,
-                ChannelImportance.High => UNNotificationInterruptionLevel.TimeSensitive2,
-                ChannelImportance.Critical => UNNotificationInterruptionLevel.Critical2,
-                _ => UNNotificationInterruptionLevel.Active2
-            }
-            : UNNotificationInterruptionLevel.Passive2);
+        // through AppleInterruptionLevel's raw values - the binding's original enum members carry the wrong ones
+        var level = apple?.InterruptionLevel ??
+            (UNNotificationInterruptionLevel)(long)AppleNotificationRules.GetInterruptionLevel(channel.Importance, presentation);
 
         native.InterruptionLevel = level;
         native.CategoryIdentifier = channel.Identifier;
@@ -720,12 +712,7 @@ public class NotificationManager(
 
 
     bool IsLaunching()
-    {
-        if (this.wasBackgrounded)
-            return false;
-
-        return this.firstActiveAt == null || DateTimeOffset.UtcNow - this.firstActiveAt.Value < LaunchWindow;
-    }
+        => AppleNotificationRules.IsLaunchResponse(this.wasBackgrounded, this.firstActiveAt, DateTimeOffset.UtcNow);
 
 
     async void OnBecameActive()
@@ -757,7 +744,7 @@ public class NotificationManager(
         var previous = settings.Get(LastAccessStateKey, -1);
         settings.Set(LastAccessStateKey, (int)current);
 
-        if (known && previous != (int)current)
+        if (AppleNotificationRules.ShouldRaiseAccessChanged(known, previous, (int)current))
         {
             await this.delegates
                 .Value
@@ -923,24 +910,24 @@ public class NotificationManager(
         var now = DateTimeOffset.UtcNow;
         var channel = channelManager.Get(notification.Channel ?? Channel.Default.Identifier) ?? Channel.Default;
         var mine = pending
-            .Where(x => IsOccurrence(x.Identifier) && ApplePlatformExtensions.IsFor(x.Identifier, notification.Id))
+            .Where(x => AppleNotificationRules.IsOccurrence(x.Identifier) && ApplePlatformExtensions.IsFor(x.Identifier, notification.Id))
             .ToList();
 
-        if (!IsScheduledByOccurrence(trigger, now))
+        if (!AppleNotificationRules.IsScheduledByOccurrence(trigger, now))
         {
             // a calendar repeat past its StartAt - from here the OS repeats it
             await this.SendNatively(notification, channel, mine).ConfigureAwait(false);
             return;
         }
 
-        var last = mine.Select(x => ApplePlatformExtensions.GetOccurrenceTime(x.Identifier)).Max();
-        var after = last != null && last > now ? last.Value : now;
-        var needed = this.MaxOccurrences - mine.Count;
-        IReadOnlyList<DateTimeOffset> occurrences = needed > 0
-            ? trigger.GetOccurrences(after, needed)
-            : [];
+        var scheduled = mine
+            .Select(x => AppleNotificationRules.GetOccurrenceTime(x.Identifier))
+            .OfType<DateTimeOffset>()
+            .ToList();
+        var plan = AppleNotificationRules.PlanTopUp(trigger, scheduled, now, this.MaxOccurrences);
+        var occurrences = plan.Add;
 
-        if (mine.Count == 0 && occurrences.Count == 0)
+        if (plan.Finished)
         {
             logger.LogDebug("Notification {NotificationId} has no occurrence left - it is finished", notification.Id);
             this.ForgetRepeat(notification.Identifier);
@@ -972,8 +959,7 @@ public class NotificationManager(
     async Task ScheduleOccurrences(AppleNotification notification, Channel channel, IReadOnlyList<DateTimeOffset> occurrences, UNNotificationRequest[] pending)
     {
         var mine = pending.Count(x => ApplePlatformExtensions.IsFor(x.Identifier, notification.Id));
-        var room = MaxPendingRequests - pending.Length;
-        var count = Math.Min(occurrences.Count, Math.Max(room, mine == 0 ? 1 : 0));
+        var count = AppleNotificationRules.GetScheduleCount(occurrences.Count, pending.Length, mine);
         if (count < occurrences.Count)
         {
             logger.LogWarning(
@@ -981,7 +967,7 @@ public class NotificationManager(
                 notification.Id,
                 count,
                 occurrences.Count,
-                MaxPendingRequests
+                AppleNotificationRules.MaxPendingRequests
             );
         }
         if (count == 0)
@@ -1054,7 +1040,7 @@ public class NotificationManager(
         var ids = pending
             .Select(x => x.Identifier)
             .Where(x => ApplePlatformExtensions.IsFor(x, id))
-            .Where(x => !occurrencesOnly || IsOccurrence(x))
+            .Where(x => !occurrencesOnly || AppleNotificationRules.IsOccurrence(x))
             .Append(id.ToString())
             .Distinct()
             .ToArray();
@@ -1069,7 +1055,7 @@ public class NotificationManager(
         var ids = delivered
             .Select(x => x.Request.Identifier)
             .Where(x => ApplePlatformExtensions.IsFor(x, id))
-            .Where(x => !occurrencesOnly || IsOccurrence(x));
+            .Where(x => !occurrencesOnly || AppleNotificationRules.IsOccurrence(x));
 
         // a notification sent again replaces its own delivered one when it is delivered - only stray occurrences go
         if (!occurrencesOnly)
@@ -1100,18 +1086,6 @@ public class NotificationManager(
         }
         return info;
     }
-
-
-    /// <summary>
-    /// A repeat the OS can't repeat itself - it has an EndAt, an anchored interval, or a StartAt still ahead - is
-    /// scheduled one occurrence at a time
-    /// </summary>
-    static bool IsScheduledByOccurrence(IntervalTrigger trigger, DateTimeOffset now)
-        => !trigger.IsOpenEnded || (trigger.StartAt != null && trigger.StartAt > now);
-
-
-    static bool IsOccurrence(string identifier)
-        => identifier.IndexOf(ApplePlatformExtensions.OccurrenceSeparator) >= 0;
 
 
     static AccessState ToAccessState(UNAuthorizationStatus status) => status switch

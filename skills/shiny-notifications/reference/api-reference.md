@@ -149,7 +149,7 @@ public class Notification : IRepositoryEntity
     public bool Silent { get; set; }                               // List | Badge: no sound/vibration/banner
     public string? Sound { get; set; }                             // per-notification sound; IGNORED on Android (channel owns sound)
     public NotificationPresentation? Presentation { get; set; }    // proposal passed to OnPresenting; wins over Silent
-    public TimeSpan? ExpiresAfter { get; set; }                    // removed from the list after this (best effort on Apple)
+    public TimeSpan? ExpiresAfter { get; set; }                    // removed from the list after this (best effort on Apple; Linux closes it itself - GNOME ignores expire_timeout)
     public int? BadgeCount { get; set; }                           // App icon badge (0 to clear)
     public string? Thread { get; set; }                            // iOS: Thread, Android: Group (+ automatic group summary)
 

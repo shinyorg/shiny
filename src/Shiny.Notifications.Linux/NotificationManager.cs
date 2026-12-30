@@ -347,8 +347,14 @@ public class NotificationManager(
                 }
             ).ConfigureAwait(false);
 
-            this.displayed[nativeId] = new DisplayedNotification(notification, DateTimeOffset.UtcNow);
+            var entry = new DisplayedNotification(notification, DateTimeOffset.UtcNow);
+            this.displayed[nativeId] = entry;
             logger.LogDebug("Sent notification {ShinyId} as freedesktop id {NativeId}", notification.Id, nativeId);
+
+            var expiry = GetExpiryDelay(notification);
+            if (expiry != null)
+                _ = this.ExpireAsync(nativeId, entry, expiry.Value);
+
             return true;
         }
         catch (Exception ex)
@@ -384,6 +390,41 @@ public class NotificationManager(
 
         var ms = notification.ExpiresAfter.Value.TotalMilliseconds;
         return ms >= Int32.MaxValue ? Int32.MaxValue : Math.Max(1, (int)ms);
+    }
+
+
+    /// <summary>
+    /// How long after it is shown Shiny closes a notification with <see cref="Notification.ExpiresAfter"/> itself.
+    /// expire_timeout is only a hint - GNOME Shell ignores it and keeps the notification in its list - so Shiny does
+    /// not rely on the daemon to expire it. Null when it has no expiry or one past what a timer can wait.
+    /// </summary>
+    internal static TimeSpan? GetExpiryDelay(Notification notification)
+    {
+        if (notification.ExpiresAfter is not { } after)
+            return null;
+
+        if (after <= TimeSpan.Zero)
+            return TimeSpan.Zero;
+
+        return after > MaxTimerDelay ? null : after;
+    }
+
+
+    // Task.Delay's limit (uint.MaxValue - 1 ms, ~49.7 days)
+    static readonly TimeSpan MaxTimerDelay = TimeSpan.FromMilliseconds(UInt32.MaxValue - 1);
+
+
+    async Task ExpireAsync(uint nativeId, DisplayedNotification entry, TimeSpan delay)
+    {
+        await Task.Delay(delay).ConfigureAwait(false);
+
+        // only the notification this timer was started for - not one sent again since under the same freedesktop id
+        var item = new KeyValuePair<uint, DisplayedNotification>(nativeId, entry);
+        if (((ICollection<KeyValuePair<uint, DisplayedNotification>>)this.displayed).Remove(item))
+        {
+            logger.LogDebug("Notification {Id} expired", entry.Notification.Id);
+            await this.CloseNativeAsync(nativeId).ConfigureAwait(false);
+        }
     }
 
 

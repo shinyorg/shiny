@@ -17,8 +17,9 @@ public static class DeliveredNotifications
             .GetDeliveredNotificationsAsync()
             .ConfigureAwait(false);
 
+        // a repeat Shiny schedules one occurrence at a time is delivered as "<id>#<occurrence>"
         return delivered
-            .Select(x => Int32.TryParse(x.Request.Identifier, out var id) ? new Delivered(id, null) : null)
+            .Select(x => Int32.TryParse(x.Request.Identifier.Split('#')[0], out var id) ? new Delivered(id, null) : null)
             .OfType<Delivered>()
             .ToList();
 #elif ANDROID

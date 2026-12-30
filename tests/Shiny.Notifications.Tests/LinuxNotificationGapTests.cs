@@ -184,4 +184,25 @@ public class LinuxNotificationGapTests
         Assert.Null(manager.LaunchResponse);
         Assert.False(await manager.OpenSettings());
     }
+
+
+    // GNOME Shell ignores expire_timeout, so Shiny closes an expiring notification itself
+    [Fact]
+    public void ExpiryDelay_NoExpiry_IsNull()
+        => Assert.Null(NotificationManager.GetExpiryDelay(new Notification { Message = "m" }));
+
+
+    [Fact]
+    public void ExpiryDelay_IsExpiresAfter()
+        => Assert.Equal(TimeSpan.FromSeconds(30), NotificationManager.GetExpiryDelay(new Notification { Message = "m", ExpiresAfter = TimeSpan.FromSeconds(30) }));
+
+
+    [Fact]
+    public void ExpiryDelay_ZeroOrNegative_ClosesAtOnce()
+        => Assert.Equal(TimeSpan.Zero, NotificationManager.GetExpiryDelay(new Notification { Message = "m", ExpiresAfter = TimeSpan.FromSeconds(-1) }));
+
+
+    [Fact]
+    public void ExpiryDelay_PastTheTimerLimit_IsNull()
+        => Assert.Null(NotificationManager.GetExpiryDelay(new Notification { Message = "m", ExpiresAfter = TimeSpan.FromDays(60) }));
 }

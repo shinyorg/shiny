@@ -436,8 +436,7 @@ public class NotificationManager(
 
 
     // Windows cannot show a toast in the banner alone, so it is only hidden when neither the banner nor the list is wanted
-    static bool IsHidden(NotificationPresentation presentation)
-        => (presentation & (NotificationPresentation.Banner | NotificationPresentation.List)) == 0;
+    static bool IsHidden(NotificationPresentation presentation) => WindowsToastXml.IsHidden(presentation);
 
 
     static byte[]? LoadResource(string name)
@@ -683,89 +682,6 @@ public class NotificationManager(
 
 
     protected virtual string BuildToastXml(Notification notification, Channel channel)
-    {
-        var sb = new StringBuilder();
-        sb.Append("<toast");
-
-        var scenario = channel.Importance switch
-        {
-            ChannelImportance.Critical => "urgent",
-            ChannelImportance.High => "reminder",
-            _ => null
-        };
-        if (scenario != null)
-            sb.Append($" scenario=\"{scenario}\"");
-
-        if (notification.Payload?.Any() ?? false)
-        {
-            var launchArgs = string.Join("&amp;", notification.Payload.Select(kv => $"{Escape(kv.Key)}={Escape(kv.Value)}"));
-            sb.Append($" launch=\"{launchArgs}\"");
-        }
-        sb.Append('>');
-
-        sb.Append("<visual><binding template=\"ToastGeneric\">");
-        if (!notification.Title.IsEmpty())
-            sb.Append($"<text>{Escape(notification.Title!)}</text>");
-        if (!notification.Subtitle.IsEmpty())
-            sb.Append($"<text>{Escape(notification.Subtitle!)}</text>");
-        if (!notification.Message.IsEmpty())
-            sb.Append($"<text>{Escape(notification.Message!)}</text>");
-
         // looked up by id whatever the source - ImageData isn't persisted, so a repeating top-up only has the file
-        var image = NotificationImages.Find(this.ImageDirectory, notification.Id.ToString());
-        if (image != null)
-            sb.Append($"<image placement=\"hero\" src=\"{Escape(new Uri(image).AbsoluteUri)}\" />");
-        sb.Append("</binding></visual>");
-
-        if (channel.Actions.Any())
-        {
-            sb.Append("<actions>");
-            foreach (var action in channel.Actions)
-            {
-                var icon = action.Icon.IsEmpty() ? String.Empty : $" imageUri=\"{Escape(action.Icon!)}\"";
-                switch (action.ActionType)
-                {
-                    case ChannelActionType.TextReply:
-                        var placeholder = action.TextInputPlaceholder.IsEmpty() ? action.Title : action.TextInputPlaceholder!;
-                        sb.Append($"<input id=\"{Escape(action.Identifier)}\" type=\"text\" placeHolderContent=\"{Escape(placeholder)}\" />");
-                        sb.Append($"<action content=\"{Escape(action.Title)}\" arguments=\"action={Escape(action.Identifier)}\" hint-inputId=\"{Escape(action.Identifier)}\"{icon} />");
-                        break;
-
-                    default:
-                        sb.Append($"<action content=\"{Escape(action.Title)}\" arguments=\"action={Escape(action.Identifier)}\"{icon} />");
-                        break;
-                }
-            }
-            sb.Append("</actions>");
-        }
-
-        if (!notification.Sound.IsEmpty())
-        {
-            // the notification's own sound wins over the channel's
-            sb.Append($"<audio src=\"{Escape(notification.Sound!)}\" />");
-        }
-        else
-        {
-            switch (channel.Sound)
-            {
-                case ChannelSound.None:
-                    sb.Append("<audio silent=\"true\" />");
-                    break;
-
-                case ChannelSound.High:
-                    sb.Append("<audio src=\"ms-winsoundevent:Notification.Looping.Alarm\" loop=\"true\" />");
-                    break;
-
-                case ChannelSound.Custom when !channel.CustomSoundPath.IsEmpty():
-                    sb.Append($"<audio src=\"{Escape(channel.CustomSoundPath!)}\" />");
-                    break;
-            }
-        }
-
-        sb.Append("</toast>");
-        return sb.ToString();
-    }
-
-
-    static string Escape(string value) => System.Security.SecurityElement.Escape(value) ?? value;
+        => WindowsToastXml.Build(notification, channel, NotificationImages.Find(this.ImageDirectory, notification.Id.ToString()));
 }

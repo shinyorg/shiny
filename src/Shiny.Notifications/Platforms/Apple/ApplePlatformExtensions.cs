@@ -17,7 +17,7 @@ public static class ApplePlatformExtensions
     internal const string ReservedPrefix = "shiny.";
 
     // an occurrence scheduled on its own (a repeat the OS can't repeat) is "<id>#<unix seconds of the occurrence>"
-    internal const char OccurrenceSeparator = '#';
+    internal const char OccurrenceSeparator = AppleNotificationRules.OccurrenceSeparator;
 
 
     public static AppleNotification FromNative(this UNNotificationRequest native)
@@ -136,48 +136,15 @@ public static class ApplePlatformExtensions
     }
 
 
-    /// <summary>
-    /// The notification id of a request identifier - "&lt;id&gt;", or "&lt;id&gt;#&lt;occurrence&gt;" for an occurrence
-    /// scheduled on its own. False for a request Shiny didn't name (id is then 0).
-    /// </summary>
+    // the identifier format lives in AppleNotificationRules (shared with the other Apple head and unit tested)
     internal static bool TryParseIdentifier(string? identifier, out int id, out long? occurrence)
-    {
-        id = 0;
-        occurrence = null;
-        if (identifier.IsEmpty())
-            return false;
+        => AppleNotificationRules.TryParseIdentifier(identifier, out id, out occurrence);
 
-        var index = identifier!.IndexOf(OccurrenceSeparator);
-        if (index < 0)
-            return Int32.TryParse(identifier, out id);
+    internal static bool IsFor(string? identifier, int id) => AppleNotificationRules.IsFor(identifier, id);
 
-        if (!Int32.TryParse(identifier.AsSpan(0, index), out id))
-            return false;
+    internal static string GetOccurrenceIdentifier(int id, DateTimeOffset at) => AppleNotificationRules.GetOccurrenceIdentifier(id, at);
 
-        if (Int64.TryParse(identifier.AsSpan(index + 1), out var o))
-            occurrence = o;
-
-        return true;
-    }
-
-
-    /// <summary>
-    /// True when <paramref name="identifier"/> is notification <paramref name="id"/> or one of its occurrences
-    /// </summary>
-    internal static bool IsFor(string? identifier, int id)
-        => TryParseIdentifier(identifier, out var parsed, out _) && parsed == id;
-
-
-    internal static string GetOccurrenceIdentifier(int id, DateTimeOffset at)
-        => $"{id}{OccurrenceSeparator}{at.ToUnixTimeSeconds()}";
-
-
-    internal static DateTimeOffset? GetOccurrenceTime(string identifier)
-    {
-        TryParseIdentifier(identifier, out _, out var occurrence);
-        return occurrence == null ? null : DateTimeOffset.FromUnixTimeSeconds(occurrence.Value);
-    }
-
+    internal static DateTimeOffset? GetOccurrenceTime(string identifier) => AppleNotificationRules.GetOccurrenceTime(identifier);
 
     internal static AppleNotification? TryGetStored(UNNotificationRequest native, ISerializer? serializer)
     {

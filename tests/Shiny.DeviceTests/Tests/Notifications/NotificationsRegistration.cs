@@ -18,6 +18,7 @@ public static class NotificationsRegistration
 #endif
         services.AddNotifications<TestNotificationDelegate>();
         services.AddDeviceTestSuite<NotificationTests>();
+        services.AddDeviceTestSuite<NotificationFeatureTests>();
         return services;
     }
 }

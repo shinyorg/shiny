@@ -610,10 +610,10 @@ public class AndroidNotificationManager
     {
         // the channel owns the sound, so a silent notification is the only per-notification control - and with no
         // sound there is no heads-up either
-        if (!presentation.HasFlag(NotificationPresentation.Sound) || !presentation.HasFlag(NotificationPresentation.Banner))
+        if (AndroidNotificationRules.IsSilent(presentation))
             builder.SetSilent(true);
 
-        if (!presentation.HasFlag(NotificationPresentation.Badge))
+        if (!AndroidNotificationRules.ShowsBadge(presentation))
             builder.SetBadgeIconType(NotificationCompat.BadgeIconNone);
 
         if (!notification.Sound.IsEmpty() && LogOnce(ref soundOverrideLogged))
@@ -632,12 +632,13 @@ public class AndroidNotificationManager
         // the image is stored by id when the notification is sent - ImageData isn't persisted, so the file is the only
         // copy and is looked up whatever ImageUri says
         var image = notification.Sender != null ? null : this.LoadImage(notification);
-        if (notification.Sender != null)
+        var choice = AndroidNotificationRules.GetStyle(notification.Sender != null, image != null, hasInbox, notification.UseBigTextStyle);
+        if (choice == AndroidStyleChoice.Conversation)
         {
             this.ApplyConversation(builder, notification);
             this.LogIgnoredStyle(notification, notification.HasImage(), hasInbox, notification.UseBigTextStyle, "a conversation (Sender)");
         }
-        else if (image != null)
+        else if (choice == AndroidStyleChoice.BigPicture)
         {
             var style = new NotificationCompat.BigPictureStyle();
             style.BigPicture(image);
@@ -647,7 +648,7 @@ public class AndroidNotificationManager
             builder.SetContentText(notification.Message);
             this.LogIgnoredStyle(notification, false, hasInbox, notification.UseBigTextStyle, "the image");
         }
-        else if (hasInbox)
+        else if (choice == AndroidStyleChoice.Inbox)
         {
             var style = new NotificationCompat.InboxStyle();
             foreach (var line in notification.InboxLines!)
@@ -657,7 +658,7 @@ public class AndroidNotificationManager
             builder.SetContentText(notification.Message);
             this.LogIgnoredStyle(notification, false, false, notification.UseBigTextStyle, "InboxLines");
         }
-        else if (notification.UseBigTextStyle)
+        else if (choice == AndroidStyleChoice.BigText)
         {
             builder.SetStyle(new NotificationCompat.BigTextStyle().BigText(notification.Message));
             builder.SetContentText(notification.Message);
@@ -993,54 +994,46 @@ public class AndroidNotificationManager
         // Without it the exact calls throw a SecurityException - which previously meant the scheduled notification
         // silently never fired - so exact modes fall back to Auto, which sets an inexact alarm that still delivers
         var canExact = !OperatingSystem.IsAndroidVersionAtLeast(31) || this.Alarms.CanScheduleExactAlarms();
-        if (!canExact && mode is AndroidAlarmMode.Exact or AndroidAlarmMode.ExactAllowWhileIdle or AndroidAlarmMode.AlarmClock)
+        var request = ToRequest(mode);
+        if (AndroidNotificationRules.IsExactFallback(request, canExact))
         {
             this.logger.LogWarning(
-                "Notification {NotificationId} asks for a {AlarmMode} alarm, but exact alarm access is not granted - scheduling it as Auto",
+                "Notification {NotificationId} asks for a {AlarmMode} alarm, but exact alarm access is not granted - scheduling it as an inexact alarm",
                 notification.Id,
                 mode
             );
-            mode = AndroidAlarmMode.Auto;
+        }
+        else if (request == AlarmModeRequest.Auto && !canExact)
+        {
+            this.logger.LogWarning(
+                "Exact alarm permission is not granted - notification {NotificationId} will be scheduled as an inexact alarm and may be delayed.  Request AccessRequestFlags.TimeSensitivity to prompt the user for exact alarm access.",
+                notification.Id
+            );
         }
 
         try
         {
-            switch (mode)
+            switch (AndroidNotificationRules.GetAlarmCall(request, canExact))
             {
-                case AndroidAlarmMode.Inexact:
+                case AlarmCall.Set:
                     this.Alarms.Set(type, androidTriggerTime, pendingIntent);
                     break;
 
-                case AndroidAlarmMode.InexactAllowWhileIdle:
-                    this.Alarms.SetAndAllowWhileIdle(type, androidTriggerTime, pendingIntent);
-                    break;
-
-                case AndroidAlarmMode.Exact:
+                case AlarmCall.SetExact:
                     this.Alarms.SetExact(type, androidTriggerTime, pendingIntent);
                     break;
 
-                case AndroidAlarmMode.ExactAllowWhileIdle:
+                case AlarmCall.SetExactAndAllowWhileIdle:
                     this.Alarms.SetExactAndAllowWhileIdle(type, androidTriggerTime, pendingIntent);
                     break;
 
-                case AndroidAlarmMode.AlarmClock:
+                case AlarmCall.SetAlarmClock:
                     var info = new AlarmManager.AlarmClockInfo(androidTriggerTime, this.GetAlarmClockShowIntent(notification));
                     this.Alarms.SetAlarmClock(info, pendingIntent);
                     break;
 
                 default:
-                    if (canExact)
-                    {
-                        this.Alarms.SetExactAndAllowWhileIdle(type, androidTriggerTime, pendingIntent);
-                    }
-                    else
-                    {
-                        this.logger.LogWarning(
-                            "Exact alarm permission is not granted - notification {NotificationId} will be scheduled as an inexact alarm and may be delayed.  Request AccessRequestFlags.TimeSensitivity to prompt the user for exact alarm access.",
-                            notification.Id
-                        );
-                        this.Alarms.SetAndAllowWhileIdle(type, androidTriggerTime, pendingIntent);
-                    }
+                    this.Alarms.SetAndAllowWhileIdle(type, androidTriggerTime, pendingIntent);
                     break;
             }
         }
@@ -1051,6 +1044,17 @@ public class AndroidNotificationManager
             this.Alarms.SetAndAllowWhileIdle(type, androidTriggerTime, pendingIntent);
         }
     }
+
+
+    static AlarmModeRequest ToRequest(AndroidAlarmMode mode) => mode switch
+    {
+        AndroidAlarmMode.Inexact => AlarmModeRequest.Inexact,
+        AndroidAlarmMode.InexactAllowWhileIdle => AlarmModeRequest.InexactAllowWhileIdle,
+        AndroidAlarmMode.Exact => AlarmModeRequest.Exact,
+        AndroidAlarmMode.ExactAllowWhileIdle => AlarmModeRequest.ExactAllowWhileIdle,
+        AndroidAlarmMode.AlarmClock => AlarmModeRequest.AlarmClock,
+        _ => AlarmModeRequest.Auto
+    };
 
 
     public void CancelAlarm(Notification notification)
