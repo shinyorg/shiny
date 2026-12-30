@@ -34,14 +34,19 @@ jobs:
   build:
     # macOS so the multi-target src libs (net11.0-ios, net11.0-android, …) can
     # resolve their workload packs during project-graph restore. Linux runners
-    # fail with NETSDK1178 on Microsoft.iOS.Sdk.net11.0_27.x packs.
-    runs-on: macos-latest
+    # fail with NETSDK1178 on Microsoft.iOS.Sdk.net11.0_27.x packs. The self-hosted
+    # Mac (as ci.yml / release.yml use): this only runs on pushes to main and by hand,
+    # never for a pull request, so no fork code reaches that machine.
+    runs-on: self-hosted
     steps:
       - name: Checkout
         uses: actions/checkout@v7
 
+      # into the runner's tool cache, not the machine owner's ~/.dotnet - as ci.yml does
       - name: Setup .NET
         uses: actions/setup-dotnet@v6
+        env:
+          DOTNET_INSTALL_DIR: ${{ format('{0}/dotnet', runner.tool_cache) }}
         with:
           dotnet-version: '11.0.x'
 

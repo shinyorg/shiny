@@ -22,11 +22,11 @@ jobs:
     # (native/ShinyLiveActivities) through Xcode, which only exists here.
     # Directory.Build.props only adds $(WindowsTarget) on Windows hosts, so the Build step passes
     # EnableWindowsTargeting=true - drop it and every package silently loses its net11.0-windows lib.
-    # Pushes and manual runs go to the self-hosted Mac runner (GitHub's macOS arm64 capacity kept cancelling jobs
-    # unacquired). Pull requests stay on GitHub's xcode-27 image: this repo is public, and a fork's PR must never run
-    # on the self-hosted machine. xcode-27 (a preview image): macos-latest still defaults to Xcode 26, while the
-    # workloads ship the 27.x iOS/macOS packs and the native Swift shims are written against the Xcode 27 SDKs.
-    runs-on: ${{ github.event_name == 'pull_request' && 'xcode-27' || 'self-hosted' }}
+    # Everything runs on the self-hosted Mac runner (far faster, and GitHub's macOS arm64 capacity kept cancelling jobs
+    # unacquired) except a pull request from a fork: this repo is public, and a fork's code must never run on the
+    # self-hosted machine. Those stay on GitHub's xcode-27 image (a preview image: macos-latest still defaults to
+    # Xcode 26, while the workloads ship the 27.x iOS/macOS packs and the native Swift shims need the Xcode 27 SDKs).
+    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'xcode-27' || 'self-hosted' }}
 
     steps:
     - name: Checkout
