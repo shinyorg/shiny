@@ -65,6 +65,10 @@ jobs:
           cp publish/wwwroot/index.html publish/wwwroot/404.html
           touch publish/wwwroot/.nojekyll
 
+      # upload-pages-artifact packs with gtar on macOS - GitHub's images have it, the self-hosted Mac may not
+      - name: Install GNU tar
+        run: command -v gtar || brew install gnu-tar
+
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v5
         with:
