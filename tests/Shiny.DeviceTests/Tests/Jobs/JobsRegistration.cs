@@ -18,6 +18,9 @@ public static class JobsRegistration
             .WithBatteryNotLow()
         );
         services.AddDeviceTestSuite<JobTests>();
+
+        services.AddSingleton<UserInitiatedRunLog>();
+        services.AddDeviceTestSuite<UserInitiatedJobTests>();
         return services;
     }
 }

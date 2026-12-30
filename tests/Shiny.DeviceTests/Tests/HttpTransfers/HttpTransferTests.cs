@@ -59,6 +59,25 @@ public class HttpTransferTests(
         });
 
 
+        // UserInitiated hands the transfer to a Shiny.Jobs user-initiated job (iOS 26 BGContinuedProcessingTask, Android
+        // 14 JobScheduler). Wherever the OS doesn't take it - no Info.plist entry, the iOS simulator reporting continued
+        // processing unavailable - it must still complete as a regular transfer, not hang or stay claimed
+        this.Test("Download_UserInitiated_Completes", async ctx =>
+        {
+            const int size = 256 * 1024;
+            var request = this.Download(ctx, $"files/download/{size}");
+            request.UserInitiated = true;
+
+            using var watcher = new TransferWatcher(manager, request.Identifier);
+            await manager.Queue(request);
+
+            var result = await watcher.WaitForTerminalAsync(ctx);
+            Assert.Equal(HttpTransferState.Completed, result.Status);
+            await AssertDownloadedPattern(request.LocalFilePath, size);
+            Assert.DoesNotContain(await manager.GetTransfers(), x => x.Identifier == request.Identifier);
+        });
+
+
         this.Test("Download_ReportsProgress", async ctx =>
         {
             const int size = 768 * 1024;

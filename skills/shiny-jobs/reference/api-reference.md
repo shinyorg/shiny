@@ -70,7 +70,7 @@ public interface IJobManager
 
     /// <summary>
     /// True when user-initiated jobs run under OS supervision with system progress UI - iOS 26+ (with
-    /// com.shiny.userjob.* in BGTaskSchedulerPermittedIdentifiers) and Android 14+. Default interface member (false).
+    /// <bundle id>.userjob.* in BGTaskSchedulerPermittedIdentifiers) and Android 14+. Default interface member (false).
     /// </summary>
     bool IsUserInitiatedSupported => false;
 
@@ -112,10 +112,17 @@ public interface IUserInitiatedJobContext
     /// expiration while ReportProgress moved completed forward within the last 10 s - an expiry with no recent
     /// progress is treated as the system's). Default interface member - false. Check it when the token fires.
     bool IsStoppedByUser => false;
+
+    /// true when the OS runs this job with its own progress UI (iOS 26+ BGContinuedProcessingTask, Android 14+ JobScheduler
+    /// user-initiated job); false for every in-process run - older iOS, Mac Catalyst, tvOS, missing Info.plist entry,
+    /// iOS reporting continued processing unavailable (simulator, Background App Refresh off), Android 13 and lower
+    /// (foreground service), other platforms. Per run - IJobManager.IsUserInitiatedSupported is per platform.
+    /// Default interface member - false.
+    bool IsSystemSupervised => false;
 }
 
 public record UserInitiatedJobRequest(
-    string Identifier,              // letters, digits, '.', '-', '_' (max 200); iOS submits com.shiny.userjob.<Identifier>
+    string Identifier,              // letters, digits, '.', '-', '_' (max 200); iOS submits <bundle id>.userjob.<Identifier>
     string Title,                   // system progress UI headline
     string? Subtitle = null,
     bool RequiresNetwork = false,   // Android network constraint; informational on iOS
@@ -474,7 +481,7 @@ var result = await jobManager.RunJob(typeof(MyJob));
 ### User-Initiated Jobs
 
 - `RunUserInitiated` throws `InvalidOperationException` "must be started while the app is in the foreground" - iOS 26 / Android 14 only accept the request from a visible app. Start it from a UI action.
-- `IsUserInitiatedSupported` is `false` on iOS 26: `com.shiny.userjob.*` is missing from `BGTaskSchedulerPermittedIdentifiers` (debug log says so). The job still runs, in process, inside `BeginBackgroundTask`.
+- `IsUserInitiatedSupported` is `false` on iOS 26: `<bundle id>.userjob.*` is missing from `BGTaskSchedulerPermittedIdentifiers` or only the 7.4.0 `com.shiny.userjob.*` entry is there - each `RunUserInitiated` logs a warning naming the entry to add. The job still runs, in process, inside `BeginBackgroundTask`.
 - iOS expires a continued processing task that stops reporting progress - call `ReportProgress` regularly.
 - Android notification missing: grant `POST_NOTIFICATIONS` (Android 13+). The job still runs and shows in Task Manager.
 - Android: a user-initiated job left behind by a process that died is finished at once - nothing awaits it; start it again from the app.

@@ -22,6 +22,7 @@ public class UserInitiatedTransferTests
         public List<(long Completed, long Total)> Progress { get; } = new();
         public List<(string Title, string? Subtitle)> Text { get; } = new();
         public bool IsStoppedByUser { get; set; }
+        public bool IsSystemSupervised { get; set; } = true;
 
         public void ReportProgress(long completed, long total)
         {
@@ -42,6 +43,9 @@ public class UserInitiatedTransferTests
         : AbstractJobManager(services, NullLogger.Instance, new JobRegistrar(new ServiceCollection()))
     {
         public bool Refuse { get; set; }
+
+        /// <summary>False: the platform accepted the run but runs it in process (iOS continued processing unavailable).</summary>
+        public bool Supervised { get; set; } = true;
         public TaskCompletionSource<RecordingContext> Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource<JobRunResult> Finished { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
@@ -60,7 +64,7 @@ public class UserInitiatedTransferTests
             if (this.Refuse)
                 throw new InvalidOperationException("not in the foreground");
 
-            var context = new RecordingContext(request);
+            var context = new RecordingContext(request) { IsSystemSupervised = this.Supervised };
             this.Started.TrySetResult(context);
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancelToken, this.OsStop.Token);
             try
@@ -236,6 +240,35 @@ public class UserInitiatedTransferTests
         var back = await handedBack.Task.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Equal(transfer.Identifier, back.Identifier);
         Assert.False(UserInitiatedTransfers.IsClaimed(transfer.Identifier));
+    }
+
+
+    // iOS answered "continued processing unavailable" (simulator, Background App Refresh off) and Shiny.Jobs ran the
+    // job in process - the transfer must not stay claimed, or its Live Activity / notification is suppressed with
+    // no system UI in its place
+    [Fact]
+    public async Task UnsupervisedJob_ReleasesClaimAndHandsTransferBack()
+    {
+        var h = Build();
+        h.Jobs.Supervised = false;
+        var transfer = NewTransfer();
+        var handedBack = new TaskCompletionSource<HttpTransfer>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var jobId = UserInitiatedTransfers.TryClaim(h.Services, transfer.Request, NullLogger.Instance)!;
+        h.Repository.Insert(transfer);
+        UserInitiatedTransfers.Start(h.Services, transfer, jobId, NullLogger.Instance, t => handedBack.TrySetResult(t));
+
+        var back = await handedBack.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(transfer.Identifier, back.Identifier);
+        Assert.False(UserInitiatedTransfers.IsClaimed(transfer.Identifier));
+
+        var result = await h.Jobs.Finished.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(result.Success);
+
+        // the job ended without mirroring anything - later updates belong to the regular progress surfaces
+        var context = await h.Jobs.Started.Task;
+        h.Transfers.Raise(Update(transfer, HttpTransferState.InProgress, 50));
+        Assert.Empty(context.Progress);
     }
 
 

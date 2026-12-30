@@ -73,7 +73,7 @@ sealed class AndroidUserInitiatedJobs(AndroidPlatform platform, ILogger logger)
     {
         var scheduler = this.GetScheduler()!;
         var jobId = NextId();
-        var entry = new UserInitiatedRun(jobId, request, run, platform, logger, cancelToken);
+        var entry = new UserInitiatedRun(jobId, request, run, platform, logger, cancelToken, systemSupervised: true);
         Runs[jobId] = entry;
 
         try
@@ -177,7 +177,7 @@ sealed class AndroidUserInitiatedJobs(AndroidPlatform platform, ILogger logger)
     )
     {
         var jobId = NextId();
-        var entry = new UserInitiatedRun(jobId, request, run, platform, logger, cancelToken);
+        var entry = new UserInitiatedRun(jobId, request, run, platform, logger, cancelToken, systemSupervised: false);
         Runs[jobId] = entry;
         try
         {
@@ -220,10 +220,12 @@ sealed class UserInitiatedRun
         Func<IUserInitiatedJobContext, CancellationToken, Task> run,
         AndroidPlatform platform,
         ILogger logger,
-        CancellationToken callerToken
+        CancellationToken callerToken,
+        bool systemSupervised
     )
     {
         this.JobId = jobId;
+        this.IsSystemSupervised = systemSupervised;
         this.Request = request;
         this.run = run;
         this.platform = platform;
@@ -235,6 +237,9 @@ sealed class UserInitiatedRun
 
 
     public int JobId { get; }
+
+    /// <summary>True for a JobScheduler user-initiated job, false for the foreground service fallback.</summary>
+    public bool IsSystemSupervised { get; }
     public int NotificationId { get; }
     public UserInitiatedJobRequest Request { get; }
     public Task Completion => this.completion.Task;
@@ -473,6 +478,8 @@ sealed class UserInitiatedRun
         // Android drops notification updates posted faster than a few per second
         : UserInitiatedJobContext(owner.Request, TimeSpan.FromMilliseconds(500))
     {
+        public override bool IsSystemSupervised => owner.IsSystemSupervised;
+
         protected override void Render()
         {
             try

@@ -21,10 +21,10 @@ public class JobManager(
     public void Start()
     {
 #if IOS
-        // one wildcard launch handler shared by every user-initiated job (Shiny.Net.Http's user-initiated
-        // transfers included) - registered before the simulator check, BGContinuedProcessingTask is not a
-        // scheduled task and is worth trying there
-        AppleUserInitiatedJobs.TryRegister(this.Log);
+        // reads the <bundle id>.userjob.* Info.plist entry shared by every user-initiated job (Shiny.Net.Http's
+        // user-initiated transfers included) - before the simulator check, BGContinuedProcessingTask is not a
+        // scheduled task. Launch handlers are registered per run, for the concrete identifier.
+        AppleUserInitiatedJobs.Initialize(this.Log);
 #endif
 
 #if IOS || TVOS
@@ -59,12 +59,12 @@ public class JobManager(
 
 
     /// <summary>
-    /// True on iOS 26+ once the <c>com.shiny.userjob.*</c> launch handler is registered - that needs the entry in
-    /// <c>BGTaskSchedulerPermittedIdentifiers</c>. Mac Catalyst and tvOS have no continued processing task.
+    /// True on iOS 26+ when <c>&lt;bundle id&gt;.userjob.*</c> is in <c>BGTaskSchedulerPermittedIdentifiers</c> and iOS
+    /// hasn't refused its launch handler. Mac Catalyst and tvOS have no continued processing task.
     /// </summary>
     public override bool IsUserInitiatedSupported
 #if IOS
-        => AppleUserInitiatedJobs.IsRegistered;
+        => AppleUserInitiatedJobs.IsSupported;
 #else
         => false;
 #endif

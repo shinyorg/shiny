@@ -11,8 +11,8 @@ namespace Shiny.Jobs;
 /// </summary>
 /// <param name="Identifier">
 /// Unique identifier for this run - letters, digits, '.', '-' and '_' only. Only one run per identifier may be
-/// active at a time. On iOS the task is submitted as <c>com.shiny.userjob.&lt;Identifier&gt;</c>, which is
-/// covered by the <c>com.shiny.userjob.*</c> entry in <c>BGTaskSchedulerPermittedIdentifiers</c>.
+/// active at a time. On iOS the task is submitted as <c>&lt;bundle id&gt;.userjob.&lt;Identifier&gt;</c>, which is
+/// covered by the <c>&lt;bundle id&gt;.userjob.*</c> entry in <c>BGTaskSchedulerPermittedIdentifiers</c>.
 /// </param>
 /// <param name="Title">The headline the system progress UI shows (iOS Live Activity style banner, Android notification title).</param>
 /// <param name="Subtitle">Optional supporting text under the title.</param>
@@ -107,4 +107,15 @@ public interface IUserInitiatedJobContext
     /// the caller's token cancelled it.
     /// </summary>
     bool IsStoppedByUser => false;
+
+    /// <summary>
+    /// True when the OS itself runs this job with its own progress UI and keeps it going after the app is backgrounded:
+    /// a <c>BGContinuedProcessingTask</c> on iOS 26+, a user-initiated JobScheduler job on Android 14+. False when it
+    /// runs in process - iOS inside <c>BeginBackgroundTask</c> (older iOS, Mac Catalyst, tvOS, a missing
+    /// <c>&lt;bundle id&gt;.userjob.*</c> Info.plist entry, or iOS reporting continued processing unavailable, as on the
+    /// simulator or with Background App Refresh off), Android 13 and lower under a foreground service, and every other
+    /// platform. <see cref="IJobManager.IsUserInitiatedSupported"/> says what the platform can do; this says what this
+    /// run actually got - check it to change the UX (e.g. warn that the work stops shortly after backgrounding).
+    /// </summary>
+    bool IsSystemSupervised => false;
 }

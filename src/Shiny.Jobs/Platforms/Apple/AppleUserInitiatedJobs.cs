@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -21,78 +22,143 @@ namespace Shiny.Jobs;
 /// </summary>
 static class AppleUserInitiatedJobs
 {
-    /// <summary>The prefix every submitted task identifier carries.</summary>
-    internal const string IdentifierPrefix = "com.shiny.userjob.";
+    /// <summary>The <c>BGTaskSchedulerPermittedIdentifiers</c> entries in the app's Info.plist.</summary>
+    internal static IReadOnlyList<string> GetPermittedIdentifiers()
+    {
+        var result = new List<string>();
+        if (NSBundle.MainBundle.ObjectForInfoDictionary("BGTaskSchedulerPermittedIdentifiers") is NSArray permitted)
+        {
+            for (nuint i = 0; i < permitted.Count; i++)
+            {
+                var value = permitted.GetItem<NSString>(i)?.ToString();
+                if (value != null)
+                    result.Add(value);
+            }
+        }
+        return result;
+    }
 
-    /// <summary>The entry the app lists in <c>BGTaskSchedulerPermittedIdentifiers</c>.</summary>
-    internal const string WildcardIdentifier = IdentifierPrefix + "*";
+
+    internal static bool IsPermittedInInfoPlist(string identifier)
+        => GetPermittedIdentifiers().Contains(identifier, StringComparer.Ordinal);
+
 
 #if IOS
-    static int registered;
-
     [System.Runtime.Versioning.SupportedOSPlatformGuard("ios26.0")]
     [System.Runtime.Versioning.UnsupportedOSPlatformGuard("maccatalyst")]
     static bool IsContinuedProcessingAvailable => OperatingSystem.IsIOSVersionAtLeast(26) && !OperatingSystem.IsMacCatalyst();
 
-    /// <summary>True once the wildcard launch handler is registered (iOS 26+, permitted in Info.plist).</summary>
-    internal static bool IsRegistered => Volatile.Read(ref registered) == 1;
-#else
-    /// <summary>Always false - only iOS has <c>BGContinuedProcessingTask</c>.</summary>
-    internal static bool IsRegistered => false;
-#endif
-
-
-    internal static bool IsPermittedInInfoPlist(string identifier)
-    {
-        var permitted = NSBundle.MainBundle.ObjectForInfoDictionary("BGTaskSchedulerPermittedIdentifiers") as NSArray;
-        if (permitted == null)
-            return false;
-
-        for (nuint i = 0; i < permitted.Count; i++)
-        {
-            var value = permitted.GetItem<NSString>(i)?.ToString();
-            if (String.Equals(value, identifier, StringComparison.Ordinal))
-                return true;
-        }
-        return false;
-    }
-
-
-#if IOS
     static readonly ConcurrentDictionary<string, PendingRun> pending = new(StringComparer.Ordinal);
+
+    // iOS throws NSInternalInconsistencyException (an app crash) when a launch handler is registered twice for one
+    // identifier, so every concrete identifier is registered once and its handler reused by later runs
+    static readonly HashSet<string> registeredHandlers = new(StringComparer.Ordinal);
+    static readonly object syncLock = new();
+
+    static string? bundleIdentifier;
+    static UserInitiatedPermission permission = UserInitiatedPermission.Missing;
+    static int initialized;
+    static int refused;
 
 
     /// <summary>
-    /// Registers the one launch handler every user-initiated task (Shiny.Jobs and Shiny.Net.Http) goes
-    /// through. Safe to call more than once.
+    /// True on iOS 26+ when <c>&lt;bundle id&gt;.userjob.*</c> is in <c>BGTaskSchedulerPermittedIdentifiers</c> and
+    /// iOS hasn't refused a launch handler for it.
     /// </summary>
-    internal static void TryRegister(ILogger logger)
+    internal static bool IsSupported
+        => IsContinuedProcessingAvailable &&
+           Volatile.Read(ref initialized) == 1 &&
+           permission == UserInitiatedPermission.Permitted &&
+           Volatile.Read(ref refused) == 0;
+
+
+    /// <summary>
+    /// Reads the Info.plist setup once at startup. Nothing is registered here: BGTaskScheduler refuses a launch handler
+    /// for the wildcard, and continued processing handlers may be registered after launch, so each run registers its
+    /// own concrete identifier right before it is submitted.
+    /// </summary>
+    internal static void Initialize(ILogger logger)
     {
-        if (!IsContinuedProcessingAvailable)
+        if (!IsContinuedProcessingAvailable || Interlocked.Exchange(ref initialized, 1) == 1)
             return;
 
-        if (!IsPermittedInInfoPlist(WildcardIdentifier))
+        bundleIdentifier = NSBundle.MainBundle.BundleIdentifier;
+        if (String.IsNullOrWhiteSpace(bundleIdentifier))
         {
-            logger.LogDebug("'{Identifier}' is not in BGTaskSchedulerPermittedIdentifiers - user-initiated jobs run in process", WildcardIdentifier);
+            logger.LogWarning("The app has no bundle identifier - user-initiated jobs run in process");
             return;
         }
 
-        if (Interlocked.Exchange(ref registered, 1) == 1)
-            return;
+        // only read here - an app that never runs a user-initiated job hears nothing about its Info.plist (see Run)
+        permission = UserInitiatedTaskIdentifiers.GetPermission(bundleIdentifier, GetPermittedIdentifiers());
+        if (permission != UserInitiatedPermission.Permitted)
+            logger.LogDebug("'{Identifier}' is not in BGTaskSchedulerPermittedIdentifiers - user-initiated jobs run in process", UserInitiatedTaskIdentifiers.GetWildcard(bundleIdentifier));
+    }
 
-        try
+
+    static void LogWhyInProcess(UserInitiatedJobRequest request, ILogger logger)
+    {
+        if (String.IsNullOrWhiteSpace(bundleIdentifier))
         {
-            var result = BGTaskScheduler.Shared.Register(WildcardIdentifier, null, OnLaunch);
-            if (!result)
+            logger.LogWarning("User-initiated job '{Identifier}' runs in process - the app has no bundle identifier", request.Identifier);
+            return;
+        }
+
+        var wildcard = UserInitiatedTaskIdentifiers.GetWildcard(bundleIdentifier);
+        switch (permission)
+        {
+            case UserInitiatedPermission.LegacyOnly:
+                logger.LogWarning(
+                    "User-initiated job '{Identifier}' runs in process inside BeginBackgroundTask: BGTaskSchedulerPermittedIdentifiers lists '{Legacy}', which iOS refuses - replace it with '{Wildcard}'",
+                    request.Identifier,
+                    UserInitiatedTaskIdentifiers.LegacyWildcard,
+                    wildcard
+                );
+                break;
+
+            case UserInitiatedPermission.Missing:
+                logger.LogWarning(
+                    "User-initiated job '{Identifier}' runs in process inside BeginBackgroundTask - add '{Wildcard}' to BGTaskSchedulerPermittedIdentifiers for a BGContinuedProcessingTask",
+                    request.Identifier,
+                    wildcard
+                );
+                break;
+
+            default:
+                logger.LogWarning("User-initiated job '{Identifier}' runs in process inside BeginBackgroundTask - iOS refused its launch handler", request.Identifier);
+                break;
+        }
+    }
+
+
+    /// <summary>Registers the launch handler for one concrete identifier, once. False when iOS refuses it.</summary>
+    static bool EnsureHandler(string identifier, ILogger logger)
+    {
+        lock (syncLock)
+        {
+            if (registeredHandlers.Contains(identifier))
+                return true;
+
+            var result = false;
+            try
             {
-                Interlocked.Exchange(ref registered, 0);
-                logger.LogWarning("iOS refused the user-initiated job launch handler for '{Identifier}' - user-initiated jobs run in process", WildcardIdentifier);
+                result = BGTaskScheduler.Shared.Register(identifier, null, OnLaunch);
             }
-        }
-        catch (Exception ex)
-        {
-            Interlocked.Exchange(ref registered, 0);
-            logger.LogWarning(ex, "Could not register the user-initiated job launch handler for '{Identifier}'", WildcardIdentifier);
+            catch (Exception ex)
+            {
+                logger.LogWarning(ex, "Could not register the user-initiated job launch handler for '{Identifier}'", identifier);
+            }
+
+            if (result)
+            {
+                registeredHandlers.Add(identifier);
+            }
+            else
+            {
+                Interlocked.Exchange(ref refused, 1);
+                logger.LogWarning("iOS refused the user-initiated job launch handler for '{Identifier}' - user-initiated jobs run in process", identifier);
+            }
+            return result;
         }
     }
 
@@ -115,10 +181,15 @@ static class AppleUserInitiatedJobs
     )
     {
 #if IOS
-        if (IsRegistered && IsContinuedProcessingAvailable)
+        if (IsSupported && IsContinuedProcessingAvailable)
         {
-            await RunContinued(request, run, logger, cancelToken).ConfigureAwait(false);
-            return;
+            var submitted = await RunContinued(request, run, logger, cancelToken).ConfigureAwait(false);
+            if (submitted)
+                return;
+        }
+        else if (IsContinuedProcessingAvailable)
+        {
+            LogWhyInProcess(request, logger);
         }
 #endif
         await RunInBackgroundTask(request, run, logger, cancelToken).ConfigureAwait(false);
@@ -143,7 +214,7 @@ static class AppleUserInitiatedJobs
                 UIApplication.SharedApplication.EndBackgroundTask(taskId);
         }
 
-        taskId = UIApplication.SharedApplication.BeginBackgroundTask(IdentifierPrefix + request.Identifier, () =>
+        taskId = UIApplication.SharedApplication.BeginBackgroundTask("shiny.userjob." + request.Identifier, () =>
         {
             logger.LogWarning("User-initiated job '{Identifier}' ran out of background time", request.Identifier);
             if (Volatile.Read(ref ended) == 0)
@@ -172,7 +243,11 @@ static class AppleUserInitiatedJobs
 #if IOS
     [System.Runtime.Versioning.SupportedOSPlatform("ios26.0")]
     [System.Runtime.Versioning.UnsupportedOSPlatform("maccatalyst")]
-    static async Task RunContinued(
+    /// <summary>
+    /// Submits the job as a <c>BGContinuedProcessingTask</c> and waits for it. False, before the job has run, when
+    /// iOS can't take it (handler refused, continued processing unavailable) - the caller then runs it in process.
+    /// </summary>
+    static async Task<bool> RunContinued(
         UserInitiatedJobRequest request,
         Func<IUserInitiatedJobContext, CancellationToken, Task> run,
         ILogger logger,
@@ -184,13 +259,16 @@ static class AppleUserInitiatedJobs
         if (!IsAppActive())
             throw new InvalidOperationException($"User-initiated job '{request.Identifier}' must be started while the app is in the foreground - iOS only accepts BGContinuedProcessingTaskRequest from an active app");
 
-        var identifier = IdentifierPrefix + request.Identifier;
-        var entry = new PendingRun(request, run, logger, cancelToken);
+        var identifier = UserInitiatedTaskIdentifiers.GetTaskIdentifier(bundleIdentifier!, request.Identifier);
+        var entry = new PendingRun(identifier, request, run, logger, cancelToken);
         if (!pending.TryAdd(identifier, entry))
             throw new InvalidOperationException($"User-initiated job '{request.Identifier}' is already submitted");
 
         try
         {
+            if (!EnsureHandler(identifier, logger))
+                return false;
+
             var native = new BGContinuedProcessingTaskRequest(identifier, request.Title, request.Subtitle ?? String.Empty)
             {
                 Strategy = request.Strategy == UserInitiatedSubmitStrategy.Queue
@@ -198,10 +276,24 @@ static class AppleUserInitiatedJobs
                     : BGContinuedProcessingTaskRequestSubmissionStrategy.Fail
             };
 
-            await Submit(native, request.Identifier).ConfigureAwait(false);
+            var error = await Submit(native).ConfigureAwait(false);
+            if (error != null)
+            {
+                if (UserInitiatedTaskIdentifiers.GetSubmitFailure(error.Domain, error.Code) == UserInitiatedSubmitFailure.RunInProcess)
+                {
+                    logger.LogWarning(
+                        "Continued processing is unavailable for user-initiated job '{Identifier}' ({Error}) - it runs in process",
+                        request.Identifier,
+                        error.LocalizedDescription
+                    );
+                    return false;
+                }
+                throw new InvalidOperationException($"iOS refused user-initiated job '{request.Identifier}' ({error.Domain} {error.Code}): {error.LocalizedDescription}");
+            }
 
             logger.LogDebug("Submitted user-initiated job '{Identifier}'", identifier);
             await entry.Completion.ConfigureAwait(false);
+            return true;
         }
         finally
         {
@@ -216,7 +308,7 @@ static class AppleUserInitiatedJobs
 
     [System.Runtime.Versioning.SupportedOSPlatform("ios26.0")]
     [System.Runtime.Versioning.UnsupportedOSPlatform("maccatalyst")]
-    static async Task Submit(BGContinuedProcessingTaskRequest native, string identifier)
+    static async Task<NSError?> Submit(BGContinuedProcessingTaskRequest native)
     {
         NSError? error = null;
         if (OperatingSystem.IsIOSVersionAtLeast(27))
@@ -231,8 +323,7 @@ static class AppleUserInitiatedJobs
             error ??= new NSError(new NSString("BGTaskSchedulerErrorDomain"), 0);
         }
 
-        if (error != null)
-            throw new InvalidOperationException($"iOS refused user-initiated job '{identifier}': {error.LocalizedDescription}");
+        return error;
     }
 
 
@@ -249,6 +340,7 @@ static class AppleUserInitiatedJobs
 
     sealed class PendingRun
     {
+        readonly string identifier;
         readonly UserInitiatedJobRequest request;
         readonly Func<IUserInitiatedJobContext, CancellationToken, Task> run;
         readonly ILogger logger;
@@ -259,12 +351,14 @@ static class AppleUserInitiatedJobs
 
 
         public PendingRun(
+            string identifier,
             UserInitiatedJobRequest request,
             Func<IUserInitiatedJobContext, CancellationToken, Task> run,
             ILogger logger,
             CancellationToken callerToken
         )
         {
+            this.identifier = identifier;
             this.request = request;
             this.run = run;
             this.logger = logger;
@@ -274,7 +368,7 @@ static class AppleUserInitiatedJobs
             // the one submitted under the identifier
             this.callerRegistration = callerToken.Register(() =>
             {
-                var identifier = IdentifierPrefix + request.Identifier;
+                var identifier = this.identifier;
                 if (Volatile.Read(ref this.launched) == 0 &&
                     !this.completion.Task.IsCompleted &&
                     pending.TryGetValue(identifier, out var current) &&
@@ -380,6 +474,9 @@ static class AppleUserInitiatedJobs
         {
             this.task = task;
         }
+
+
+        public override bool IsSystemSupervised => true;
 
 
         string? renderedTitle;

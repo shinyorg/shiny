@@ -70,6 +70,18 @@ static class UserInitiatedTransfers
         var jobManager = services.GetService<IJobManager>();
         if (jobManager == null || !jobManager.IsUserInitiatedSupported)
         {
+#if IOS
+            // iOS 26 could run it under the system UI - the app asked for it but hasn't set it up, so say how
+            if (OperatingSystem.IsIOSVersionAtLeast(26) && !OperatingSystem.IsMacCatalyst())
+            {
+                logger.LogWarning(
+                    "User-initiated transfer '{Identifier}' runs as a regular transfer - add '{Wildcard}' to BGTaskSchedulerPermittedIdentifiers for the system progress UI",
+                    request.Identifier,
+                    (Foundation.NSBundle.MainBundle.BundleIdentifier ?? "<bundle id>") + ".userjob.*"
+                );
+                return null;
+            }
+#endif
             logger.LogDebug("User-initiated jobs are not available here - transfer '{Identifier}' runs as a regular transfer", request.Identifier);
             return null;
         }

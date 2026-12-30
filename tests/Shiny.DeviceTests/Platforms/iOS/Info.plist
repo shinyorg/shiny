@@ -103,6 +103,8 @@
         <string>com.shiny.jobpower</string>
         <string>com.shiny.jobnet</string>
         <string>com.shiny.jobpowernet</string>
+        <!-- user-initiated jobs (iOS 26 BGContinuedProcessingTask) - <bundle id>.userjob.* -->
+        <string>org.shiny.devicetests.userjob.*</string>
     </array>
 </dict>
 </plist>

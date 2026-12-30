@@ -59,7 +59,7 @@ public record HttpTransferRequest(
     /// and keeps the app running until the transfer finishes. Android 14+ moves the bytes in a user-initiated data
     /// transfer job with its own progress notification, instead of the shared foreground service. The transfer must
     /// be queued while the app is in the foreground for either to accept it; otherwise (and on every other
-    /// platform) it runs as a regular transfer. Needs Shiny.Jobs' setup - <c>com.shiny.userjob.*</c> in
+    /// platform) it runs as a regular transfer. Needs Shiny.Jobs' setup - <c>&lt;bundle id&gt;.userjob.*</c> in
     /// <c>BGTaskSchedulerPermittedIdentifiers</c> on iOS.
     /// </para>
     /// </summary>

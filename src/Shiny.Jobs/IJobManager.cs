@@ -35,7 +35,7 @@ public interface IJobManager
 
     /// <summary>
     /// True when this platform runs user-initiated jobs under OS supervision with system progress UI - iOS 26+
-    /// (<c>BGContinuedProcessingTask</c>, with <c>com.shiny.userjob.*</c> permitted in Info.plist) and
+    /// (<c>BGContinuedProcessingTask</c>, with <c>&lt;bundle id&gt;.userjob.*</c> permitted in Info.plist) and
     /// Android 14+ (user-initiated data transfer jobs). Everywhere else
     /// <see cref="RunUserInitiated{TJob}"/> still runs the job, in process.
     /// </summary>

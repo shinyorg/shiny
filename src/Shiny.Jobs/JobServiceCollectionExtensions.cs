@@ -35,7 +35,7 @@ public static class ServiceCollectionExtensions
     /// </summary>
     /// <remarks>
     /// User-initiated jobs need no registration of their own: they are created for each run. iOS 26+ also needs
-    /// <c>com.shiny.userjob.*</c> in <c>BGTaskSchedulerPermittedIdentifiers</c>, and Android 14+ uses the
+    /// <c>&lt;bundle id&gt;.userjob.*</c> in <c>BGTaskSchedulerPermittedIdentifiers</c>, and Android 14+ uses the
     /// <c>RUN_USER_INITIATED_JOBS</c> permission this package adds to the manifest.
     /// </remarks>
     public static IServiceCollection AddUserInitiatedJobs(this IServiceCollection services)

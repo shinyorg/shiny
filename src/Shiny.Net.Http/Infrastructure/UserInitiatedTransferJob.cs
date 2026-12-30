@@ -31,6 +31,16 @@ sealed class UserInitiatedTransferJob(
         if (transferId == null)
             return;
 
+        // the OS isn't supervising this run (iOS reported continued processing unavailable - the simulator,
+        // Background App Refresh off) - holding the claim would only hide the transfer from its Live Activity /
+        // foreground-service notification with no system UI in their place, so end here: the claim is released and
+        // the transfer carries on the regular way
+        if (!context.IsSystemSupervised)
+        {
+            logger.LogInformation("The OS is not supervising user-initiated transfer '{Identifier}' - it continues as a regular transfer", transferId);
+            return;
+        }
+
         var reporter = new Reporter(
             context,
             services.GetService<TransferProgressOptions>() ?? new TransferProgressOptions(),

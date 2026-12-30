@@ -110,8 +110,8 @@
         <string>com.shiny.jobpower</string>
         <string>com.shiny.jobnet</string>
         <string>com.shiny.jobpowernet</string>
-        <!-- Shiny.Jobs user-initiated jobs + Shiny.Net.Http UserInitiated transfers (iOS 26 BGContinuedProcessingTask) -->
-        <string>com.shiny.userjob.*</string>
+        <!-- Shiny.Jobs user-initiated jobs + Shiny.Net.Http UserInitiated transfers (iOS 26 BGContinuedProcessingTask) - <bundle id>.userjob.* -->
+        <string>org.shiny.sample.userjob.*</string>
     </array>
     <!--
         Communication notifications (Notifications page "Send conversation", and push with shiny.sender.* keys): iOS

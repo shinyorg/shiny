@@ -37,6 +37,9 @@ abstract class UserInitiatedJobContext : IUserInitiatedJobContext
 
     public UserInitiatedJobRequest Request { get; }
 
+    /// <inheritdoc />
+    public virtual bool IsSystemSupervised => false;
+
     /// <summary>The current headline.</summary>
     public string Title { get; private set; }
 

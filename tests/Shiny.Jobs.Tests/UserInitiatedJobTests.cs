@@ -116,6 +116,24 @@ public class UserInitiatedJobTests
 
 
     [Fact]
+    public void Context_IsSystemSupervised_DefaultsToFalseForExistingImplementations()
+        => Assert.False(((IUserInitiatedJobContext)new MinimalContext(Request)).IsSystemSupervised);
+
+
+    // an in-process run has no OS behind it - only the iOS continued processing and Android JobScheduler
+    // contexts (tests/Shiny.DeviceTests, UserInitiatedJobs) report true
+    [Fact]
+    public void InProcessContext_IsNotSystemSupervised()
+        => Assert.False(((IUserInitiatedJobContext)new InProcessUserInitiatedJobContext(Request)).IsSystemSupervised);
+
+
+    // the platform-neutral base must not claim supervision for a platform context that doesn't override it
+    [Fact]
+    public void BaseContext_IsNotSystemSupervisedUnlessOverridden()
+        => Assert.False(((IUserInitiatedJobContext)new RecordingContext(Request, TimeSpan.Zero, new FakeTimeProvider())).IsSystemSupervised);
+
+
+    [Fact]
     public void Context_ClampsCompletedToTotal()
     {
         var ctx = new RecordingContext(Request, TimeSpan.Zero, new FakeTimeProvider());

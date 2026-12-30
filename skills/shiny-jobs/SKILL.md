@@ -26,6 +26,7 @@ triggers:
   - AddUserInitiatedJobs
   - IsUserInitiatedSupported
   - IsStoppedByUser
+  - IsSystemSupervised
   - BGContinuedProcessingTask
   - BGContinuedProcessingTaskRequest
   - continued processing task
@@ -165,7 +166,7 @@ if (!result.Success)
 
 | Platform | What runs it | `IsUserInitiatedSupported` |
 |---|---|---|
-| iOS 26+ | `BGContinuedProcessingTaskRequest` submitted as `com.shiny.userjob.<Identifier>`; system progress UI; expiration (user stop / resource pressure) cancels the token; `SetTaskCompleted` from the outcome | `true` once `com.shiny.userjob.*` is in Info.plist |
+| iOS 26+ | `BGContinuedProcessingTaskRequest` submitted as `<bundle id>.userjob.<Identifier>` (launch handler registered for that concrete identifier on first use); system progress UI; expiration (user stop / resource pressure) cancels the token; `SetTaskCompleted` from the outcome. On the simulator / with Background App Refresh off iOS answers `Unavailable` and the job runs in process | `true` once `<bundle id>.userjob.*` is in Info.plist |
 | iOS < 26, Mac Catalyst, tvOS | In process inside `UIApplication.BeginBackgroundTask` (about 30 s after backgrounding) | `false` |
 | Android 14+ (API 34) | `JobInfo.Builder.SetUserInitiated(true)` in JobScheduler namespace `shiny.userjobs`, run by `ShinyUserInitiatedJobService`, which posts a progress notification at once (`JobService.SetNotification`) | `true` |
 | Android 8-13 | In process while `ShinyUserInitiatedJobForegroundService` (no foreground-service type) keeps the app foreground | `false` |
@@ -181,11 +182,19 @@ Rules when generating code:
 6. **Honor the token** - it fires when the caller cancels, when the user stops the job (iOS system UI, Android Task Manager) or when the OS takes its time back. On Android a job with `RequiresNetwork: true` that loses its network is **not** cancelled: Shiny returns `true` from `onStopJob`, the run keeps going in process (wait out the outage yourself), and JobScheduler restarts the job - and its notification - once the network is back; every other Android stop cancels and is never rescheduled. When the token fires, `context.IsStoppedByUser` says whether the user stopped it (abandon the work) or the OS did (keep it for later): Android 14+ stop reason `USER`; on iOS 26+ an expiry isn't attributed and iOS also expires a task whose progress stops moving, so it counts as the user's only when `ReportProgress` moved `completed` forward within the last 10 seconds - report real, advancing progress; a job reporting nothing, indeterminate progress or a stall (paused, waiting for a network) is treated as the system stopping it. Always `false` in process and for a caller cancel.
 7. **`RequiresNetwork: true`** for network work - Android sets a network constraint (Android 14 requires one on every user-initiated job, so Shiny adds it anyway if the OS rejects the job without it). iOS ignores it.
 8. **`Strategy: UserInitiatedSubmitStrategy.Queue`** lets iOS queue the request (the system UI shows it as queued) instead of failing; Android ignores it.
-9. Check `jobManager.IsUserInitiatedSupported` when the UX differs (e.g. warn that the export stops shortly after backgrounding when it is `false`).
+9. Check `jobManager.IsUserInitiatedSupported` when the UX differs (e.g. warn that the export stops shortly after backgrounding when it is `false`). It says what the platform can do; **`context.IsSystemSupervised`** says what this run actually got - `true` only for an iOS 26+ `BGContinuedProcessingTask` or an Android 14+ JobScheduler user-initiated job, `false` for every in-process run (including iOS 26 on the simulator or with Background App Refresh off, where `IsUserInitiatedSupported` is `true` but iOS reports continued processing unavailable). Check it inside `Run` when the job's behavior should differ.
 
 ### iOS setup (user-initiated)
 
-Add **`com.shiny.userjob.*`** to `BGTaskSchedulerPermittedIdentifiers` (alongside the four `com.shiny.job*` entries if you also schedule jobs). Without it, iOS 26 runs user-initiated jobs in process inside `BeginBackgroundTask` (logged at debug) and `IsUserInitiatedSupported` is `false`. No background mode is needed for continued processing. One launch handler serves every user-initiated job, Shiny.Net.Http's user-initiated transfers included.
+Add **`<bundle id>.userjob.*`** - the app's own bundle ID, e.g. `com.mycompany.myapp.userjob.*` - to `BGTaskSchedulerPermittedIdentifiers` (alongside the four `com.shiny.job*` entries if you also schedule jobs). iOS refuses continued processing identifiers that don't start with the bundle ID. **Never generate `com.shiny.userjob.*`** - that 7.4.0 entry never worked; when a user-initiated job runs in process because of the Info.plist, Shiny logs a warning naming the entry to add. Apps that don't use user-initiated jobs or transfers need no Info.plist entry and no change. Without the entry, iOS 26 runs user-initiated jobs in process inside `BeginBackgroundTask` and `IsUserInitiatedSupported` is `false`.
+
+```xml
+<key>BGTaskSchedulerPermittedIdentifiers</key>
+<array>
+    <string>com.mycompany.myapp.userjob.*</string>
+</array>
+```
+ No background mode is needed for continued processing. One launch handler serves every user-initiated job, Shiny.Net.Http's user-initiated transfers included.
 
 ### Android setup (user-initiated)
 
