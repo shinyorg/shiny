@@ -3,31 +3,63 @@
 <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Shiny Sample</title>
+    <title>Shiny for Blazor WebAssembly</title>
+    <meta name="theme-color" content="#0d1224" />
     <base href="/" />
     <link rel="preload" id="webassembly" />
     <link href="css/app.css" rel="stylesheet" />
+    <!-- the components' scoped CSS (e.g. Layout/EmbedLayout.razor.css, which hides an embedded page's own title) -->
+    <link href="Sample.Blazor#[.{fingerprint}].styles.css" rel="stylesheet" />
     <script type="importmap"></script>
     <!-- Hosted in a shinylib.net docs page (?embed=1, see Layout/EmbedLayout.razor): mark it before the
          first paint, so the page starts the way the embed shows it. -->
     <script>
         if (/[?&]embed(=(1|true))?(&|$)/i.test(location.search))
             document.documentElement.classList.add('shiny-embed');
+
+        // Light/dark, set before first paint. Standalone: the saved choice, else the OS setting. Embedded: the
+        // docs page's ?theme=, then js/embed.js follows the docs page's switch.
+        window.sampleTheme = {
+            key: 'shiny-sample-theme',
+            apply(mode) {
+                document.documentElement.dataset.theme = mode;
+                document.documentElement.style.colorScheme = mode;
+            },
+            toggle() {
+                const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+                localStorage.setItem(this.key, next);
+                this.apply(next);
+            }
+        };
+        if (document.documentElement.classList.contains('shiny-embed')) {
+            // the docs page's scheme (?theme=), before first paint - embed.js takes over once Blazor is running
+            const theme = new URLSearchParams(location.search).get('theme');
+            if (theme === 'dark' || theme === 'light')
+                sampleTheme.apply(theme);
+        }
+        else {
+            const saved = localStorage.getItem(sampleTheme.key);
+            sampleTheme.apply(saved === 'dark' || saved === 'light'
+                ? saved
+                : matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+        }
     </script>
 </head>
 <body>
     <div id="app">
-        <svg class="loading-progress">
-            <circle r="40%" cx="50%" cy="50%" />
-            <circle r="40%" cx="50%" cy="50%" />
-        </svg>
-        <div class="loading-progress-text"></div>
+        <div class="boot">
+            <div class="boot-mark">
+                <svg viewBox="0 0 24 24" width="26" height="26" aria-hidden="true"><path fill="currentColor" d="M12 2.5 14.3 9.7 21.5 12l-7.2 2.3L12 21.5l-2.3-7.2L2.5 12l7.2-2.3z" /></svg>
+            </div>
+            <div class="boot-bar"><span></span></div>
+            <div class="boot-text"></div>
+        </div>
     </div>
 
     <div id="blazor-error-ui">
         An unhandled error has occurred.
         <a href="." class="reload">Reload</a>
-        <a class="dismiss">X</a>
+        <a class="dismiss">&#x2715;</a>
     </div>
     <script src="_framework/blazor.webassembly#[.{fingerprint}].js"></script>
     <script>

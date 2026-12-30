@@ -1,19 +1,46 @@
 @page "/"
 
-<PageTitle>Shiny BLE Sample</PageTitle>
+<PageTitle>Shiny for Blazor WebAssembly</PageTitle>
 
-<h1>Shiny BLE Sample</h1>
-
-<p>This sample demonstrates Bluetooth Low Energy scanning and device interaction using the Web Bluetooth API via Shiny.BluetoothLE.</p>
-
-<div class="card mt-3">
-    <div class="card-body">
-        <h5 class="card-title">BLE Scanner</h5>
-        <p class="card-text">Scan for nearby Bluetooth LE devices, connect, and interact with their services and characteristics.</p>
-        <a href="blescan" class="btn btn-primary">Open Scanner</a>
+<section class="hero">
+    <div class="hero-glow"></div>
+    <div class="hero-body">
+        <div class="eyebrow"><Icon Name="spark" Size="12" /> Shiny for Blazor WebAssembly</div>
+        <h1>The same Shiny APIs, running in the browser</h1>
+        <p>
+            Bluetooth, push, background transfers, location, printing and more: the interfaces your .NET MAUI app
+            already uses, backed by the web platform. Pick a demo and try it live.
+        </p>
+        <div class="hero-actions">
+            <a class="btn btn-light" href="blescan">Start with BLE <Icon Name="arrow" Size="16" /></a>
+            <a class="btn btn-ghost" href="https://shinylib.net" target="_blank" rel="noopener">Read the docs</a>
+        </div>
     </div>
+</section>
+
+<h2 class="section-title">Demos</h2>
+<div class="demo-grid">
+    @foreach (var group in SampleCatalog.Groups)
+    {
+        @foreach (var demo in group.Demos)
+        {
+            <a class="@($"demo-card accent-{group.Accent}")" href="@demo.Route">
+                <span class="demo-head">
+                    <span class="demo-icon"><Icon Name="@demo.Icon" Size="20" /></span>
+                    <span class="demo-group">@group.Title</span>
+                </span>
+                <span class="demo-title">@demo.Title</span>
+                <span class="demo-text">@demo.Description</span>
+                <span class="demo-foot">
+                    <span class="chip">@demo.Api</span>
+                    <span class="demo-go"><Icon Name="arrow" Size="16" /></span>
+                </span>
+            </a>
+        }
+    }
 </div>
 
-<div class="alert alert-info mt-3">
-    <strong>Note:</strong> Web Bluetooth requires HTTPS and a compatible browser (Chrome, Edge, Opera). The user must grant permission for each device.
+<div class="alert alert-info mt-4">
+    <strong>Browser support varies.</strong> Most demos need HTTPS (or localhost), and the device APIs (Web
+    Bluetooth, Web Serial, WebUSB) are Chromium-only. Each page says what it needs.
 </div>

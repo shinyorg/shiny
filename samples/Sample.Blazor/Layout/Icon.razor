@@ -1,0 +1,74 @@
+@* Line icons for the sample shell, drawn on a 24px grid in the current text colour. *@
+<svg class="icon @Class" viewBox="0 0 24 24" width="@Size" height="@Size" aria-hidden="true"
+     fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+    @switch (Name)
+    {
+        case "home":
+            <path d="M3.5 10.5 12 3.5l8.5 7V20a1 1 0 0 1-1 1h-5v-6h-5v6h-5a1 1 0 0 1-1-1z" />
+            break;
+        case "bluetooth":
+            <path d="m7 7 10 10-5 4V3l5 4L7 17" />
+            break;
+        case "bell":
+            <path d="M6 16v-5a6 6 0 1 1 12 0v5l1.5 2h-15z" />
+            <path d="M10 21h4" />
+            break;
+        case "transfer":
+            <path d="M7 4v16m-4-4 4 4 4-4" />
+            <path d="M17 20V4m-4 4 4-4 4 4" />
+            break;
+        case "pin":
+            <path d="M12 21s-7-6.2-7-11.5a7 7 0 1 1 14 0C19 14.8 12 21 12 21z" />
+            <circle cx="12" cy="9.5" r="2.5" />
+            break;
+        case "printer":
+            <path d="M6 9V3.5h12V9" />
+            <path d="M6 17.5H4.5a1.5 1.5 0 0 1-1.5-1.5v-5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v5a1.5 1.5 0 0 1-1.5 1.5H18" />
+            <path d="M6 14h12v6.5H6z" />
+            break;
+        case "record":
+            <rect x="2.5" y="4" width="19" height="13" rx="2" />
+            <path d="M8 21h8m-4-4v4" />
+            <circle cx="12" cy="10.5" r="2.25" fill="currentColor" />
+            break;
+        case "battery":
+            <rect x="2.5" y="7" width="16.5" height="10" rx="2" />
+            <path d="M22 11v2M6 10.5v3m3.5-3v3" />
+            break;
+        case "wifi":
+            <path d="M2.5 9a14 14 0 0 1 19 0" />
+            <path d="M5.5 12.5a9.5 9.5 0 0 1 13 0" />
+            <path d="M9 16a4.5 4.5 0 0 1 6 0" />
+            <circle cx="12" cy="19.5" r=".9" fill="currentColor" />
+            break;
+        case "sun":
+            <circle cx="12" cy="12" r="4" />
+            <path d="M12 2.5v2m0 15v2m9.5-9.5h-2m-15 0h-2m16.2-6.7-1.4 1.4M6.7 17.3l-1.4 1.4m0-13.4 1.4 1.4m10.6 10.6 1.4 1.4" />
+            break;
+        case "moon":
+            <path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z" />
+            break;
+        case "menu":
+            <path d="M4 6.5h16M4 12h16M4 17.5h16" />
+            break;
+        case "book":
+            <path d="M5 5a2 2 0 0 1 2-2h12v14H7a2 2 0 0 0-2 2z" />
+            <path d="M5 19a2 2 0 0 0 2 2h12v-4" />
+            break;
+        case "code":
+            <path d="m8 7-5 5 5 5m8-10 5 5-5 5M14 4l-4 16" />
+            break;
+        case "arrow":
+            <path d="M5 12h14m-5-5 5 5-5 5" />
+            break;
+        case "spark":
+            <path d="M12 2.5 14.3 9.7 21.5 12l-7.2 2.3L12 21.5l-2.3-7.2L2.5 12l7.2-2.3z" fill="currentColor" stroke="none" />
+            break;
+    }
+</svg>
+
+@code {
+    [Parameter, EditorRequired] public string Name { get; set; } = "";
+    [Parameter] public int Size { get; set; } = 18;
+    [Parameter] public string? Class { get; set; }
+}

@@ -1,17 +1,79 @@
 @inherits LayoutComponentBase
+@implements IDisposable
+@inject NavigationManager Nav
+@inject IJSRuntime JS
 
-<div class="page">
-    <div class="sidebar">
+<div class="shell @(navOpen ? "nav-open" : null)">
+    <aside class="sidebar">
+        <a class="brand" href="">
+            <span class="brand-mark"><Icon Name="spark" Size="18" /></span>
+            <span class="brand-text">
+                <span class="brand-name">Shiny</span>
+                <span class="brand-sub">Blazor WebAssembly</span>
+            </span>
+        </a>
         <NavMenu />
-    </div>
-
-    <main>
-        <div class="top-row px-4">
-            <a href="https://shinylib.net" target="_blank">Shiny Docs</a>
+        <div class="sidebar-foot">
+            Live demos of the Shiny APIs on browser platform APIs.
         </div>
+    </aside>
 
-        <article class="content px-4">
+    <div class="sidebar-backdrop" @onclick="CloseNav"></div>
+
+    <div class="main">
+        <header class="topbar">
+            <button class="icon-btn menu-btn" @onclick="ToggleNav" aria-label="Menu">
+                <Icon Name="menu" />
+            </button>
+            <a class="topbar-brand" href="">
+                <span class="brand-mark sm"><Icon Name="spark" Size="14" /></span>
+                Shiny
+            </a>
+            <div class="topbar-spacer"></div>
+            <a class="topbar-link" href="https://shinylib.net" target="_blank" rel="noopener">
+                <Icon Name="book" Size="16" /><span>Docs</span>
+            </a>
+            <a class="topbar-link" href="https://github.com/shinyorg/shiny" target="_blank" rel="noopener">
+                <Icon Name="code" Size="16" /><span>Source</span>
+            </a>
+            <button class="icon-btn theme-btn" @onclick="ToggleTheme" aria-label="Toggle dark mode" title="Toggle dark mode">
+                <Icon Name="moon" Class="icon-moon" />
+                <Icon Name="sun" Class="icon-sun" />
+            </button>
+        </header>
+
+        <main class="content">
             @Body
-        </article>
-    </main>
+        </main>
+    </div>
 </div>
+
+@code {
+    bool navOpen;
+
+    protected override void OnInitialized() => this.Nav.LocationChanged += this.OnLocationChanged;
+
+    void OnLocationChanged(object? sender, Microsoft.AspNetCore.Components.Routing.LocationChangedEventArgs e)
+    {
+        this.navOpen = false;
+        this.StateHasChanged();
+    }
+
+    void ToggleNav() => this.navOpen = !this.navOpen;
+    void CloseNav() => this.navOpen = false;
+
+    // index.html owns the theme (it sets it before first paint) - no arguments cross JSInterop here
+    async Task ToggleTheme()
+    {
+        try
+        {
+            await this.JS.InvokeVoidAsync("sampleTheme.toggle");
+        }
+        catch (JSException)
+        {
+            // localStorage refused (private mode) - the toggle just does nothing
+        }
+    }
+
+    public void Dispose() => this.Nav.LocationChanged -= this.OnLocationChanged;
+}
