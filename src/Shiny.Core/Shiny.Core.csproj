@@ -38,8 +38,9 @@
         <PackageReference Include="Microsoft.Win32.SystemEvents" />
     </ItemGroup>
 
-    <!-- Platforms/Apple/UIKit27.cs - the iOS 27.1 hinge APIs through objc_msgSend and a block trampoline -->
-    <PropertyGroup Condition="$(TargetFramework.Contains('-ios'))">
+    <!-- Platforms/Apple/UIKit27.cs - the iOS 27.1 hinge APIs through objc_msgSend and a block trampoline;
+         Platforms/MacOS/BatteryImpl.cs - the IOKit power source callback as an [UnmanagedCallersOnly] function pointer -->
+    <PropertyGroup Condition="$(TargetFramework.Contains('-ios')) OR $(TargetFramework.Contains('-macos'))">
         <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     </PropertyGroup>
 

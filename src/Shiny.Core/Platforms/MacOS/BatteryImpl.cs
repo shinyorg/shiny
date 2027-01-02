@@ -1,4 +1,5 @@
 using System;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Threading;
 using Foundation;
@@ -22,8 +23,10 @@ public class BatteryImpl : IBattery
     [DllImport(IOKitLibrary)]
     static extern IntPtr IOPSGetPowerSourceDescription(IntPtr blob, IntPtr ps);
 
+    // a function pointer to an [UnmanagedCallersOnly] method rather than a marshalled delegate: delegate marshalling
+    // needs a stub generated at runtime, which native AOT does not guarantee and the trim analyzer never flags
     [DllImport(IOKitLibrary)]
-    static extern IntPtr IOPSNotificationCreateRunLoopSource(IOPSCallback callback, IntPtr context);
+    static extern unsafe IntPtr IOPSNotificationCreateRunLoopSource(delegate* unmanaged[Cdecl]<IntPtr, void> callback, IntPtr context);
 
     [DllImport(CoreFoundationLibrary)]
     static extern void CFRelease(IntPtr cf);
@@ -54,11 +57,8 @@ public class BatteryImpl : IBattery
         }
     }
 
-    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-    delegate void IOPSCallback(IntPtr context);
-
-
-    IOPSCallback? callback;
+    // IOKit hands this back as the callback's context, so the static callback can find the instance
+    GCHandle self;
     IntPtr source;
     NSObject? powerStateObserver;
     int subscriberCount;
@@ -82,10 +82,26 @@ public class BatteryImpl : IBattery
     }
 
 
-    void StartListening()
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    static void OnPowerSourceChanged(IntPtr context)
     {
-        this.callback = _ => this.changed?.Invoke(this, EventArgs.Empty);
-        this.source = IOPSNotificationCreateRunLoopSource(this.callback, IntPtr.Zero);
+        // an exception must not unwind into IOKit's run loop callback
+        try
+        {
+            if (GCHandle.FromIntPtr(context).Target is BatteryImpl battery)
+                battery.changed?.Invoke(battery, EventArgs.Empty);
+        }
+        catch
+        {
+            // a subscriber that throws loses this notification only
+        }
+    }
+
+
+    unsafe void StartListening()
+    {
+        this.self = GCHandle.Alloc(this);
+        this.source = IOPSNotificationCreateRunLoopSource(&OnPowerSourceChanged, GCHandle.ToIntPtr(this.self));
         var runLoop = CFRunLoopGetMain();
         if (this.source != IntPtr.Zero && runLoop != IntPtr.Zero)
             CFRunLoopAddSource(runLoop, this.source, kCFRunLoopDefaultMode);
@@ -105,8 +121,8 @@ public class BatteryImpl : IBattery
             CFRelease(this.source);
             this.source = IntPtr.Zero;
         }
-        GC.KeepAlive(this.callback);
-        this.callback = null;
+        if (this.self.IsAllocated)
+            this.self.Free();
 
         this.powerStateObserver?.Dispose();
         this.powerStateObserver = null;
