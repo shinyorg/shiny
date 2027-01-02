@@ -141,7 +141,8 @@ public class BrowserPeripheral : IPeripheral, IAsyncDisposable
 
     public IObservable<IReadOnlyList<BleServiceInfo>> GetServices() => this.Invoke(async module =>
     {
-        var uuids = await module.InvokeAsync<string[]>("getServices", this.Uuid).ConfigureAwait(false);
+        var json = await module.InvokeAsync<JsonElement>("getServices", this.Uuid).ConfigureAwait(false);
+        var uuids = json.Deserialize(BrowserBleJsonContext.Default.StringArray) ?? [];
         return (IReadOnlyList<BleServiceInfo>)uuids.Select(x => new BleServiceInfo(x)).ToList();
     });
 
@@ -155,8 +156,6 @@ public class BrowserPeripheral : IPeripheral, IAsyncDisposable
     public IObservable<IReadOnlyList<BleCharacteristicInfo>> GetCharacteristics(string serviceUuid) => this.Invoke(async module =>
     {
         var service = new BleServiceInfo(serviceUuid);
-        // read through BrowserBleJsonContext: as InvokeAsync<JsCharacteristic[]> the trimmer keeps the array
-        // but not the element type's constructor
         var json = await module
             .InvokeAsync<JsonElement>("getCharacteristics", this.Uuid, serviceUuid)
             .ConfigureAwait(false);
@@ -170,9 +169,11 @@ public class BrowserPeripheral : IPeripheral, IAsyncDisposable
 
     public IObservable<BleCharacteristicInfo> GetCharacteristic(string serviceUuid, string characteristicUuid) => this.Invoke(async module =>
     {
-        var result = await module
-            .InvokeAsync<JsCharacteristic>("getCharacteristic", this.Uuid, serviceUuid, characteristicUuid)
+        var json = await module
+            .InvokeAsync<JsonElement>("getCharacteristic", this.Uuid, serviceUuid, characteristicUuid)
             .ConfigureAwait(false);
+        var result = json.Deserialize(BrowserBleJsonContext.Default.JsCharacteristic)
+            ?? throw new BleException($"Characteristic '{characteristicUuid}' not found");
 
         return new BleCharacteristicInfo(
             new BleServiceInfo(serviceUuid),
@@ -328,9 +329,10 @@ public class BrowserPeripheral : IPeripheral, IAsyncDisposable
     public IObservable<IReadOnlyList<BleDescriptorInfo>> GetDescriptors(string serviceUuid, string characteristicUuid) => this.Invoke(async module =>
     {
         var info = Info(serviceUuid, characteristicUuid);
-        var uuids = await module
-            .InvokeAsync<string[]>("getDescriptors", this.Uuid, serviceUuid, characteristicUuid)
+        var json = await module
+            .InvokeAsync<JsonElement>("getDescriptors", this.Uuid, serviceUuid, characteristicUuid)
             .ConfigureAwait(false);
+        var uuids = json.Deserialize(BrowserBleJsonContext.Default.StringArray) ?? [];
 
         return (IReadOnlyList<BleDescriptorInfo>)uuids.Select(x => new BleDescriptorInfo(info, x)).ToList();
     });

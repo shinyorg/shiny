@@ -30,6 +30,10 @@ public partial class FakeInProcessJSRuntime : JSInProcessRuntime
 
         // what Blazor's WebAssemblyJSObjectReferenceJsonConverter does: an imported module is an in-process reference
         this.JsonSerializerOptions.Converters.Insert(0, new InProcessReferenceConverter(this));
+
+        // the primitives a host supplies with reflection-based JSON off - see FakeJSRuntime
+        if (!JsonSerializer.IsReflectionEnabledByDefault)
+            this.JsonSerializerOptions.TypeInfoResolverChain.Add(TrimTestJsonContext.Default);
     }
 
 

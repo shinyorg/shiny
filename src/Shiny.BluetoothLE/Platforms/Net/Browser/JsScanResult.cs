@@ -68,12 +68,34 @@ public class JsScanResult
 }
 
 
-// Web Bluetooth payloads are read through this rather than by JSInterop's reflection: JsScanResult nests
-// JsManufacturerData / JsAdvertisementServiceData and JsCharacteristic arrives as an array, and in both cases
-// the trimmer kept the outer type but dropped the inner type's constructor - every scan result with
-// manufacturer or service data failed to deserialize in a trimmed publish (DeserializeNoConstructor).
+// What ble.js's scanSupport reports.
+class JsScanSupport
+{
+    public bool Advertisements { get; set; }
+    public bool Chooser { get; set; }
+}
+
+
+// A device this site was already granted, from ble.js's getDevices.
+class JsDevice
+{
+    public string DeviceId { get; set; } = null!;
+    public string? DeviceName { get; set; }
+}
+
+
+// Every Web Bluetooth payload is read through this rather than by JSInterop's reflection, so the browser backend works
+// in an app with reflection-based System.Text.Json off (JsonSerializerIsReflectionEnabledByDefault=false) and in a
+// trimmed one with it on. Reflection lost nested types in a trimmed publish: JsScanResult nests JsManufacturerData /
+// JsAdvertisementServiceData and JsCharacteristic arrives as an array, and in both cases the trimmer kept the outer
+// type but dropped the inner type's constructor (DeserializeNoConstructor). Results cross as JsonElement and are read
+// here; arguments are strings, booleans, string[] and byte[] only.
 // JSInterop's own options: camelCase names, read case-insensitively.
 [JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase, PropertyNameCaseInsensitive = true)]
 [JsonSerializable(typeof(JsScanResult))]
+[JsonSerializable(typeof(JsScanSupport))]
+[JsonSerializable(typeof(JsDevice[]))]
+[JsonSerializable(typeof(BrowserPeripheral.JsCharacteristic))]
 [JsonSerializable(typeof(BrowserPeripheral.JsCharacteristic[]))]
+[JsonSerializable(typeof(string[]))]
 partial class BrowserBleJsonContext : JsonSerializerContext;

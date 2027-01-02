@@ -80,6 +80,11 @@ this way: fine in Debug, broken in a Release publish). Rules for `Platforms/Net/
   only the public API an app would call (a scenario that also calls a sibling method can keep a type alive and hide
   the bug). It is trimmed-only on purpose: JSInterop isn't native-AOT compatible, and Blazor's AOT (Mono) keeps
   reflection.
+- **`run.sh --no-reflection`** publishes it with reflection-based JSON off (`JsonSerializerIsReflectionEnabledByDefault=false`),
+  what a .NET MAUI browser head using `Platform.Maui.Web.JSInterop` runs with: the fake runtimes then resolve only
+  primitives, so a payload type missing from the module's generated context throws. BLE and Core pass it (CI runs
+  `run.sh --no-reflection "BLE:" "Core "`); Gamepad, Push, Printers, ScreenRecorder and others still read typed payloads
+  by reflection and fail it.
 
 ### Release notes
 
