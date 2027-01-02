@@ -12,14 +12,16 @@ TrimTest[] tests =
     .. HttpTransferTests.All,
     .. PrinterTests.All,
     .. ScreenRecorderTests.All,
-    .. CoreConnectivityTests.All
+    .. CoreConnectivityTests.All,
+    .. CoreScreenTests.All
 ];
 
-var filter = args.FirstOrDefault();
+// each argument is a name filter; a test runs when it matches any of them (or there are none)
+var filters = args;
 var failed = 0;
 var ran = 0;
 
-foreach (var test in tests.Where(x => filter == null || x.Name.Contains(filter, StringComparison.OrdinalIgnoreCase)))
+foreach (var test in tests.Where(x => filters.Length == 0 || filters.Any(f => x.Name.Contains(f, StringComparison.OrdinalIgnoreCase))))
 {
     ran++;
     try

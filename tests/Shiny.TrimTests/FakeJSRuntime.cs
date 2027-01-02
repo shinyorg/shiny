@@ -30,7 +30,22 @@ public partial class FakeJSRuntime : JSRuntime
     {
         // IJSObjectReference.DisposeAsync releases the JS side through this
         this.Handle("DotNet.disposeJSObjectReferenceById", (string?)null);
+
+        // With reflection-based JSON off (run.sh --no-reflection) JSInterop resolves only its own types (object
+        // references, byte[]); the host supplies the primitives, as a MAUI app's IJSRuntime (Platform.Maui.Web.JSInterop)
+        // does. Anything else a library sends or reads has to come through its own generated context.
+        if (!JsonSerializer.IsReflectionEnabledByDefault)
+            this.JsonSerializerOptions.TypeInfoResolverChain.Add(TrimTestJsonContext.Default);
     }
+
+
+    readonly ConcurrentDictionary<int, byte[]> byteArrays = new();
+
+    /// <summary>The byte arrays JSInterop sent out of band (a <c>byte[]</c> argument travels as <c>{"__byte[]":id}</c>).</summary>
+    public IReadOnlyCollection<byte[]> SentByteArrays => this.byteArrays.Values.ToList();
+
+    protected override void SendByteArray(int id, byte[] data)
+        => this.byteArrays[id] = data;
 
 
     /// <summary>Answers a JS call with raw JSON (or null for a void call). Receives the call's arguments as JSON.</summary>

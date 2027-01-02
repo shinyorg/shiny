@@ -66,8 +66,40 @@ public class BrowserBleManager(IJSRuntime jsRuntime) : IBleManager, IAsyncDispos
     public async Task<(bool Advertisements, bool Chooser)> GetScanSupport()
     {
         var module = await this.GetModule().ConfigureAwait(false);
-        var result = await module.InvokeAsync<ScanSupport>("scanSupport").ConfigureAwait(false);
+        var result = await ReadScanSupport(module).ConfigureAwait(false);
         return (result.Advertisements, result.Chooser);
+    }
+
+
+    static async Task<JsScanSupport> ReadScanSupport(IJSObjectReference module)
+    {
+        var json = await module.InvokeAsync<JsonElement>("scanSupport").ConfigureAwait(false);
+        return json.Deserialize(BrowserBleJsonContext.Default.JsScanSupport) ?? new JsScanSupport();
+    }
+
+
+    /// <summary>
+    /// The peripherals this site was already granted in an earlier visit (<c>navigator.bluetooth.getDevices</c>), so a
+    /// saved peripheral can be reconnected after a reload without opening the chooser again. Each is also returned by
+    /// <see cref="GetKnownPeripheral"/> afterwards, and reaches the services declared when it was first chosen.
+    /// </summary>
+    /// <remarks>
+    /// Empty where the browser has no <c>getDevices</c> (in Chromium it comes with the new Web Bluetooth permissions
+    /// backend, <c>chrome://flags/#enable-web-bluetooth-new-permissions-backend</c>) or no Web Bluetooth at all: the
+    /// chooser is then the only way back to a peripheral. A granted peripheral that is out of range is still
+    /// returned; connecting to it fails.
+    /// </remarks>
+    public async Task<IReadOnlyList<IPeripheral>> GetPermittedPeripherals()
+    {
+        var module = await this.GetModule().ConfigureAwait(false);
+        var json = await module.InvokeAsync<JsonElement>("getDevices").ConfigureAwait(false);
+        var devices = json.ValueKind == JsonValueKind.Array
+            ? json.Deserialize(BrowserBleJsonContext.Default.JsDeviceArray) ?? []
+            : [];
+
+        return devices
+            .Select(x => (IPeripheral)this.GetOrAddPeripheral(x.DeviceId, x.DeviceName))
+            .ToList();
     }
 
 
@@ -111,7 +143,7 @@ public class BrowserBleManager(IJSRuntime jsRuntime) : IBleManager, IAsyncDispos
             throw new InvalidOperationException("There is already an existing scan");
 
         var module = await this.GetModule().ConfigureAwait(false);
-        var support = await module.InvokeAsync<ScanSupport>("scanSupport").ConfigureAwait(false);
+        var support = await ReadScanSupport(module).ConfigureAwait(false);
 
         this.IsScanning = true;
 
@@ -135,7 +167,9 @@ public class BrowserBleManager(IJSRuntime jsRuntime) : IBleManager, IAsyncDispos
         try
         {
             var uuids = scanConfig?.ServiceUuids ?? [];
-            var json = await module.InvokeAsync<JsonElement>("requestDevice", uuids).ConfigureAwait(false);
+            // (object): a string[] passed as the params object[] was the argument list itself, so ble.js received the
+            // first UUID as a string instead of the array and threw on .map - every filtered chooser scan failed
+            var json = await module.InvokeAsync<JsonElement>("requestDevice", (object)uuids).ConfigureAwait(false);
             var result = json.ValueKind == JsonValueKind.Object
                 ? json.Deserialize(BrowserBleJsonContext.Default.JsScanResult)
                 : null;
@@ -211,21 +245,17 @@ public class BrowserBleManager(IJSRuntime jsRuntime) : IBleManager, IAsyncDispos
 
 
     ScanResult ToScanResult(JsScanResult result)
+        => new(this.GetOrAddPeripheral(result.DeviceId, result.DeviceName), result.Rssi, new BrowserAdvertisementData(result));
+
+
+    BrowserPeripheral GetOrAddPeripheral(string deviceId, string? deviceName)
     {
-        if (!this.peripherals.TryGetValue(result.DeviceId, out var peripheral))
+        if (!this.peripherals.TryGetValue(deviceId, out var peripheral))
         {
-            peripheral = new BrowserPeripheral(this.GetModule, result.DeviceId, result.DeviceName);
-            this.peripherals[result.DeviceId] = peripheral;
+            peripheral = new BrowserPeripheral(this.GetModule, deviceId, deviceName);
+            this.peripherals[deviceId] = peripheral;
         }
-
-        return new ScanResult(peripheral, result.Rssi, new BrowserAdvertisementData(result));
-    }
-
-
-    class ScanSupport
-    {
-        public bool Advertisements { get; set; }
-        public bool Chooser { get; set; }
+        return peripheral;
     }
 
 

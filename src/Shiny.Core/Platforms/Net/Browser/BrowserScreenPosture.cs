@@ -1,4 +1,5 @@
 using System;
+using System.Text.Json;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
 using Microsoft.JSInterop;
@@ -64,7 +65,7 @@ public class BrowserScreenPosture(IJSRuntime jsRuntime, ILogger<BrowserScreenPos
         // published last: the synchronous reads only see a module that is ready
         this.inProcess = mod as IJSInProcessObjectReference;
         this.module = mod;
-        this.supported = this.inProcess?.InvokeNoArgs<JsPosture>("getPosture").Supported ?? false;
+        this.supported = this.inProcess != null && this.GetPosture(this.inProcess).Supported;
 
         this.Refresh();
     }
@@ -76,9 +77,16 @@ public class BrowserScreenPosture(IJSRuntime jsRuntime, ILogger<BrowserScreenPos
         if (this.inProcess == null)
             return ScreenPosture.None;
 
-        var posture = this.inProcess.InvokeNoArgs<JsPosture>("getPosture");
+        var posture = this.GetPosture(this.inProcess);
         return ToPosture(posture.Type, posture.Segments);
     }
+
+
+    // a JsonElement read through BrowserCoreJsonContext: as InvokeNoArgs<JsPosture> it needs reflection-based JSON,
+    // which trimmed WebAssembly apps turn off
+    JsPosture GetPosture(IJSInProcessObjectReference js) => js
+        .InvokeNoArgs<JsonElement>("getPosture")
+        .Deserialize(BrowserCoreJsonContext.Default.JsPosture)!;
 
 
     internal static ScreenPosture ToPosture(string? type, double[]? segments)
@@ -161,5 +169,7 @@ public class BrowserScreenPosture(IJSRuntime jsRuntime, ILogger<BrowserScreenPos
     }
 
 
-    record JsPosture(bool Supported, string? Type, double[]? Segments);
 }
+
+
+record JsPosture(bool Supported, string? Type, double[]? Segments);

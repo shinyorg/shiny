@@ -175,6 +175,20 @@ export async function requestDevice(serviceUuids) {
 }
 
 
+// Devices this site was granted in an earlier visit - a reload can reconnect to them without the chooser. Empty where
+// getDevices is missing (Chromium has it with its new Web Bluetooth permissions backend).
+export async function getDevices() {
+    if (!navigator.bluetooth || !navigator.bluetooth.getDevices)
+        return [];
+
+    const granted = await navigator.bluetooth.getDevices();
+    return granted.map(device => {
+        devices[device.id] = device;
+        return { deviceId: device.id, deviceName: device.name };
+    });
+}
+
+
 // ---- connection ----------------------------------------------------------------------------------
 
 function requireDevice(deviceId) {

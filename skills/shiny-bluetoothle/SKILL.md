@@ -7,6 +7,8 @@ triggers:
   - ble
   - bluetoothle
   - GetUuidFromAddress
+  - GetPermittedPeripherals
+  - web bluetooth
   - bluetooth le
   - bluetooth low energy
   - peripheral
@@ -130,6 +132,9 @@ The Blazor implementation is built on the browser's Web Bluetooth API and inheri
 - **User-gesture gated.** Scans must be kicked off from a click handler. The browser shows a native chooser and Shiny only sees the peripheral(s) the user explicitly selects — there is no ambient/background scanning and no manufacturer data.
 - **HTTPS or `http://localhost` required.** The API is unavailable on plain `http://`.
 - **No background operation.** Scanning and connections stop when the tab is backgrounded or closed.
+- **The chooser scan completes.** Without free-running scanning (`GetScanSupport().Advertisements` false - every shipping browser), `Scan()` emits the one peripheral picked and completes (or completes empty when the chooser is dismissed): handle `OnCompleted` rather than waiting for a cancel. `ScanConfig` UUIDs are the only services reachable later. `AutoConnect` is ignored - a dropped link stays down until the app connects again.
+- **Reconnecting after a reload** needs no chooser when the browser remembers the grant: `await ((BrowserBleManager)bleManager).GetPermittedPeripherals()` (`navigator.bluetooth.getDevices`) returns the peripherals this site was granted before, and `GetKnownPeripheral(savedUuid)` finds them afterwards. It returns an empty list where `getDevices` is missing (Chromium has it with the new Web Bluetooth permissions backend) - fall back to asking the user to pick the device again. Guard the cast with `OperatingSystem.IsBrowser()` / `#if BROWSER` in shared code.
+- **Any `IJSRuntime` host, reflection-based JSON on or off.** Every payload is read as a `JsonElement` through Shiny's own generated context and arguments are only strings, booleans, `string[]` and `byte[]`, so it works in a trimmed app with `JsonSerializerIsReflectionEnabledByDefault=false` - e.g. a .NET MAUI browser head using `Platform.Maui.Web.JSInterop` (`builder.UseJSInterop()`) - with no JSON context for the app to add. `_content/Shiny.BluetoothLE/ble.js` must be served (static web assets do this in Blazor and MAUI browser heads).
 - **Browser support is Chromium-only and requires enabling in some cases.** When generating setup instructions or troubleshooting guidance, note the following:
     - **Chrome / Edge / Brave / Opera (desktop)**: enabled by default on Windows, macOS, Linux, ChromeOS. Fallback: `chrome://flags/#enable-web-bluetooth` (or `edge://flags`, etc.) → *Enabled* → restart. Linux also needs `experimental-web-platform-features` on and BlueZ 5.43+.
     - **Chrome / Edge (Android)**: Android 6.0+. OS location services must be on for the chooser prompt to appear.

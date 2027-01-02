@@ -15,7 +15,12 @@ static class BleTests
         new("BLE: StopScan stops the browser scan", StopScanStopsTheBrowserScan),
         new("BLE: two notify subscribers share one browser subscription", SharedNotifications),
         new("BLE: a notify subscription kept across a reconnect resubscribes", NotificationsAfterReconnect),
-        new("BLE: GetService and GetDescriptor accept short UUIDs", ShortUuidLookups)
+        new("BLE: GetService and GetDescriptor accept short UUIDs", ShortUuidLookups),
+        new("BLE: GetScanSupport reads what the browser offers", ScanSupport),
+        new("BLE: GetCharacteristic reads one characteristic", SingleCharacteristic),
+        new("BLE: a characteristic is read and written", ReadWriteCharacteristic),
+        new("BLE: GetPermittedPeripherals restores a granted peripheral", PermittedPeripherals),
+        new("BLE: a filtered chooser scan sends its UUIDs as one array", ChooserFilterArgument)
     ];
 
 
@@ -56,7 +61,7 @@ static class BleTests
     }
 
 
-    // only the array call: GetCharacteristic (single) would keep JsCharacteristic alive through InvokeAsync<T>
+    // only the array call, so the single GetCharacteristic can't keep JsCharacteristic alive for it
     static async Task ChooserAndCharacteristics()
     {
         var js = new FakeJSRuntime()
@@ -284,6 +289,115 @@ static class BleTests
         Assert.Equal("00002902-0000-1000-8000-00805f9b34fb", descriptor.Uuid, "descriptor uuid");
 
         await manager.DisposeAsync();
+    }
+
+
+    static async Task ScanSupport()
+    {
+        var js = new FakeJSRuntime()
+            .HandleImport()
+            .Handle("scanSupport", """{"advertisements":false,"chooser":true}""");
+
+        var manager = new BrowserBleManager(js);
+        var support = await manager.GetScanSupport().WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(false, support.Advertisements, "advertisements");
+        Assert.Equal(true, support.Chooser, "chooser");
+
+        await manager.DisposeAsync();
+    }
+
+
+    static async Task SingleCharacteristic()
+    {
+        var js = new FakeJSRuntime()
+            .HandleImport()
+            .Handle("scanSupport", """{"advertisements":false,"chooser":true}""")
+            .Handle("requestDevice", Advertisement)
+            .Handle("connect", (string?)null)
+            .Handle("disconnect", (string?)null)
+            .Handle("getCharacteristic", """{"uuid":"00002a5b-0000-1000-8000-00805f9b34fb","properties":16}""");
+
+        var manager = new BrowserBleManager(js);
+        var peripheral = await ConnectChosen(manager);
+
+        var characteristic = await peripheral.GetCharacteristic("1816", "2A5B").ToTask().WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal("00002a5b-0000-1000-8000-00805f9b34fb", characteristic.Uuid, "characteristic uuid");
+        Assert.Equal(CharacteristicProperties.Notify, characteristic.Properties, "properties");
+
+        await manager.DisposeAsync();
+    }
+
+
+    static async Task ReadWriteCharacteristic()
+    {
+        var js = new FakeJSRuntime()
+            .HandleImport()
+            .Handle("scanSupport", """{"advertisements":false,"chooser":true}""")
+            .Handle("requestDevice", Advertisement)
+            .Handle("connect", (string?)null)
+            .Handle("disconnect", (string?)null)
+            .Handle("readCharacteristic", "\"AQID\"")
+            .Handle("writeCharacteristic", (string?)null);
+
+        var manager = new BrowserBleManager(js);
+        var peripheral = await ConnectChosen(manager);
+
+        var read = await peripheral.ReadCharacteristic("180F", "2A19").ToTask().WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal("1,2,3", String.Join(",", read.Data ?? []), "read bytes");
+
+        // byte[] crosses out of band, through JSInterop's own converter
+        await peripheral.WriteCharacteristic("180F", "2A19", [9, 8]).ToTask().WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(js.SentByteArrays.Any(x => x.SequenceEqual(new byte[] { 9, 8 })), "written bytes sent to JS");
+
+        await manager.DisposeAsync();
+    }
+
+
+    static async Task PermittedPeripherals()
+    {
+        var js = new FakeJSRuntime()
+            .HandleImport()
+            .Handle("getDevices", """[{"deviceId":"dev-9","deviceName":"Cadence"}]""")
+            .Handle("connect", (string?)null)
+            .Handle("disconnect", (string?)null);
+
+        var manager = new BrowserBleManager(js);
+        var permitted = await manager.GetPermittedPeripherals().WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(1, permitted.Count, "permitted peripherals");
+        Assert.Equal("Cadence", permitted[0].Name, "name");
+
+        // a saved id finds it again, and it connects without a chooser
+        var known = Assert.NotNull(manager.GetKnownPeripheral("DEV-9"), "known peripheral");
+        known.Connect(null);
+        await known.WhenStatusChanged().Where(x => x == ConnectionState.Connected).FirstAsync().ToTask().WaitAsync(TimeSpan.FromSeconds(5));
+
+        await manager.DisposeAsync();
+    }
+
+
+    // ble.js's requestDevice(serviceUuids) takes one array; the string[] used to be spread into the argument list
+    static async Task ChooserFilterArgument()
+    {
+        var js = new FakeJSRuntime()
+            .HandleImport()
+            .Handle("scanSupport", """{"advertisements":false,"chooser":true}""")
+            .Handle("requestDevice", "null");
+
+        var manager = new BrowserBleManager(js);
+        await manager.Scan(new ScanConfig("1816", "180F")).ToList().ToTask().WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal("""[["1816","180F"]]""", js.ArgsOf("requestDevice"), "requestDevice arguments");
+
+        await manager.DisposeAsync();
+    }
+
+
+    static async Task<IPeripheral> ConnectChosen(BrowserBleManager manager)
+    {
+        var scan = await manager.Scan().FirstAsync().ToTask().WaitAsync(TimeSpan.FromSeconds(5));
+        var peripheral = scan.Peripheral;
+        peripheral.Connect(null);
+        await peripheral.WhenStatusChanged().Where(x => x == ConnectionState.Connected).FirstAsync().ToTask().WaitAsync(TimeSpan.FromSeconds(5));
+        return peripheral;
     }
 
 

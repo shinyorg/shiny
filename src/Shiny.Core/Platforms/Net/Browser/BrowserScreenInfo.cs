@@ -1,4 +1,5 @@
 using System;
+using System.Text.Json;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
 using Microsoft.JSInterop;
@@ -69,7 +70,11 @@ public class BrowserScreenInfo(IJSRuntime jsRuntime, ILogger<BrowserScreenInfo> 
         if (this.inProcess == null)
             return ScreenMetrics.Empty;
 
-        var screen = this.inProcess.InvokeNoArgs<JsScreen>("getScreen");
+        // a JsonElement read through BrowserCoreJsonContext: as InvokeNoArgs<JsScreen> it needs reflection-based JSON,
+        // which trimmed WebAssembly apps turn off
+        var screen = this.inProcess
+            .InvokeNoArgs<JsonElement>("getScreen")
+            .Deserialize(BrowserCoreJsonContext.Default.JsScreen)!;
         var width = screen.Width * screen.Density;
         var height = screen.Height * screen.Density;
         var orientation = screen.Orientation switch
@@ -144,5 +149,7 @@ public class BrowserScreenInfo(IJSRuntime jsRuntime, ILogger<BrowserScreenInfo> 
     }
 
 
-    record JsScreen(double Width, double Height, double Density, string? Orientation);
 }
+
+
+record JsScreen(double Width, double Height, double Density, string? Orientation);
