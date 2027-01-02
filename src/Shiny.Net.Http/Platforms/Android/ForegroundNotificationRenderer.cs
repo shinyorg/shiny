@@ -7,6 +7,10 @@ using Android.Runtime;
 using AndroidX.Core.App;
 using Microsoft.Extensions.Logging;
 
+// Android 16 only promotes a notification (status bar chip, always-on display) for an app holding this install-time
+// permission - without it setRequestPromotedOngoing is silently ignored
+[assembly: UsesPermission("android.permission.POST_PROMOTED_NOTIFICATIONS")]
+
 namespace Shiny.Net.Http;
 
 
@@ -170,20 +174,21 @@ public class ForegroundNotificationRenderer(
         => (int)Math.Round((progress.ToFraction() ?? 0d) * 100d);
 
 
-    // .NET for Android 36 does not bind Notification.Builder.requestPromotedOngoing yet, so it is invoked
-    // directly. Without it the notification still posts - it just doesn't get the status bar chip.
+    // Notification.Builder.setRequestPromotedOngoing (API 36) is invoked through JNI so the package doesn't depend on a
+    // binding that has it. The preview name was requestPromotedOngoing - the shipped Android 16 method is
+    // setRequestPromotedOngoing. Without it the notification still posts - it just doesn't get the status bar chip.
     static void TryRequestPromotedOngoing(Notification.Builder builder, ILogger logger)
     {
         try
         {
             var cls = JNIEnv.GetObjectClass(builder.Handle);
-            var method = JNIEnv.GetMethodID(cls, "requestPromotedOngoing", "(Z)Landroid/app/Notification$Builder;");
+            var method = JNIEnv.GetMethodID(cls, "setRequestPromotedOngoing", "(Z)Landroid/app/Notification$Builder;");
             if (method != IntPtr.Zero)
                 JNIEnv.CallObjectMethod(builder.Handle, method, new JValue(true));
         }
         catch (Exception ex)
         {
-            logger.LogDebug(ex, "requestPromotedOngoing is unavailable - progress will post without the status bar chip");
+            logger.LogDebug(ex, "setRequestPromotedOngoing is unavailable - progress will post without the status bar chip");
         }
     }
 }

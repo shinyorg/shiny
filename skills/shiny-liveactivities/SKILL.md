@@ -43,7 +43,21 @@ triggers:
   - ShinyLiveActivity.appex
   - ShinyActivityAttributes
   - promoted ongoing notification
+  - setRequestPromotedOngoing
+  - POST_PROMOTED_NOTIFICATIONS
   - requestPromotedOngoing
+  - StartForeground
+  - StopForeground
+  - ForegroundActivityId
+  - GetNotificationId
+  - GetNotification
+  - AndroidLiveActivityExtensions
+  - LiveActivityForegroundService
+  - com.shiny.liveactivities.LiveActivityForegroundService
+  - foreground service live activity
+  - foregroundServiceType
+  - FOREGROUND_SERVICE_CONNECTED_DEVICE
+  - keep app alive in background
   - setShortCriticalText
   - broadcast channel
   - channel push
@@ -65,7 +79,7 @@ the always-on display).
 | Platform | What you get |
 |---|---|
 | iOS / iPadOS 16.2+ | A real Live Activity via ActivityKit, rendered by a SwiftUI widget extension the package builds into your app (`ShinyLiveActivityWidget`) |
-| Android 16 (API 36)+ | `Notification.ProgressStyle` + `requestPromotedOngoing` + `setShortCriticalText` |
+| Android 16 (API 36)+ | `Notification.ProgressStyle` + `setRequestPromotedOngoing` + `setShortCriticalText` |
 | Android 8-15 | An ordinary ongoing notification with a determinate progress bar (no chip) |
 | macOS, Mac Catalyst, tvOS, Windows, Linux, Blazor | `NoOpLiveActivityManager` — `IsSupported` is false, every call is a safe no-op |
 
@@ -274,7 +288,61 @@ them, which is what keeps the widget and the app on the same type. Sources are S
 `.strings`), so use SF Symbols and text from the content. Read custom values from `context.state.data` and
 `context.attributes.values`; branch on `context.attributes.kind`.
 
-Android needs no such thing — `POST_NOTIFICATIONS` on API 33+, which `RequestAccess()` asks for.
+Android needs no such thing — `POST_NOTIFICATIONS` on API 33+, which `RequestAccess()` asks for. The package merges
+`POST_PROMOTED_NOTIFICATIONS` into the manifest itself: Android 16 only promotes (status bar chip, AOD) for apps holding it.
+
+## Android: keeping the app alive — `StartForeground`
+
+An Android live update is an **ordinary notification — it does not keep the process alive**. If the app does the work
+the activity reports (a BLE sensor, a workout, a GPS track) while backgrounded, promote the activity into a foreground
+service. Shiny runs `LiveActivityForegroundService` on the activity's **own notification id** — never a second
+notification. Android-only API: on `LiveActivityManager` (Android) and as extensions on `ILiveActivityManager`
+(`AndroidLiveActivityExtensions`, namespace `Shiny.LiveActivities`) — wrap calls in `#if ANDROID`.
+
+```csharp
+#if ANDROID
+var activity = await activities.Start(request);                       // while the app is visible
+var ok = await activities.StartForeground(activity.Id, Android.Content.PM.ForegroundService.TypeConnectedDevice);
+// ok == false: refused (background start, type not declared, permission missing) - logged; the activity still shows
+...
+activities.StopForeground(activity.Id);   // optional: leave the foreground, activity keeps running as a plain live update
+#endif
+await activities.End(activity.Id, finalContent);   // service detaches -> final summary stays, dismissible
+```
+
+**Manifest — always generate this when generating `StartForeground`.** The package declares the service *without* a
+type (the type is the app's and is a Google Play declaration) plus `FOREGROUND_SERVICE`; the app declares the same
+`android:name` with its type and the matching `FOREGROUND_SERVICE_*` permission in `Platforms/Android/AndroidManifest.xml`.
+The app's element replaces the package's in the merged manifest (verified):
+
+```xml
+<uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+<application>
+  <service android:name="com.shiny.liveactivities.LiveActivityForegroundService"
+           android:exported="false"
+           android:foregroundServiceType="connectedDevice" />
+</application>
+```
+
+- The `serviceType` passed must be covered by the declared `foregroundServiceType`; Android 14+ needs a non-`None` type
+  and its permission, and checks the type's **runtime prerequisite** (connectedDevice: a granted `BLUETOOTH_CONNECT` /
+  `BLUETOOTH_SCAN` / ... or `CHANGE_NETWORK_STATE`; location: location access). Manifest problems are checked up front.
+- **Nothing throws** — every refusal returns `false` and logs a warning. Android 12+ refuses a start from the
+  background (`ForegroundServiceStartNotAllowedException`): call it while the app is visible, e.g. right after `Start`.
+- **Lifecycle:** `Update` keeps posting to the same notification. `End` → the service *detaches* (STOP_FOREGROUND_DETACH)
+  so the final notification stays and becomes dismissible, then stops. `End` with a past `dismissAt` removes it. `EndAll`
+  stops the service and removes everything.
+- **Several activities:** one service, one notification. The **first promoted** activity holds it; later ones return
+  `true` and wait in order; when the holder ends or is `StopForeground`-ed the service moves onto the next one (that move
+  is a new `startForeground`, which Android may refuse in the background — then the service stops, logged).
+  `ForegroundActivityId` is the current holder (null = not running).
+- Android 15 times out `dataSync`/`mediaProcessing` after 6 h/day — Shiny then stops the service; activities stay as
+  plain notifications. The service is `NotSticky`: process death ends it (activities are restored on next use, not re-promoted).
+- **Running your own foreground service instead:** `GetNotificationId(activityId)` / `GetNotification(activityId)`
+  give the id and the currently posted `Android.App.Notification` (also for activities restored after a restart) — call
+  `ServiceCompat.StartForeground(this, id, notification, type)` in your service; later `Update`s keep updating it.
+  Before `End`, `StopForeground(STOP_FOREGROUND_DETACH)` your service or the ended notification stays non-dismissible.
+  Do **not** subclass the manager to tag notifications and search `GetActiveNotifications` — that's what these are for.
 
 ## Push tokens: three kinds, and they are not interchangeable
 
@@ -372,4 +440,5 @@ manager with no code in your transfer delegate. See the `shiny-http-transfers` s
 5. **`RelevanceScore`** ranks your own activities for the Dynamic Island — iOS only.
 6. **`StaleDate`** flips the activity to `LiveActivityState.Stale` so the widget can render an "out of date" view. It does not end it.
 7. **`End` without `dismissAt`** leaves the final state on screen for up to four hours on iOS (on Android until the user dismisses it). Pass a past time to remove it now, or a future time to have it removed then (Android uses the notification timeout). `End` without `content` keeps what is on screen on both platforms.
-8. **Android activities survive process death** - they are remembered on disk, so `Update`/`End` from a later process (for example an FCM data message) still find an activity whose notification is showing.
+8. **An Android live update doesn't keep the process alive** - promote it with `StartForeground` (above) if the app works in the background while it shows.
+9. **Android activities survive process death** - they are remembered on disk, so `Update`/`End` from a later process (for example an FCM data message) still find an activity whose notification is showing.
