@@ -1,4 +1,5 @@
 using System.Reactive.Subjects;
+using System.Text.Json;
 using Microsoft.JSInterop;
 
 namespace Shiny.Printers.Blazor;
@@ -44,7 +45,7 @@ public sealed class BrowserPrinterConnection : IPrinterConnection, IAsyncDisposa
     public IObservable<PrinterConnectionState> WhenStatusChanged() => this.status;
 
 
-    internal async Task Open(IJSObjectReference module, string method, object config, CancellationToken cancellationToken)
+    internal async Task Open(IJSObjectReference module, string method, JsonElement config, CancellationToken cancellationToken)
     {
         this.selfRef = DotNetObjectReference.Create(this);
         this.status.OnNext(PrinterConnectionState.Connecting);
@@ -62,9 +63,11 @@ public sealed class BrowserPrinterConnection : IPrinterConnection, IAsyncDisposa
             BrowserPrinterDescription description;
             try
             {
-                description = await opened
-                    .InvokeAsync<BrowserPrinterDescription>("describe", cancellationToken)
+                var json = await opened
+                    .InvokeAsync<JsonElement>("describe", cancellationToken)
                     .ConfigureAwait(false);
+                description = json.Deserialize(BrowserPrintersJsonContext.Default.BrowserPrinterDescription)
+                    ?? throw new InvalidOperationException("The browser printer module did not describe the device.");
             }
             catch
             {

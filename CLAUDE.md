@@ -70,7 +70,7 @@ the element/nested types of `InvokeAsync<T>` results by reflection **without war
 constructors and getters (Gamepad, BLE scan results, multipart HTTP uploads and ScreenRecorder all shipped broken
 this way: fine in Debug, broken in a Release publish). Rules for `Platforms/Net/Browser`:
 
-- Anything that isn't a primitive or a flat type returned straight from `InvokeAsync<T>` crosses as a `JsonElement`
+- Anything that isn't a primitive (string, number, bool, `byte[]`, an object reference) crosses as a `JsonElement`
   read or written through a source-generated `JsonSerializerContext` (`[JSInvokable] void OnX(JsonElement x)`,
   `InvokeAsync<JsonElement>`, `JsonSerializer.SerializeToElement(...)` for arguments). Match JSInterop's options:
   camelCase, case-insensitive.
@@ -82,9 +82,9 @@ this way: fine in Debug, broken in a Release publish). Rules for `Platforms/Net/
   reflection.
 - **`run.sh --no-reflection`** publishes it with reflection-based JSON off (`JsonSerializerIsReflectionEnabledByDefault=false`),
   what a .NET MAUI browser head using `Platform.Maui.Web.JSInterop` runs with: the fake runtimes then resolve only
-  primitives, so a payload type missing from the module's generated context throws. BLE and Core pass it (CI runs
-  `run.sh --no-reflection "BLE:" "Core "`); Gamepad, Push, Printers, ScreenRecorder and others still read typed payloads
-  by reflection and fail it.
+  primitives, so a payload type missing from the module's generated context throws. Every module passes it and CI runs
+  both modes - never read or send a typed payload through JSInterop directly, even a flat record returned straight
+  from `InvokeAsync<T>`: with reflection off that throws too.
 
 ### Release notes
 

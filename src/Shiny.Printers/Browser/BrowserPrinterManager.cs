@@ -1,3 +1,4 @@
+using System.Text.Json;
 using Microsoft.JSInterop;
 
 namespace Shiny.Printers.Blazor;
@@ -31,7 +32,11 @@ public sealed class BrowserPrinterManager(IJSRuntime jsRuntime) : IAsyncDisposab
     public async Task<BrowserPrintingSupport> GetSupport(CancellationToken cancellationToken = default)
     {
         var js = await this.GetModule(cancellationToken).ConfigureAwait(false);
-        return await js.InvokeAsync<BrowserPrintingSupport>("getSupport", cancellationToken).ConfigureAwait(false);
+        // a JsonElement read through BrowserPrintersJsonContext: as InvokeAsync<BrowserPrintingSupport> it needs
+        // reflection-based JSON, which a trimmed WebAssembly app outside Blazor has turned off
+        var json = await js.InvokeAsync<JsonElement>("getSupport", cancellationToken).ConfigureAwait(false);
+        return json.Deserialize(BrowserPrintersJsonContext.Default.BrowserPrintingSupport)
+            ?? new BrowserPrintingSupport(false, false, false, false);
     }
 
 
@@ -43,7 +48,7 @@ public sealed class BrowserPrinterManager(IJSRuntime jsRuntime) : IAsyncDisposab
     public Task<BrowserPrinter> RequestBluetooth(WebBluetoothPrinterConfig? config = null, CancellationToken cancellationToken = default)
     {
         var cfg = config ?? new WebBluetoothPrinterConfig();
-        return this.Request(BrowserPrinterTransport.WebBluetooth, "requestBluetooth", cfg.ToJs(), cfg, cancellationToken);
+        return this.Request(BrowserPrinterTransport.WebBluetooth, "requestBluetooth", JsonSerializer.SerializeToElement(cfg.ToJs(), BrowserPrintersJsonContext.Default.BluetoothConfigJs), cfg, cancellationToken);
     }
 
 
@@ -52,7 +57,7 @@ public sealed class BrowserPrinterManager(IJSRuntime jsRuntime) : IAsyncDisposab
     public Task<BrowserPrinter> RequestSerial(WebSerialPrinterConfig? config = null, CancellationToken cancellationToken = default)
     {
         var cfg = config ?? new WebSerialPrinterConfig();
-        return this.Request(BrowserPrinterTransport.WebSerial, "requestSerial", cfg.ToJs(), cfg, cancellationToken);
+        return this.Request(BrowserPrinterTransport.WebSerial, "requestSerial", JsonSerializer.SerializeToElement(cfg.ToJs(), BrowserPrintersJsonContext.Default.SerialConfigJs), cfg, cancellationToken);
     }
 
 
@@ -64,14 +69,14 @@ public sealed class BrowserPrinterManager(IJSRuntime jsRuntime) : IAsyncDisposab
     public Task<BrowserPrinter> RequestUsb(WebUsbPrinterConfig? config = null, CancellationToken cancellationToken = default)
     {
         var cfg = config ?? new WebUsbPrinterConfig();
-        return this.Request(BrowserPrinterTransport.WebUsb, "requestUsb", cfg.ToJs(), cfg, cancellationToken);
+        return this.Request(BrowserPrinterTransport.WebUsb, "requestUsb", JsonSerializer.SerializeToElement(cfg.ToJs(), BrowserPrintersJsonContext.Default.UsbConfigJs), cfg, cancellationToken);
     }
 
 
     async Task<BrowserPrinter> Request(
         BrowserPrinterTransport transport,
         string method,
-        object jsConfig,
+        JsonElement jsConfig,
         BrowserPrinterConfig config,
         CancellationToken cancellationToken
     )

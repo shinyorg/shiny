@@ -4,8 +4,7 @@
 #   --no-reflection  publishes with reflection-based System.Text.Json off (JsonSerializerIsReflectionEnabledByDefault=
 #                    false), the default of a trimmed WebAssembly app that isn't Blazor (a MAUI browser head). The fake
 #                    JSRuntimes then resolve only primitives, as such a host does: every other payload type must come
-#                    through the module's own generated context. Only BLE and Core are reflection-free so far:
-#                    run.sh --no-reflection "BLE:" "Core "
+#                    through the module's own generated context. Every module passes it, and CI runs both modes.
 set -euo pipefail
 
 cd "$(dirname "$0")"

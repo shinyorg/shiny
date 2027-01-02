@@ -67,9 +67,18 @@ public class BlazorGamepadManager : AbstractGamepadManager, IAsyncDisposable
     public async Task<BlazorGamepadProbe> Probe(CancellationToken ct = default)
     {
         var module = await this.GetModule().ConfigureAwait(false);
-        this.probe = await module.InvokeAsync<BlazorGamepadProbe>("probe", ct).ConfigureAwait(false);
+        this.probe = await ReadProbe(module, ct).ConfigureAwait(false);
 
         return this.probe;
+    }
+
+
+    // a JsonElement read through BlazorGamepadJsonContext: as InvokeAsync<BlazorGamepadProbe> it needs
+    // reflection-based JSON, which a trimmed WebAssembly app outside Blazor has turned off
+    static async Task<BlazorGamepadProbe> ReadProbe(IJSObjectReference module, CancellationToken ct)
+    {
+        var json = await module.InvokeAsync<JsonElement>("probe", ct).ConfigureAwait(false);
+        return json.Deserialize(BlazorGamepadJsonContext.Default.BlazorGamepadProbe) ?? new BlazorGamepadProbe(false, false);
     }
 
 
@@ -77,7 +86,7 @@ public class BlazorGamepadManager : AbstractGamepadManager, IAsyncDisposable
     {
         var module = await this.GetModule().ConfigureAwait(false);
 
-        this.probe ??= await module.InvokeAsync<BlazorGamepadProbe>("probe", ct).ConfigureAwait(false);
+        this.probe ??= await ReadProbe(module, ct).ConfigureAwait(false);
         if (!this.probe.Supported)
             throw new GamepadException("This browser does not implement the Gamepad API");
 
@@ -226,6 +235,7 @@ public class BlazorGamepadManager : AbstractGamepadManager, IAsyncDisposable
 
 // JSInterop's own options: camelCase names, read case-insensitively
 [JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase, PropertyNameCaseInsensitive = true)]
+[JsonSerializable(typeof(BlazorGamepadProbe))]
 [JsonSerializable(typeof(BlazorGamepadInfo))]
 [JsonSerializable(typeof(BlazorGamepadInfo[]))]
 [JsonSerializable(typeof(BlazorGamepadState[]))]

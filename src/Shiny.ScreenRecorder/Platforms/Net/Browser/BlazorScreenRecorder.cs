@@ -1,3 +1,4 @@
+using System.Text.Json;
 using Microsoft.Extensions.Logging;
 using Microsoft.JSInterop;
 
@@ -52,7 +53,11 @@ public class BlazorScreenRecorder(IJSRuntime jsRuntime, ILogger<BlazorScreenReco
     public async Task<ScreenRecorderCapabilities> Probe(CancellationToken ct = default)
     {
         var module = await this.GetModule().ConfigureAwait(false);
-        this.probe = await module.InvokeAsync<BrowserProbe>("probe", ct).ConfigureAwait(false);
+        // a JsonElement read through BlazorScreenRecordingJsonContext: as InvokeAsync<BrowserProbe> it needs
+        // reflection-based JSON, which a trimmed WebAssembly app outside Blazor has turned off
+        var json = await module.InvokeAsync<JsonElement>("probe", ct).ConfigureAwait(false);
+        this.probe = json.Deserialize(BlazorScreenRecordingJsonContext.Default.BrowserProbe)
+            ?? new BrowserProbe(false, "", false, false);
 
         return this.Capabilities;
     }

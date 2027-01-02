@@ -70,10 +70,10 @@ jobs:
     - name: Trim tests
       run: tests/Shiny.TrimTests/run.sh
 
-    # BLE and Core again with reflection-based System.Text.Json off - the default of a trimmed WebAssembly app that
-    # isn't Blazor (a .NET MAUI browser head), where a payload type without a generated context throws
+    # again with reflection-based System.Text.Json off - the default of a trimmed WebAssembly app that isn't Blazor
+    # (a .NET MAUI browser head), where a payload type without a generated context throws
     - name: Trim tests (no reflection JSON)
-      run: tests/Shiny.TrimTests/run.sh --no-reflection "BLE:" "Core "
+      run: tests/Shiny.TrimTests/run.sh --no-reflection
 
     - name: Build
       run: dotnet build Build.slnf /restore -m -property:Configuration=Release -property:EnableWindowsTargeting=true

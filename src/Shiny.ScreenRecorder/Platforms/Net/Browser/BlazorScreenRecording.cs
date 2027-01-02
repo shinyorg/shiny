@@ -48,7 +48,9 @@ class BlazorScreenRecording : AbstractScreenRecording
         StartResult result;
         try
         {
-            result = await this.module.InvokeAsync<StartResult>("start", ct, this.selfRef, json).ConfigureAwait(false);
+            var started = await this.module.InvokeAsync<JsonElement>("start", ct, this.selfRef, json).ConfigureAwait(false);
+            result = started.Deserialize(BlazorScreenRecordingJsonContext.Default.StartResult)
+                ?? throw new ScreenRecorderException("The browser did not report the recording it started");
         }
         catch (JSException ex)
         {
@@ -116,7 +118,11 @@ class BlazorScreenRecording : AbstractScreenRecording
         StopResult? result;
         try
         {
-            result = await this.module.InvokeAsync<StopResult?>("stop", ct).ConfigureAwait(false);
+            // results are read through BlazorScreenRecordingJsonContext too: typed, they need reflection-based JSON
+            var stopped = await this.module.InvokeAsync<JsonElement>("stop", ct).ConfigureAwait(false);
+            result = stopped.ValueKind == JsonValueKind.Object
+                ? stopped.Deserialize(BlazorScreenRecordingJsonContext.Default.StopResult)
+                : null;
         }
         finally
         {
@@ -161,11 +167,15 @@ class BlazorScreenRecording : AbstractScreenRecording
 
 
     internal record StartOptions(int? FrameRate, int? VideoBitrate, int? MaxWidth, bool IncludeMicrophone, bool IncludeSystemAudio);
-    record StartResult(int Width, int Height, string MimeType);
-    record StopResult(long ByteSize, int Width, int Height, string MimeType);
+    internal record StartResult(int Width, int Height, string MimeType);
+    internal record StopResult(long ByteSize, int Width, int Height, string MimeType);
 }
 
 
-[JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase)]
+// JSInterop's own options: camelCase names, read case-insensitively
+[JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase, PropertyNameCaseInsensitive = true)]
 [JsonSerializable(typeof(BlazorScreenRecording.StartOptions))]
+[JsonSerializable(typeof(BlazorScreenRecording.StartResult))]
+[JsonSerializable(typeof(BlazorScreenRecording.StopResult))]
+[JsonSerializable(typeof(BlazorScreenRecorder.BrowserProbe))]
 partial class BlazorScreenRecordingJsonContext : JsonSerializerContext;

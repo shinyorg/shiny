@@ -1,10 +1,12 @@
 using System.Linq;
+using System.Text.Json.Serialization;
 
 namespace Shiny.Printers.Blazor;
 
 // The public configs carry a ProtocolFactory delegate and a PrinterCapabilities graph, neither of which
 // can (or should) cross the JS interop boundary. These are the flat, serialisable projections handed to
-// shiny-printers.js - Blazor's default interop options camelCase the property names.
+// shiny-printers.js. They cross as JsonElement through BrowserPrintersJsonContext rather than as object arguments
+// JSInterop serializes by reflection, which a trimmed WebAssembly app outside Blazor has turned off.
 
 sealed record BluetoothProfileJs(string Name, string Service, string? Write);
 
@@ -38,6 +40,16 @@ sealed record UsbConfigJs(
 
 /// <summary>What the JS connection object reports about the device it opened.</summary>
 sealed record BrowserPrinterDescription(string Transport, string Name, string Id, string? Detail);
+
+
+// JSInterop's own options: camelCase names, read case-insensitively
+[JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase, PropertyNameCaseInsensitive = true)]
+[JsonSerializable(typeof(BluetoothConfigJs))]
+[JsonSerializable(typeof(SerialConfigJs))]
+[JsonSerializable(typeof(UsbConfigJs))]
+[JsonSerializable(typeof(BrowserPrinterDescription))]
+[JsonSerializable(typeof(BrowserPrintingSupport))]
+partial class BrowserPrintersJsonContext : JsonSerializerContext;
 
 
 static class JsConfigMapper

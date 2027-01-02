@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.DependencyInjection;
@@ -92,14 +93,15 @@ public class BrowserPushManager(
             var mod = await this.GetModule().ConfigureAwait(false);
             this.selfRef ??= DotNetObjectReference.Create(this);
 
-            var result = await mod
-                .InvokeAsync<SubscribeResult?>(
+            var json = await mod
+                .InvokeAsync<JsonElement>(
                     "attach",
                     options.VapidPublicKey,
                     options.ServiceWorkerPath,
                     this.selfRef
                 )
                 .ConfigureAwait(false);
+            var result = ReadResult(json);
 
             if (result?.Subscription != null && result.Endpoint != null && result.Subscription != this.RegistrationToken)
                 await this.OnSubscriptionChanged(result.Subscription, result.Endpoint).ConfigureAwait(false);
@@ -124,8 +126,8 @@ public class BrowserPushManager(
         var mod = await this.GetModule().ConfigureAwait(false);
         this.selfRef ??= DotNetObjectReference.Create(this);
 
-        var result = await mod
-            .InvokeAsync<SubscribeResult?>(
+        var json = await mod
+            .InvokeAsync<JsonElement>(
                 "subscribe",
                 cancelToken,
                 options.VapidPublicKey,
@@ -133,6 +135,7 @@ public class BrowserPushManager(
                 this.selfRef
             )
             .ConfigureAwait(false);
+        var result = ReadResult(json);
 
         if (result == null)
             return new PushAccessState(AccessState.NotSupported, null);
@@ -236,6 +239,13 @@ public class BrowserPushManager(
     }
 
 
+    // a JsonElement read through BrowserPushJsonContext: as InvokeAsync<SubscribeResult?> it needs reflection-based
+    // JSON, which a trimmed WebAssembly app outside Blazor has turned off. push.js returns null when unsupported.
+    static SubscribeResult? ReadResult(JsonElement json) => json.ValueKind == JsonValueKind.Object
+        ? json.Deserialize(BrowserPushJsonContext.Default.SubscribeResult)
+        : null;
+
+
     static AccessState MapPermission(string state) => state switch
     {
         "granted" => AccessState.Available,
@@ -261,3 +271,9 @@ public class BrowserPushManager(
 
     internal record SubscribeResult(string Permission, string? Subscription, string? Endpoint);
 }
+
+
+// JSInterop's own options: camelCase names, read case-insensitively
+[JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase, PropertyNameCaseInsensitive = true)]
+[JsonSerializable(typeof(BrowserPushManager.SubscribeResult))]
+partial class BrowserPushJsonContext : JsonSerializerContext;

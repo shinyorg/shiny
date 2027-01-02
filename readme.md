@@ -15,7 +15,7 @@ things like dependency injection & logging in a structured way to your code!
 
 ## Modules
 
-Every package ships under the same version. Blazor WebAssembly support ships inside each package's `net11.0` build - there are no `*.Blazor` packages. Linux add-ons that talk to D-Bus (`*.Linux`) ship next to the packages below so that dependency never reaches a WebAssembly app.
+Every package ships under the same version. Blazor WebAssembly support ships inside each package's `net11.0` build - there are no `*.Blazor` packages. Every browser backend reads and sends its JavaScript payloads through source-generated JSON, so it runs under any `IJSRuntime` (Blazor WebAssembly, or a .NET MAUI browser head through `Platform.Maui.Web.JSInterop`) trimmed, with reflection-based JSON on or off. Linux add-ons that talk to D-Bus (`*.Linux`) ship next to the packages below so that dependency never reaches a WebAssembly app.
 
 | Area | Modules | Packages |
 |------|---------|----------|
